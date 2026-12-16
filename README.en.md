@@ -85,8 +85,11 @@ Found a bug, or something is missing - write there too. Please do not report vul
 ParanoID is a late alpha. It has had no independent security audit, so do
 not use it for truly sensitive communication.
 
-This repository is updated automatically from the main (private) repository
-after every change. Pull requests are not accepted here; report bugs in
+Development happens in the main (private) repository: changes of the
+server arrive here after every merge, normally each as a commit of its own
+with its description. Pull
+requests are welcome: we carry an accepted change over, crediting its author,
+and it comes back here in the next commit. Report bugs in
 [Issues](https://github.com/GOTD-GLOBAL/paranoid-server/issues). Do not report vulnerabilities in Issues: use
 [Security → Report a vulnerability](https://github.com/GOTD-GLOBAL/paranoid-server/security/advisories/new).
 
