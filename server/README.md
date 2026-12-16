@@ -20,6 +20,17 @@
 
 ## Tests
 
-Run in the dev container: `make test-server` (all) or
-`make suite S=server:rest` (one shard). The suites need a private
-PostgreSQL, which the container provides.
+In the ParanoID development repository, run in the dev container:
+`make test-server` (all) or `make suite S=server:rest` (one shard); the
+container provides the private PostgreSQL the suites need. Elsewhere, such
+as the public server repository, run `cargo test --locked -- --test-threads=1`
+in this directory: some tests take fixed ports and file locks, so they run one
+at a time. It needs what that container has: a throwaway PostgreSQL 16 cluster (the tests create databases and leave them)
+reached over a Unix socket in a
+directory of mode 0700 inside a `paranoid-*` directory of mode 0700 with the
+same owner (`development_database_allowed` in `src/lib.rs`), named by
+`PARANOID_TEST_DATABASE_URL` as its `postgres` database whose user may
+create databases, for example
+`postgresql://me@localhost/postgres?host=/tmp/paranoid-test/socket`; and
+`openssl`, `curl` and Python 3 with the `cryptography` package, which some
+tests call.
