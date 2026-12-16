@@ -68,6 +68,18 @@ cargo build --release --locked
 Requires Rust 1.98, and PostgreSQL 16 to run. Configuration is described in
 [docs/api/server.md](https://github.com/GOTD-GLOBAL/paranoid-server/blob/main/docs/api/server.md).
 
+## Help us test
+
+I would be very grateful for your help with testing.
+
+- **Android.** The build is in [Releases](https://github.com/GOTD-GLOBAL/paranoid-server/releases). Testing in Google Play is invite-only for now.
+- **iPhone.** Testing in TestFlight is invite-only for now. You can leave a request at [paranoid.global](https://paranoid.global).
+- **Server.** You need a clean x86-64 VPS with Debian 13 or Ubuntu 24.04 and a public IPv4 address (more in the section on your own server above). The app installs the server on it by itself, with one button. Or ask for an invitation to someone's server.
+
+If you have a team of 20-30 people, try discussing one ordinary work task in ParanoID for a week. Start with something that has no confidential data. And if on the second day everyone goes back to their usual messenger, tell us in [Issues](https://github.com/GOTD-GLOBAL/paranoid-server/issues) what you were trying to do in ParanoID at that moment. That helps me a lot.
+
+Found a bug, or something is missing - write there too. Please do not report vulnerabilities in Issues: use [Security → Report a vulnerability](https://github.com/GOTD-GLOBAL/paranoid-server/security/advisories/new).
+
 ## Status
 
 ParanoID is a late alpha. It has had no independent security audit, so do
