@@ -1,0 +1,378 @@
+# Server API and configuration
+
+Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
+[transport](../protocol/transport.md), [identity](../protocol/identity.md) and
+[calls](../protocol/calls.md).
+
+## Routes
+
+| Route | Auth | Purpose |
+| --- | --- | --- |
+| `GET /health` | none | Liveness, protocol name, admission mode, and for a trial server until when it admits new members ([identity](../protocol/identity.md)); `503 unavailable` when the database cannot be read |
+| `POST /v2/auth/challenge` | none | Challenge for a device proof |
+| `POST /v2/auth/verify` | proof | Device binding status |
+| `POST /v2/session` | proof | Open a signed session |
+| `POST /v2/messages` | session or proof | Store a ciphertext |
+| `GET /v2/messages` | session or proof | Read the inbox from a cursor |
+| `GET /v2/events` | session | Long-poll the inbox |
+| `GET /v2/voice/turn` | session | TURN credentials |
+| `POST /v2/report` | session | Report another member to the operator |
+| `POST /v2/push` | session | Register or remove an FCM token or wake handles for the push relay |
+| `POST /v2/attachments` | session | Create, complete, receive or cancel an attachment object; a `received` that names a `sender` frees only an object of that sender; `capable` and `albums_capable` say that the caller's app takes attachments and reads albums, and `create` answers with `albums` ([transport](../protocol/transport.md#attachments)) |
+| `PUT /v2/attachments/{id}/{index}`, `GET /v2/attachments/{id}/{index}` | session | Upload or fetch one encrypted chunk of an object |
+| `POST /v2/signals` | session | Forward sealed typing and online signals and last seen notes to contacts, and acknowledge notes received ([transport](../protocol/signals.md)) |
+| `POST /v2/groups` | session | Group chats: create a group, change its members, read its chain, send and read group messages ([transport](../protocol/transport.md#groups)); group calls on a server with a voice relay: start, join, leave, see and end a call ([transport](../protocol/transport.md#group-calls)); call groups that exist for one call ([call groups](../protocol/call-groups.md)) |
+| `POST /v3/identity/challenge` | none | Identity challenge |
+| `POST /v3/identity/inspect` | owner + device | Membership of the proving identity |
+| `POST /v3/identity/status` | device | Status of the proving device binding; for an active one also `record_generation`, the generation of the registry record its proof is of; always `renews` ([identity](../protocol/identity.md#new-recovery-words)) |
+| `POST /v3/identity/commit` | owner + device | Enroll or replace a phone |
+| `POST /v3/directory/search` | session | Search members by nickname prefix |
+| `POST /v3/directory/member` | session | The directory entry of one contact's account |
+| `POST /v3/directory/visibility` | session | Show or hide self in search |
+| `POST /v3/directory/card` | session | Publish own contact card |
+| `POST /v3/directory/listing` | session | Changes of the listed members after a cursor (ADR-0033) |
+| `POST /v3/directory/own` | session | Own directory proof, also when hidden |
+| `POST /v3/directory/attest` | session | Keep the device signature of own binding |
+| `POST /v3/avatar` | session | Profile photos: drop the caller's own, or ask for a member's manifest ([profile](../protocol/profile.md#on-a-server)) |
+| `PUT /v3/avatar/{serial}` | session | Bring the caller's photo: the manifest and both files as raw bytes |
+| `GET /v3/avatar/{account}/small`, `GET /v3/avatar/{account}/large` | session | One file of a photo the caller may see |
+| `POST /v3/account/delete` | session | Delete own account ([identity](../protocol/identity.md#account-deletion)) |
+| `POST /v3/invitation/inspect` | invitation code | Whether an invitation can still be used |
+| `POST /v3/admin/invitation/create` | session, administrator | Create an invitation, for one person or for many |
+| `POST /v3/admin/invitation/list` | session, administrator | List invitations |
+| `POST /v3/admin/invitation/revoke` | session, administrator | Revoke an invitation that still admits somebody; the people it admitted stay |
+| `POST /v3/admin/member/list` | session, administrator | List the members |
+| `POST /v3/admin/member/remove` | session, administrator | Remove a member for good |
+| `POST /v3/admin/trial` | session, administrator | Set, move or end the server's trial (#439) |
+| `POST /v3/admin/server/status` | session, administrator | The state of the server's host ([below](#the-host-for-its-administrator)) |
+| `POST /v3/admin/server/history` | session, administrator | Stored samples of the host for a day or a week |
+| `POST /v3/admin/server/command` | session, administrator, administration key | A signed command for the root helper of the host: restart, reboot, cleanup or report ([below](#the-root-helper)) |
+| `POST /v3/admin/server/support` | session, administrator | The report for support the helper last left ([below](#the-report-for-support)) |
+| `POST /v3/admin/server/reports`, `POST /v3/admin/server/report/remove`, `POST /v3/admin/server/report/dismiss` | session, administrator | Read the reports members sent, a page at a time, remove the member one is about, and close one ([below](#reports-for-the-administrator)) |
+| `PUT /v3/admin/server/update/<digest>/<index>`, `POST /v3/admin/server/update` | session, administrator; the order also by the administration key | Upload the server payload the app carries, then order the root helper to install it ([below](#updating-the-server-from-the-app)) |
+| `POST /v4/registrar/prepare` | none | Registrar address, registry program and a blockhash; only with a registrar key ([identity](../protocol/identity.md#registrar)) |
+| `POST /v4/registrar/register` | master key signature | The registrar's signature for one nickname registration; only with a registrar key |
+| `POST /v4/registrar/pay` | the signatures of the nickname's keys | The registrar's signature as fee payer of one change of a nickname (move to a new phone, request for new words, its cancelling or finishing); only with a registrar key |
+| `POST /v4/registrar/profile` | the signature of the nickname's device key | The registrar's signature as fee payer of one `SetProfile`: the digest of a photo's manifest, or its removal ([profile](../protocol/profile.md#paid-by-the-registrar)); only with a registrar key and on a network whose profile program is turned on in the code (Mainnet and Devnet) |
+| `GET /v2/updates/android`, `GET /v2/updates/android/apk/{sha256}` | none | APK feed; only with `PARANOID_ANDROID_UPDATE_ROOT`. Production clients use the static feed on `paranoid.global` instead. |
+
+There is no registration route: accounts are created only by
+`POST /v3/identity/commit`.
+
+## The host, for its administrator
+
+A server with an administrator reads its own host every minute and stores a
+sample every five (ADR-0028).
+Both routes are session operations of the administrator's current phone, like
+the invitation routes ([identity](../protocol/identity.md#closed-servers-and-invitations));
+any other member gets `403 not_administrator`. A server without an
+administrator does not watch its host.
+
+`POST /v3/admin/server/status` with `{}` answers:
+
+| Field | Meaning |
+| --- | --- |
+| `release` | The number in `server/RELEASE` this server was built from |
+| `now`, `started`, `boot` | The server's clock, the start of the server process and the boot of the machine (0 if unknown), seconds since 1970 |
+| `system` | `PRETTY_NAME` of the host's `/etc/os-release`, at most 64 characters; may be empty |
+| `restart_required` | The distribution asks for a reboot (`/run/reboot-required`) |
+| `cores`, `cpu` | Processor cores, and the working share of the processor over the last minute, 0 to 1 |
+| `memory` | `{total, available}` in bytes; a `total` of 0 means that the host did not say |
+| `disk` | `{total, free, data}` in bytes: the filesystem of the database's data directory (of its socket when the server's role may not read that setting), and the size of the database, attachments included. A `total` of 0 means that the filesystem could not be read |
+| `network` | `{in, out}` bytes per second over the last minute and `errors` on the interface of the default route; `day` and `month`: `{received, sent}` bytes of the last 24 hours and the last 30 days, both counted back from now over the stored samples, so to five minutes |
+| `calls`, `wake` | The voice relay and the push relay: `ok`, `down`, or `off` when the server has none. `calls` is a TCP connection to the relay's port; `wake` is whether the push relay can be used |
+| `alerts` | What an alert to the administrator is due for, as the monitor confirmed it at its last reading: any of `disk_critical`, `disk_low`, `calls_down`, `restart_required`, `new_report`, and `wake_down` when `wake` is `down`. `calls_down` is here only after the voice relay missed three readings in a row, while `calls` is the last probe alone |
+| `helper`, `action` | Whether the host has the root helper (a key is configured and its socket exists), and its last command: `{command, at, state, freed}` with `at` the host's clock when the helper accepted the command (comparable with `now`, not the phone's signing time `issued`), `state` `running`, `done` or `failed` and `freed` the bytes a cleanup freed, or null when it never ran |
+| `update` | The update of the server the helper installed or tried to, when that was the last thing it did: `{release, at, state}` with the build number, the host's clock when the helper accepted the order, and `running`, `done` or `failed` (taken back: the build that ran before runs again); else null. `action` is null then: it names commands only, as applications built before updates existed expect |
+| `members`, `invitations`, `reports` | Active members, invitations that can still be used, reports kept. Totals only: nothing about one member |
+| `reports_unread` | Reports that arrived after the newest one the administrator has seen in the list ([below](#reports-for-the-administrator)); before the list was first opened, all that arrived since the server started |
+| `reports_seen` | The server's number of the last report the administrator has seen in the list; it grows when the list is opened. Null until the server has looked at its reports after a start |
+| `online`, `online_limit` | People connected now (accounts with a live session), and how many the server lets connect at a time. Totals only |
+| `capacity` | What the host was measured to serve when the server started ([transport](../protocol/transport.md#capacity)): `{people, bound, cores, speed, memory, descriptors}` with the people it serves comfortably, what bounds them (`processor`, `memory`, `descriptors`, or `operator` when `PARANOID_PEOPLE` names the number), the processors the server may use, the speed of one against the reference core, the memory it may use in bytes (the machine's, or its control group's limit if smaller) and the files it may hold open (0 when unknown) |
+
+`POST /v3/admin/server/history` with `{range}`, `day` or `week`, answers
+`{step, points}`: `points` are `[at, cpu, memory, disk, received, sent]`,
+oldest first, with the used shares averaged and the bytes summed over
+`step` seconds: 300 for a day, 3600 for a week. `memory` and `disk` are
+`null` for a step in which the host gave no such reading; a missing reading
+is never stored as empty or full. Steps in which the server did not run are
+missing. Samples are kept for 30 days (`id_status_samples`).
+
+### Alerts
+
+The server judges its host at every reading, once a minute. When something
+that needs the administrator is new, it wakes the administrator's phone as a
+message would: the same content-free wake through the push relay, to the
+administrator's message wake handle, with nothing in it about the server. The
+phone then asks for the status and tells its owner. What counts: the disk used
+to 80% and to 90% (each is new when it is reached), the voice relay not
+answering three readings in a row, the system asking for a restart, and a report from a member that the administrator has not seen in the list yet (`new_report` in `alerts`; it lasts until the list is opened). Each is
+told once while it lasts and again when it comes back after it went away; a
+disk at 90% that stays there is told again a day after it was last told. A wake is one attempt: until the administrator's phone has read a status, the wake is sent again every 15 minutes, eight times at most. A status acknowledges each thing that was waiting when it began, and only once it was put together without a failure; what joins meanwhile (also the same thing coming again) stays waiting, and what is no longer wrong is not waited for. A phone
+that is attached to the server at that moment is not woken: the application
+asks by itself while it is open. A server that is down wakes nobody; the
+administrator's phone looks at it from time to time (`Engine::server_watch`)
+and says when it stopped answering.
+
+### Reports for the administrator
+
+The reports members send with `POST /v2/report` are kept for 90 days. The
+administrator of a server reads them in the app; the operator of any server
+can also read them with `paranoid-server reports`.
+
+`POST /v3/admin/server/reports` takes `{}` or `{after}` and answers
+`{reports, next}`: at most 20 open reports, newest first, and `next` to hand
+back as `after` for the following page (null after the last one). Reports
+are ordered by the second the server received them and, within a second, by
+the order it stored them, so the last to arrive is first also when a page
+ends inside a second. A report is
+`{report, created, reporter, reported, removed, removable, reason, comment, messages}`:
+`report` names it (the reporter's account and the report's id, joined by a
+dot), `created` is when the server received it, `reporter` and `reported`
+are nicknames, `removed` says that the member it is about was removed from
+the server, `removable` that this member is still a member whom the
+administrator can remove (a member now, and not the administrator), and `reason`, `comment` and `messages` are what the
+reporter sent (`messages`: `{from, phone_time, text}` with `from` `reporter`
+or `reported`).
+
+The server numbers the reports in the order it stores them. Asking for the
+newest page marks the last report that had arrived as seen, whether or not
+it is still kept (a report goes with its reporter's deleted account):
+`reports_unread` in the status counts the open ones after it, and the alert
+for a new report ends at that moment. A server that starts takes the last
+report there is as seen, after its tables are ready and before it takes
+requests.
+
+`POST /v3/admin/server/report/remove` takes `{report}` and removes from the
+server, for good, the member that report is about:
+`{report, name, state: "removed"}`. The member is the one the report was
+filed against, found by the report in the transaction that removes: also
+after that member replaced the phone. A nickname is not handed from one
+person to another, so a member who deleted the account and enrolled again
+is the same person: the report then concerns the membership that holds the
+nickname now. `409 member_gone`
+when that member is no longer one, `409 member_is_administrator` for a
+report about the administrator, `404 report_unknown` for a closed report and for one whose 90 days have ended.
+The report stays open and then says `removed`.
+
+`POST /v3/admin/server/report/dismiss` takes `{report}` and closes that
+report: `{report, state: "dismissed"}`, or `404 report_unknown` when it is
+not open (any more). What the reporter disclosed is erased. A receipt stays
+for the rest of the 90 days: the reporter's account, the report's id, the
+reported account, the time it was received and the SHA-256 of what was
+sent. With it a reporter's phone that sends the same report again (it never
+got the answer) gets the same answer and the report stays closed, other
+content under that id is `409 idempotency_conflict`, and the report still
+counts towards the reporter's twenty a day. A closed report is in no list
+and no count.
+
+## The root helper
+
+The server runs without privileges. What needs root goes to a helper on the
+host (ADR-0028):
+`paranoid-helper maintain` (the server binary under a name of its own, root-owned, which only the installer replaces: an automatic deployment replaces `paranoid-server` alone), started by systemd as root, one instance per
+connection to the Unix socket `/run/paranoid-helper/socket`, which only root
+and the server's group can reach. An instance reads one line, answers one
+line, closes the connection and then acts. The installer sets the units up
+only for a server with an administration key and removes them otherwise.
+
+`POST /v3/admin/server/command` takes `{command, issued, nonce, signature}`:
+
+| Field | Meaning |
+| --- | --- |
+| `command` | `restart` (the server's database, voice relay and server services), `reboot` (the machine), `report` (a report for support is left for the server to hand over, [below](#the-report-for-support); nothing else changes and the record of the last action stays) or `cleanup` (the system journal's active files closed and its archived files cut to 100 MB, new entries going on after that; the package cache emptied; the installer's unpacked payload removed under the installer's own locks, unless an installation is staging or running; no message and no file of a member is touched). Every step is tried; the result is `failed` if one of them could not be done |
+| `issued` | When the phone signed it, seconds since 1970; refused when more than 600 seconds from the checking clock |
+| `nonce` | 32 lowercase hex digits; accepted once |
+| `signature` | Ed25519 signature of the administration key, base64, over the length-prefixed fields `paranoid-admin-command-v1`, the server's realm, `command`, `issued`, `nonce` |
+
+The administration key is derived on the phone from the recovery words of
+the administrator's nickname: HKDF-SHA-256 without salt over the words'
+BIP39 entropy bytes, info `paranoid-admin-command-key-v1`, 32 bytes of
+output as the Ed25519 seed. The words «abandon … about» (16 zero bytes of
+entropy) give the public key
+`3e1e7bd40def67f99915c95396ac1964ef5edb862016a122f91cd24ec95730c1`; its public half, 64 hex digits, is in the
+host's root-owned configuration as `PARANOID_ADMIN_KEY`. The server checks
+the signature, realm and time and refuses with `403` and the helper's code
+what it can see is wrong. The helper checks all of it again by itself, and
+the nonce: it does not take the server's word, and a request carries nothing
+else to it. Answers: `{state: "accepted", command}`; `409 helper_missing` on
+a host without a key, or whose helper socket does not exist (the status then
+says `helper: false`); `409 command_replayed`; `409 update_busy` to a `restart`, a `reboot` or a `cleanup` while the helper receives or installs an update (the command's own nonce is not spent: the same signed command may be sent again while its signature is fresh, in a new request with a new session proof, since the proof of a request is spent before the helper is asked; a request already taken and sent again then gets `command_replayed` as ever). This is the helper's doing, from the helper of build 19: an automatic deployment replaces the server alone, so a status that says `release` 19 does not prove it, and only an installation or an update through the installer brings that helper;
+`403 command_signature`, `command_stale`, `command_unknown` or
+`command_invalid`; `503 helper_unavailable` when the socket is there and the helper does not
+answer. The helper gives the whole request ten seconds by one monotonic clock,
+however it is cut into pieces, answers `request_timeout` to one that is not
+complete by then, and reads its clock for the freshness check after the whole
+request has arrived. `accepted` means that the
+action starts: a restart or a reboot then ends the connection, and the next
+status tells what became of it in `action`.
+
+### The report for support
+
+`report` makes the helper write what a person helping the administrator
+needs to see: what `diagnose` returns ([below](#the-administrators-login-over-ssh)),
+`system` (the host's operating system), `units` (for each of the three
+services what `systemctl show` says: `ActiveState`, `SubState`, `Result`,
+`NRestarts`, `ExecMainStatus`), `action` and `update` as the status has
+them, `for` (the nonce of the command that asked) and `log`: the last 80
+lines, each cut to 300 characters (and the oldest of them dropped until the whole report is at most 256 KiB), of the journal of `paranoid-server.service`
+(`server`), of the helper's own units (`helper`) and of the last update's
+installer log (`update`: only the installer's own lines, which begin with `[paranoid]`, from the last 64 KiB of the log; what the programs it ran wrote, the package manager among them, may name the host's own repositories and their credentials and is left out). The journals of the database and of the voice
+relay are not read: they name the addresses of people who call. The server
+writes no message, nickname, key or password to its journal.
+
+Asked through the server, the report goes to `report.json` in the helper's
+state directory, readable by root and the server's group, each one
+replacing the one before. `POST /v3/admin/server/support` with `{}` returns
+`{report}`; `404 report_missing` when there is none, `409 helper_missing` on
+a host without the helper. The helper answers a command before it acts, so
+the application asks until the report is `for` its own command. Asked over
+the administrator's SSH login, the report comes back in the result and
+nothing is left on the host.
+
+### The administrator's login over SSH
+
+A server that does not answer cannot pass a command on. The installer
+therefore adds one line to root's `authorized_keys` for a server with an
+administration key (`paranoid-helper authorized-key <key>` prints it):
+
+`restrict,command="/opt/paranoid/bin/paranoid-helper repair" ssh-ed25519 <key> paranoid-administrator`
+
+The SSH key is the administration key itself, in OpenSSH's form. Its login
+gets no shell, terminal or forwarding: only `paranoid-helper repair`, which
+reads one request from
+standard input within ten seconds and then the server's configuration as it
+is at that moment (`/etc/paranoid/identity.env`, refused unless it is root's
+and nobody else can write it), so a request is judged by the key the server
+has now. The request is a signed command as above, or the order
+of an update followed by its payload (which has 15 minutes to arrive). It checks the request
+exactly as `maintain` does, with the same store of used nonces, and accepts
+one more command, `diagnose`, which the socket refuses with
+`command_unknown`. The result of `report` there carries the report itself (`report`). It answers with one line, `{"state":"accepted"}` or
+`{"error": <code>, "at": <the host's clock>}`, and after an accepted request
+with a second line when the action has ended: `{"result": ...}` with the
+record the status shows in `action` or `update`. The action, or the installation of an update whose payload has arrived, runs whether or
+not the login is still there to hear of it. A reboot's result is what
+systemd answered to the request; the login may end before it arrives. A
+refused update is answered at once, without reading the payload. Before an
+accepted update is installed, under the installer's locks, the helper reads
+the configuration again and installs nothing if the key or the realm is no
+longer the one that signed. `diagnose` changes nothing and returns
+`{command, at, state, release, services, disk: {free, total}, memory:
+{available, total}, certificate, listening}`: the installed build, the
+state systemd gives for each of the three services (`active`, `inactive`,
+`failed`, …, or `unknown`), bytes of disk and memory, the certificate as
+`valid`, `ended` (it parses and its time is past), `missing` or `unknown` (also a file that is not a certificate), and whether anything accepts a
+connection at the server's address. The line is kept by `paranoid-helper administrator-login`, which the
+installer runs as the unit `paranoid-administrator-login.service` (an update
+from the app runs the installer inside the helper's unit, where root's home
+is out of reach). It makes the file agree with the configuration: one line
+for the administration key, none for a server without one. Only a line of
+exactly this form is replaced or removed; every other line stays byte for
+byte, also one of the owner's that ends in the same name. The new file is
+written beside the old one and moved over it. A configuration that cannot be
+trusted, a bad key or a failed write changes nothing and fails the
+installer's run. An `authorized_keys` that is a symbolic link is left alone.
+
+### Updating the server from the app
+
+The administrator's app carries the server payload (`install.sh` and the
+server binary, the archive an installation over SSH sends) and updates the
+server with it; the server downloads nothing.
+
+1. `PUT /v3/admin/server/update/<digest>/<index>` takes a piece of the
+   payload as the raw request body, as an attachment's chunk travels:
+   `<digest>` is the SHA-256 of the whole payload (64 hex digits), `<index>`
+   the number of the piece from 0 (at most 31), and a piece is at most 1 MiB;
+   the session signature covers the piece's own SHA-256. The server keeps
+   the pieces of one payload in memory, for at most 15 minutes; a piece of
+   another digest starts over; an order for another digest than the one
+   being uploaded is refused and leaves the upload as it is. Answer:
+   `{digest, index, staged}` with the bytes held; `409 payload_invalid` for
+   an empty piece. A payload is a handful of requests, well inside the
+   server's limit on requests a second.
+2. `POST /v3/admin/server/update` takes the order
+   `{release, digest, size, issued, nonce, signature}`: the build number of
+   the payload, its SHA-256 and length (at most 32 MiB), and the time, nonce
+   and signature as for a command. The signature is over the length-prefixed
+   fields `paranoid-admin-update-v1`, the server's realm, `release`,
+   `digest`, `size`, `issued`, `nonce`. The server checks the signature
+   (`403` as for a command), puts the pieces together (`409 payload_invalid`
+   when one is missing or the length or digest differ) and hands the order's
+   line and then the bytes to the helper on one connection. It waits for the helper's answer up to 35 seconds (`503 helper_unavailable` after that); the route has 45 seconds and the engine waits 50, so the helper's answer is the one that arrives.
+
+A helper takes one update at a time: it holds a lock from before it reads
+the order until the update is installed or given up, and another order
+meanwhile gets `409 update_busy`. A `restart`, a `reboot` and a `cleanup` hold a share of the same lock until they are done (together, so one command does not keep another out): none of them runs while the helper itself receives or installs an update (through this route or the administrator's SSH login), which a reboot would cut short before the new build is checked and rolled back, and no such update begins under one of them. An installation over SSH from the app and an automatic deployment hold the installer's own locks, not this one: the helper still takes a reboot under them. From the moment a reboot is asked of the system an update is refused until the machine has gone down and come up, with `409 reboot_pending`, or with `update_busy` for as long as the reboot command itself or another command still holds the lock (the lock is looked at first, so `update_busy` does not say that no reboot is pending) (the system only queues a reboot): the helper notes each asking in `/run/paranoid-helper`, which the system empties at boot, before it asks, and asks nothing when it cannot note it. A reboot that was cancelled by hand, or that the system was asked for and answered with a failure (the answer does not prove that it was not taken), leaves updates refused until the next boot. The helper checks the order itself, as it checks a command, refuses a
+`release` below the installed build with `409 update_older` (the greater of its own build number and the installed server's, which it asks with `paranoid-server release`, run as the unprivileged service user without an environment: an automatic deployment replaces the server alone, and what it brought never runs as root), reads exactly `size` bytes
+within 30 seconds of the connection into `/var/lib/paranoid-helper/update` (root only) and
+compares their SHA-256 with the signed `digest` (`409 payload_invalid`).
+A refused order's payload is read off the connection and dropped before the
+refusal is written. Only then it answers `accepted`, and the route returns
+`{state: "accepted", release}`. Then, holding the installer's locks so that no installation over
+SSH and no automatic deployment runs beside it, it compares the order with the installed build once more (a deployment may have finished while the payload was on its way; an order that is older by then is recorded as `failed` and nothing is changed), it unpacks the payload, keeps the present
+`paranoid-server` and `paranoid-helper` binaries as `*.before-update` (the deployment receiver's fallback `paranoid-server.previous` is not touched; the receiver takes the installer's lock too, so an automatic deployment and an update never replace the binaries at the same time), and runs
+the payload's `install.sh --binary ./paranoid-server --ip <address>` with the IPv4 address of the server's realm (the installer would otherwise choose the address of the default route, which on a host with several addresses is another one), as an update over SSH
+does: keys, data, the administrator and the administration key stay, the
+services restart, and the installer's health check must pass. If the
+installer fails, the helper moves the previous binaries back and restarts
+the server on them. The status tells it in `update` with `running`, then
+`done` or `failed`; the installer's output of the last update is in
+`/var/lib/paranoid-helper/update.log` on the host, for root. A rollback restores the
+binaries only: units and configuration the failed installer already wrote
+stay as it left them.
+
+## Environment
+
+| Variable | Required | Meaning |
+| --- | --- | --- |
+| `PARANOID_MODE` | yes | `identity-v3` (production) or `identity-v3-local` (loopback tests) |
+| `PARANOID_DATABASE_URL` | yes | PostgreSQL URL over a private Unix socket |
+| `PARANOID_BIND` | yes | `<ipv4>:38444` |
+| `PARANOID_REVIEWED_IDENTITY_V3_IP` | yes | Must equal the bind IP; guards against binding the wrong address |
+| `PARANOID_TLS_CERT`, `PARANOID_TLS_KEY` | yes | PEM files |
+| `PARANOID_KEY_REALM`, `PARANOID_KEY_PIN` | for `identity-v3-init` | Realm URL and SHA-256 of the TLS public key |
+| `PARANOID_TURN_SECRET_FILE`, `PARANOID_TURN_RELAY_IP` | no | Enable TURN credentials; the file holds 64 lowercase hex characters, mode 0400 or 0600. With them the server also holds group calls and listens on UDP 34782 of the relay's address (deploy) |
+| `PARANOID_PUSH_CREDENTIAL_FILE` | no | Enable legacy FCM wakes |
+| `PARANOID_PUSH_RELAY` | no | Push relay base URL, default `https://push.paranoid.global`; `off` turns relay wakes off |
+| `PARANOID_ADMIN_KEY`, `PARANOID_HELPER_SOCKET` | no | The public administration key (64 hex digits) and the socket of the root helper; with both and an administrator the server hands signed commands to the helper. `PARANOID_HELPER_STATE` names the helper's state directory, `/var/lib/paranoid-helper` by default |
+| `PARANOID_ADMIN_OWNER` | no | Address of the registry record of the administrator's nickname. With it the server is closed: only the administrator, members and invited people can enroll ([identity](../protocol/identity.md#closed-servers-and-invitations)) |
+| `PARANOID_NETWORK` | no | Nickname registry network: `mainnet` by default, `devnet` for tests. `identity-v3-init` pins it in the database; the server refuses to start when it is set and differs from the database ([identity](../protocol/identity.md#nickname-registry-solana)) |
+| `PARANOID_REGISTRAR_KEYPAIR_FILE` | no | Serve the registrar routes: Solana keypair JSON that must be the registrar key of the network's registry program, or the server does not start |
+| `PARANOID_REGISTRAR_PER_HOUR`, `PARANOID_REGISTRAR_PER_DAY` | no | Transactions the registrar signs per rolling hour (default 20) and day (default 60). Profile photos have their own numbers, 20 signatures an hour and 100 a day and the chain read for three requests in ten seconds, which no setting changes ([profile](../protocol/profile.md#paid-by-the-registrar)) |
+| `PARANOID_REGISTRY_RPC` | no | Solana RPC read alone. Unset: the network's public endpoint (`https://api.mainnet-beta.solana.com` on Mainnet) with its public mirrors, two agreeing (ADR-0045). A URL that holds an access key is a secret: it is set in the host's environment file, not in the repository |
+| `PARANOID_TRIAL_UNTIL` | no | A trial server's end, Unix seconds (a positive 64-bit number) or `off` to end it, issue #439: kept in the database, which takes it when it differs from the value taken last; the administrator changes it with `POST /v3/admin/trial` (engine `set_trial`; both apps offer it on the server's card); open invitations are shortened to the end; a server before release 21 ignores it ([identity](../protocol/identity.md), deploy) |
+| `PARANOID_PEOPLE` | no | The number of people this host serves comfortably, 1 to 100000, instead of the number the server works out from the host's processors and memory when it starts ([transport](../protocol/transport.md#capacity)); a number whose sockets do not fit into the open files is lowered to what fits. The limits follow from it |
+| `RES_OPTIONS` | no | Not read by the server but by the system's name resolver. The installer's unit sets `single-request-reopen timeout:1 attempts:3`: on some hosters' networks one of the two lookups glibc sends from one socket is lost, or a name server loses questions, and every new connection would then wait 5 seconds; a lost question is asked again after one second (deploy also names the name servers the server is given) |
+| `PARANOID_ANDROID_UPDATE_ROOT` | no | Directory served as the APK feed |
+| `PARANOID_AVATAR_SERVER_MB` | no | Storage for the files of profile photos on the whole server, in MiB (default 1024); `0` turns photos off: none is accepted and none the server has is served; the installer keeps the line (ADR-0034) |
+| `PARANOID_ATTACHMENT_MEMBER_MB`, `PARANOID_ATTACHMENT_SERVER_MB` | no | Attachment storage per member (default 1024) and for the whole server (default 20480), in MiB; `0` turns attachments off (ADR-0019) |
+| `PARANOID_REGISTRY_FIXTURE` | no, `identity-v3-local` only | JSON registry fixture instead of a Solana network |
+| `PARANOID_LOCAL_SESSION_SECONDS`, `PARANOID_LOCAL_WAIT_SECONDS`, `PARANOID_LOCAL_SOCKET_SECONDS` | no, `identity-v3-local` only | Shorter session lifetime (default 300), long-poll wait (20) and age at which a socket retires (120) for tests; rejected in production mode |
+
+Secrets are passed as file paths, never as values.
+
+## Commands
+
+| Command | Effect |
+| --- | --- |
+| `paranoid-server` | Run the server |
+| `paranoid-server identity-v3-init` | Create the identity-v3 schema in an empty database and store realm, pin and the registry network |
+| `paranoid-server account-delete <nickname>` | Delete that member's account as the route does ([identity](../protocol/identity.md#account-deletion)), for a request made without the app; prints `{name, deleted}`. Needs `PARANOID_DATABASE_URL`; runs beside the server |
+| `paranoid-server voice-turn-capabilities` | Print the TURN issuer version |
+| `paranoid-server capacity` | Measure the host and print what the server takes it for: `{people, online, bound, cores, speed, verifications, memory}`. Reads nothing but the host and changes nothing |
+| `paranoid-server release` | Print the build number (`server/RELEASE`); the root helper asks the installed server before an update |
+| `paranoid-server maintain` | The root helper: read one signed command, or the order of an update and its payload, from standard input, answer on standard output, run its action. Needs `PARANOID_ADMIN_KEY` and `PARANOID_KEY_REALM`; meant for the helper unit only |
+| `paranoid-server repair` | The root helper for the administration key's SSH login ([above](#the-administrators-login-over-ssh)): one signed request from standard input, the answer and the result on standard output |
+| `paranoid-server authorized-key <administration key>` | Print the `authorized_keys` line that lets that key start `paranoid-helper repair` and nothing else |
+| `paranoid-server administrator-login` | Make root's `authorized_keys` agree with the configuration's administration key; prints `written`, `unchanged`, `none` or `linked`. Run by `paranoid-administrator-login.service` |
+| `paranoid-server check-administrator <owner address>` | Exit 0 if the address is one `PARANOID_ADMIN_OWNER` accepts; the installer asks before it changes a host |
+| `paranoid-server reports` | Print the reports of the last 90 days, oldest first, one JSON object per line, read 100 at a time: `id`, `created`, `reporter`, `reported` (nicknames), `banned`, `reason`, `comment`, `messages` |
+| `paranoid-server ban <nickname>` | Ban a member: its phone is refused from then on and the nickname cannot enroll here again. There is no unban |
+
+`reports` and `ban` run next to the running server with the same
+`PARANOID_DATABASE_URL`, as the service user. Reported messages are plain
+text the reporter chose to disclose; the server cannot check them against
+the encrypted originals (ADR-0017).
+
+The server refuses to start on a database created for another mode.

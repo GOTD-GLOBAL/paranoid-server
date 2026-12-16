@@ -1,0 +1,1752 @@
+//! RFC-0020: FCM wake gateway — token registration over the signed session and
+//! content-free wakes against a local fake OAuth/FCM endpoint. No Google traffic.
+use base64::Engine;
+use paranoid_key_protocol::{digest, transcript, Identity};
+mod common;
+use paranoid_server::self_service::PushConfig;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use std::{
+    process::Command,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+const REALM: &str = "https://127.0.0.2:38443";
+
+async fn database() -> PgPool {
+    common::database("push", REALM).await.0
+}
+
+/// Fake Google: /token issues a bearer, /send records wakes and answers per token.
+#[derive(Default)]
+struct Fake {
+    token_requests: usize,
+    sends: Vec<(String, Value)>,
+    assertions: Vec<String>,
+}
+
+async fn fake_google(state: Arc<Mutex<Fake>>) -> String {
+    use axum::{extract::State, routing::post, Json, Router};
+    let router = Router::new()
+        .route(
+            "/token",
+            post(|State(s): State<Arc<Mutex<Fake>>>, body: String| async move {
+                let mut f = s.lock().unwrap();
+                f.token_requests += 1;
+                let assertion = body
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("assertion="))
+                    .unwrap()
+                    .to_owned();
+                f.assertions.push(assertion);
+                Json(json!({"access_token":"fake-access","expires_in":3600,"token_type":"Bearer"}))
+            }),
+        )
+        .route(
+            "/v1/projects/{project}/messages:send",
+            post(
+                |State(s): State<Arc<Mutex<Fake>>>,
+                 axum::extract::Path(project): axum::extract::Path<String>,
+                 headers: axum::http::HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    assert_eq!(project, "test-project");
+                    assert_eq!(headers["authorization"], "Bearer fake-access");
+                    let token = body["message"]["token"].as_str().unwrap().to_owned();
+                    s.lock().unwrap().sends.push((token.clone(), body));
+                    if token == "dead-token" {
+                        (
+                            axum::http::StatusCode::NOT_FOUND,
+                            Json(json!({"error":{"status":"NOT_FOUND","details":[{"errorCode":"UNREGISTERED"}]}})),
+                        )
+                    } else {
+                        (axum::http::StatusCode::OK, Json(json!({"name":"projects/x/messages/1"})))
+                    }
+                },
+            ),
+        )
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    url
+}
+
+fn credential_file(google: &str) -> tempfile_path::Temp {
+    let key = Command::new("openssl")
+        .args([
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:2048",
+        ])
+        .output()
+        .unwrap();
+    assert!(key.status.success());
+    let pem = String::from_utf8(key.stdout).unwrap();
+    let file = tempfile_path::Temp::new("push-credential.json");
+    std::fs::write(
+        &file.path,
+        json!({"type":"service_account","project_id":"test-project","private_key":pem,
+            "client_email":"gw@test-project.iam.gserviceaccount.com","token_uri":format!("{google}/token")})
+        .to_string(),
+    )
+    .unwrap();
+    file
+}
+
+mod tempfile_path {
+    pub struct Temp {
+        pub path: std::path::PathBuf,
+    }
+    impl Temp {
+        pub fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("paranoid-push-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self {
+                path: dir.join(name),
+            }
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.path.parent().unwrap());
+        }
+    }
+}
+
+async fn serve(db: &PgPool, push: Option<PushConfig>) -> String {
+    common::serve(db, common::app(db, None, push).await).await.0
+}
+
+fn identity() -> Identity {
+    Identity::create(REALM, &"a".repeat(64), "curve", "prekey").unwrap()
+}
+
+fn sign(i: &Identity, domain: &str, value: &Value, names: &[&str], suffix: &[&str]) -> String {
+    let values: Vec<String> = names
+        .iter()
+        .map(|n| {
+            value[n]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value[n].to_string())
+        })
+        .collect();
+    let mut fields = vec![domain];
+    fields.extend(values.iter().map(String::as_str));
+    fields.extend_from_slice(suffix);
+    vodozemac::Ed25519SecretKey::from_base64(&i.auth_secret)
+        .unwrap()
+        .sign(&transcript(&fields))
+        .to_base64()
+}
+
+async fn seed(db: &PgPool) -> Identity {
+    let i = identity();
+    sqlx::query("INSERT INTO ss_accounts VALUES($1,$2,'active')")
+        .bind(&i.credential.account)
+        .bind(&i.credential.root)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO ss_devices VALUES($1,$2,$3,$4,$5)")
+        .bind(&i.credential.account)
+        .bind(&i.credential.device)
+        .bind(&i.credential.auth)
+        .bind(i.credential.fingerprint())
+        .bind(serde_json::to_string(&i.credential).unwrap())
+        .execute(db)
+        .await
+        .unwrap();
+    i
+}
+
+async fn session(http: &reqwest::Client, url: &str, i: &Identity) -> Value {
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    let request = json!({"credential":i.credential.fingerprint(),"account":i.credential.account,
+        "device":i.credential.device,"purpose":"session","method":"POST","path":"/v2/session","body":digest(b"{}")});
+    let ch: Value = http
+        .post(format!("{url}/v2/auth/challenge"))
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let signature = sign(
+        i,
+        "paranoid-proof-v2",
+        &ch,
+        &[
+            "id",
+            "nonce",
+            "epoch",
+            "expires",
+            "realm",
+            "pin",
+            "account",
+            "device",
+            "credential",
+            "purpose",
+            "method",
+            "path",
+            "body",
+        ],
+        &[],
+    );
+    let r = http
+        .post(format!("{url}/v2/session"))
+        .header(
+            "Authorization",
+            format!("ParanoidV2 {}.{signature}", ch["id"].as_str().unwrap()),
+        )
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    r.json().await.unwrap()
+}
+
+async fn call(
+    http: &reqwest::Client,
+    url: &str,
+    i: &Identity,
+    s: &Value,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> reqwest::Response {
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let signature = sign(
+        i,
+        "paranoid-session-request-v1",
+        s,
+        &[
+            "id",
+            "epoch",
+            "expires",
+            "realm",
+            "pin",
+            "account",
+            "device",
+            "credential",
+        ],
+        &[&nonce, method, path, &digest(body.as_bytes())],
+    );
+    http.request(method.parse().unwrap(), format!("{url}{path}"))
+        .header(
+            "Authorization",
+            format!(
+                "ParanoidSessionV2 {}.{nonce}.{signature}",
+                s["id"].as_str().unwrap()
+            ),
+        )
+        .body(body.to_owned())
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn sends(fake: &Arc<Mutex<Fake>>, expected: usize) -> Vec<(String, Value)> {
+    for _ in 0..50 {
+        if fake.lock().unwrap().sends.len() >= expected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    fake.lock().unwrap().sends.clone()
+}
+
+#[tokio::test]
+async fn push_register_wake_content_free_rate_limited_and_dead_token_removed() {
+    let db = database().await;
+    let fake = Arc::new(Mutex::new(Fake::default()));
+    let google = fake_google(fake.clone()).await;
+    let credential = credential_file(&google);
+    let push = PushConfig::from_options(
+        Some(&credential.path),
+        Some(&format!("{google}/v1/projects/{{project}}/messages:send")),
+    )
+    .unwrap()
+    .unwrap();
+    let url = serve(&db, Some(push)).await;
+    let http = reqwest::Client::new();
+    let (alice, bob) = (seed(&db).await, seed(&db).await);
+    let sa = session(&http, &url, &alice).await;
+    let sb = session(&http, &url, &bob).await;
+
+    // Registration binds to the authenticated account/device; bad shapes rejected.
+    for bad in [
+        json!({"platform":"apns","token":"x"}).to_string(),
+        json!({"platform":"fcm","token":"bad token"}).to_string(),
+        json!({"platform":"fcm","token":"x".repeat(4097)}).to_string(),
+        json!({"platform":"fcm","token":"x","extra":1}).to_string(),
+        "{".to_owned(),
+    ] {
+        assert_eq!(
+            call(&http, &url, &bob, &sb, "POST", "/v2/push", &bad)
+                .await
+                .status(),
+            400
+        );
+    }
+    assert_eq!(
+        call(&http, &url, &bob, &sb, "GET", "/v2/push", "")
+            .await
+            .status(),
+        405,
+        "GET is not a push route"
+    );
+    let ok = call(
+        &http,
+        &url,
+        &bob,
+        &sb,
+        "POST",
+        "/v2/push",
+        &json!({"platform":"fcm","token":"bob-token"}).to_string(),
+    )
+    .await;
+    assert_eq!(ok.status(), 200);
+    assert_eq!(
+        ok.json::<Value>().await.unwrap(),
+        json!({"registered":true})
+    );
+    let row: (String, String, String) =
+        sqlx::query_as("SELECT device,platform,token FROM ss_push_tokens WHERE account=$1")
+            .bind(&bob.credential.account)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(
+        row,
+        (
+            bob.credential.device.clone(),
+            "fcm".into(),
+            "bob-token".into()
+        )
+    );
+
+    // A message to bob (not long-polling) produces exactly one content-free wake.
+    let text = |peer: &Identity| {
+        json!({"id":uuid::Uuid::new_v4().to_string(),"recipient":peer.credential.account,"ciphertext":"AQID"}).to_string()
+    };
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &alice,
+            &sa,
+            "POST",
+            "/v2/messages",
+            &text(&bob)
+        )
+        .await
+        .status(),
+        200
+    );
+    let sent = sends(&fake, 1).await;
+    assert_eq!(sent.len(), 1);
+    let (token, body) = &sent[0];
+    assert_eq!(token, "bob-token");
+    assert_eq!(body["message"]["data"], json!({"t":"wake"}));
+    assert_eq!(body["message"]["android"]["priority"], "high");
+    assert!(body["message"].get("notification").is_none());
+    let raw = body.to_string();
+    for secret in [
+        alice.credential.account.as_str(),
+        bob.credential.account.as_str(),
+        "AQID",
+        alice.credential.device.as_str(),
+    ] {
+        assert!(!raw.contains(secret), "wake must not carry {secret}");
+    }
+    // OAuth JWT: RS256 assertion, single token request cached afterwards.
+    {
+        let f = fake.lock().unwrap();
+        assert_eq!(f.token_requests, 1);
+        let parts: Vec<&str> = f.assertions[0].split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let claims: Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(parts[1])
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            claims["scope"],
+            "https://www.googleapis.com/auth/firebase.messaging"
+        );
+        assert_eq!(claims["iss"], "gw@test-project.iam.gserviceaccount.com");
+    }
+    // Second message within 10 s: rate-limited, no second wake.
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &alice,
+            &sa,
+            "POST",
+            "/v2/messages",
+            &text(&bob)
+        )
+        .await
+        .status(),
+        200
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(fake.lock().unwrap().sends.len(), 1);
+    // Message to alice (no token): nothing sent.
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &bob,
+            &sb,
+            "POST",
+            "/v2/messages",
+            &text(&alice)
+        )
+        .await
+        .status(),
+        200
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(fake.lock().unwrap().sends.len(), 1);
+    assert_eq!(
+        fake.lock().unwrap().token_requests,
+        1,
+        "access token is cached"
+    );
+
+    // Dead token: FCM says UNREGISTERED -> row removed.
+    let carol = seed(&db).await;
+    let sc = session(&http, &url, &carol).await;
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &carol,
+            &sc,
+            "POST",
+            "/v2/push",
+            &json!({"platform":"fcm","token":"dead-token"}).to_string()
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &alice,
+            &sa,
+            "POST",
+            "/v2/messages",
+            &text(&carol)
+        )
+        .await
+        .status(),
+        200
+    );
+    let sent = sends(&fake, 2).await;
+    assert_eq!(sent[1].0, "dead-token");
+    for _ in 0..50 {
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM ss_push_tokens WHERE account=$1")
+            .bind(&carol.credential.account)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        if n == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM ss_push_tokens WHERE account=$1")
+        .bind(&carol.credential.account)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "unregistered token deleted");
+
+    // Explicit unregister with empty token.
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &bob,
+            &sb,
+            "POST",
+            "/v2/push",
+            &json!({"platform":"fcm","token":""}).to_string()
+        )
+        .await
+        .status(),
+        200
+    );
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM ss_push_tokens WHERE account=$1")
+        .bind(&bob.credential.account)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    // Messages schema untouched: bob's inbox still has both messages.
+    let inbox = call(
+        &http,
+        &url,
+        &bob,
+        &sb,
+        "GET",
+        "/v2/messages?after=0&limit=20",
+        "",
+    )
+    .await;
+    assert_eq!(inbox.status(), 200);
+    assert_eq!(
+        inbox.json::<Value>().await.unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn push_disabled_server_authenticates_then_404_and_never_contacts_anyone() {
+    let db = database().await;
+    let url = serve(&db, None).await;
+    let http = reqwest::Client::new();
+    let bob = seed(&db).await;
+    let sb = session(&http, &url, &bob).await;
+    let unsigned = http
+        .post(format!("{url}/v2/push"))
+        .body(json!({"platform":"fcm","token":"x"}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unsigned.status(), 401);
+    let r = call(
+        &http,
+        &url,
+        &bob,
+        &sb,
+        "POST",
+        "/v2/push",
+        &json!({"platform":"fcm","token":"x"}).to_string(),
+    )
+    .await;
+    assert_eq!(r.status(), 404);
+    assert_eq!(r.json::<Value>().await.unwrap()["error"], "push_disabled");
+    let exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.ss_push_tokens') IS NOT NULL")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(
+        !exists,
+        "base v2 schema is untouched; the token table exists only with a configured gateway"
+    );
+}
+
+#[test]
+fn push_config_rejects_bad_credential_and_endpoint() {
+    let dir = tempfile_path::Temp::new("c.json");
+    std::fs::write(&dir.path, "{}").unwrap();
+    assert!(PushConfig::from_options(Some(&dir.path), None).is_err());
+    std::fs::write(&dir.path, json!({"project_id":"p","client_email":"e","token_uri":"http://evil/x","private_key":"nope"}).to_string()).unwrap();
+    assert!(PushConfig::from_options(Some(&dir.path), None).is_err());
+    assert!(PushConfig::from_options(None, None).unwrap().is_none());
+    let key = Command::new("openssl")
+        .args([
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:2048",
+        ])
+        .output()
+        .unwrap();
+    std::fs::write(&dir.path, json!({"project_id":"p","client_email":"e","token_uri":"https://oauth2.googleapis.com/token","private_key":String::from_utf8(key.stdout).unwrap()}).to_string()).unwrap();
+    assert!(PushConfig::from_options(Some(&dir.path), None)
+        .unwrap()
+        .is_some());
+    assert!(
+        PushConfig::from_options(Some(&dir.path), Some("http://10.0.0.1/x")).is_err(),
+        "override only loopback or https"
+    );
+}
+
+/// Fake push relay: records every posted handle; a handle whose bytes end in
+/// `gone` is reported gone.
+async fn fake_relay(seen: Arc<Mutex<Vec<String>>>) -> String {
+    fake_relay_timed(seen, Arc::default()).await
+}
+
+/// `fake_relay` that also notes in `times` when each handle arrived.
+async fn fake_relay_timed(
+    seen: Arc<Mutex<Vec<String>>>,
+    times: Arc<Mutex<Vec<std::time::Instant>>>,
+) -> String {
+    use axum::{extract::State, routing::post, Json, Router};
+    let router = Router::new()
+        // The relay sees this test server at its realm's address.
+        .route(
+            "/v1/address",
+            axum::routing::get(|| async { Json(json!({"address":"127.0.0.2"})) }),
+        )
+        .route(
+            "/v1/wake",
+            post(
+                move |State(s): State<Arc<Mutex<Vec<String>>>>, Json(body): Json<Value>| {
+                    let times = times.clone();
+                    async move {
+                        let arrived = std::time::Instant::now();
+                        let handles: Vec<String> = body["handles"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|h| h.as_str().unwrap().to_owned())
+                            .collect();
+                        assert_eq!(body.as_object().unwrap().len(), 1, "only handles");
+                        let results: Vec<&str> = handles
+                            .iter()
+                            .map(|h| {
+                                let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                                    .decode(h)
+                                    .unwrap();
+                                let earlier =
+                                    s.lock().unwrap().iter().filter(|seen| *seen == h).count();
+                                if raw.ends_with(b"flaky") && earlier < 2 {
+                                    if earlier == 0 {
+                                        "limited"
+                                    } else {
+                                        "failed"
+                                    }
+                                } else if raw.ends_with(b"limited")
+                                    && !s.lock().unwrap().iter().any(|seen| seen == h)
+                                {
+                                    "limited"
+                                } else if raw.ends_with(b"refused") {
+                                    "refused"
+                                } else if raw.ends_with(b"gone") {
+                                    "gone"
+                                } else {
+                                    "sent"
+                                }
+                            })
+                            .collect();
+                        times
+                            .lock()
+                            .unwrap()
+                            .extend(handles.iter().map(|_| arrived));
+                        s.lock().unwrap().extend(handles);
+                        Json(json!({ "results": results }))
+                    }
+                },
+            ),
+        )
+        .with_state(seen);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    url
+}
+
+/// A handle with a valid header (version 1, key id 1) and a recognisable tail.
+fn handle(tail: &str) -> String {
+    use paranoid_key_protocol::push_handle::{seal, Environment, Kind, Platform, WakeTarget};
+    let sealed = seal(
+        1,
+        &paranoid_key_protocol::push_handle::public_key(&[5u8; 32]),
+        &WakeTarget {
+            platform: Platform::Apns,
+            environment: Environment::Production,
+            kind: Kind::Message,
+            token: "abcd".into(),
+            server: "127.0.0.1".into(),
+            tag: "0011223344556677".into(),
+            expires: None,
+        },
+    )
+    .unwrap();
+    let mut raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&sealed)
+        .unwrap();
+    raw.extend_from_slice(tail.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+}
+
+async fn relay_seen(seen: &Arc<Mutex<Vec<String>>>, expected: usize) -> Vec<String> {
+    for _ in 0..50 {
+        if seen.lock().unwrap().len() >= expected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    seen.lock().unwrap().clone()
+}
+
+#[tokio::test]
+async fn relay_handles_wake_by_kind_and_gone_handles_are_removed() {
+    use paranoid_server::self_service::RelayConfig;
+    let db = database().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let relay_url = fake_relay(seen.clone()).await;
+    let relay = RelayConfig::from_option(Some(&relay_url), true).unwrap();
+    let url = serve(&db, PushConfig::with_relay(None, relay)).await;
+    let http = reqwest::Client::new();
+    let (alice, bob) = (seed(&db).await, seed(&db).await);
+    let sa = session(&http, &url, &alice).await;
+    let sb = session(&http, &url, &bob).await;
+
+    // Legacy FCM registration is refused without an FCM credential.
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &bob,
+            &sb,
+            "POST",
+            "/v2/push",
+            &json!({"platform":"fcm","token":"t"}).to_string()
+        )
+        .await
+        .status(),
+        404
+    );
+    for bad in [
+        json!({"relay":{"message":"not a handle","call":""}}).to_string(),
+        json!({"relay":{"message":"x".repeat(7000),"call":""}}).to_string(),
+        json!({"relay":{"message":""}}).to_string(),
+        json!({"relay":{"message":"","call":"","extra":""}}).to_string(),
+    ] {
+        assert_eq!(
+            call(&http, &url, &bob, &sb, "POST", "/v2/push", &bad)
+                .await
+                .status(),
+            400,
+            "{bad}"
+        );
+    }
+    // Two handles for the longest tokens fit the route's body limit.
+    let long = |kind| {
+        use paranoid_key_protocol::push_handle::{seal, Environment, Platform, WakeTarget};
+        seal(
+            1,
+            &paranoid_key_protocol::push_handle::public_key(&[5u8; 32]),
+            &WakeTarget {
+                platform: Platform::Fcm,
+                environment: Environment::Production,
+                kind,
+                token: "a".repeat(4096),
+                server: "127.0.0.1".into(),
+                tag: "0011223344556677".into(),
+                expires: None,
+            },
+        )
+        .unwrap()
+    };
+    use paranoid_key_protocol::push_handle::Kind;
+    let big = json!({"relay":{"message":long(Kind::Message),"call":long(Kind::Call)}}).to_string();
+    assert!(big.len() > 8192);
+    assert_eq!(
+        call(&http, &url, &bob, &sb, "POST", "/v2/push", &big)
+            .await
+            .status(),
+        200
+    );
+    let (message, call_handle) = (handle("msg"), handle("call"));
+    let ok = call(
+        &http,
+        &url,
+        &bob,
+        &sb,
+        "POST",
+        "/v2/push",
+        &json!({"relay":{"message":message,"call":call_handle}}).to_string(),
+    )
+    .await;
+    assert_eq!(ok.status(), 200);
+    assert_eq!(
+        ok.json::<Value>().await.unwrap(),
+        json!({"registered":true,"relay":relay_url})
+    );
+
+    let submit = |wake: Option<&str>| {
+        let mut body = json!({"id":uuid::Uuid::new_v4().to_string(),
+            "recipient":bob.credential.account,"ciphertext":"AQID"});
+        if let Some(w) = wake {
+            body["wake"] = json!(w);
+        }
+        body.to_string()
+    };
+    // No wake field: a message wake.
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &alice,
+            &sa,
+            "POST",
+            "/v2/messages",
+            &submit(None)
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(relay_seen(&seen, 1).await, vec![message.clone()]);
+    // `none` (receipts): no wake. `call`: the call handle, not held back by the
+    // per-account message interval.
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &alice,
+            &sa,
+            "POST",
+            "/v2/messages",
+            &submit(Some("none"))
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &alice,
+            &sa,
+            "POST",
+            "/v2/messages",
+            &submit(Some("call"))
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        relay_seen(&seen, 2).await,
+        vec![message.clone(), call_handle.clone()]
+    );
+    // A second message within the interval is held back.
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &alice,
+            &sa,
+            "POST",
+            "/v2/messages",
+            &submit(Some("message"))
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &alice,
+            &sa,
+            "POST",
+            "/v2/messages",
+            &submit(Some("bogus"))
+        )
+        .await
+        .status(),
+        400
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    // ... and gets one trailing wake when the interval ends.
+    for _ in 0..120 {
+        if seen.lock().unwrap().len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(seen.lock().unwrap().last(), Some(&message));
+    assert_eq!(seen.lock().unwrap().len(), 3);
+
+    // A handle the relay reports gone is deleted; an empty handle unregisters.
+    let gone = handle("gone");
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &bob,
+            &sb,
+            "POST",
+            "/v2/push",
+            &json!({"relay":{"message":"","call":gone}}).to_string()
+        )
+        .await
+        .status(),
+        200
+    );
+    let kinds: Vec<String> =
+        sqlx::query_scalar("SELECT kind FROM ss_push_handles WHERE account=$1")
+            .bind(&bob.credential.account)
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(kinds, vec!["call".to_owned()]);
+    // Without a message handle a message wakes nobody; the call handle is
+    // only for calls.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &alice,
+            &sa,
+            "POST",
+            "/v2/messages",
+            &submit(Some("message"))
+        )
+        .await
+        .status(),
+        200
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &alice,
+            &sa,
+            "POST",
+            "/v2/messages",
+            &submit(Some("call"))
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(relay_seen(&seen, 4).await.last(), Some(&gone));
+    for _ in 0..50 {
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM ss_push_handles WHERE account=$1")
+            .bind(&bob.credential.account)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        if left == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM ss_push_handles WHERE account=$1")
+        .bind(&bob.credential.account)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "gone handle was not deleted");
+
+    // A phone with only a message handle gets a message wake for a call.
+    let only = handle("only");
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &bob,
+            &sb,
+            "POST",
+            "/v2/push",
+            &json!({"relay":{"message":only,"call":""}}).to_string()
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &alice,
+            &sa,
+            "POST",
+            "/v2/messages",
+            &submit(Some("call"))
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(relay_seen(&seen, 5).await.last(), Some(&only));
+
+    // A relay that refuses this server's address is no longer named to the
+    // phone; a later accepted wake names it again.
+    let refused = handle("refused");
+    let register = |message: &str| json!({"relay":{"message":message,"call":""}}).to_string();
+    let answer: Value = call(
+        &http,
+        &url,
+        &bob,
+        &sb,
+        "POST",
+        "/v2/push",
+        &register(&refused),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(answer["relay"], json!(relay_url));
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &alice,
+            &sa,
+            "POST",
+            "/v2/messages",
+            &submit(None)
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(relay_seen(&seen, 6).await.last(), Some(&refused));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let answer: Value = call(&http, &url, &bob, &sb, "POST", "/v2/push", &register(&only))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(answer, json!({"registered": true}));
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &alice,
+            &sa,
+            "POST",
+            "/v2/messages",
+            &submit(None)
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(relay_seen(&seen, 7).await.last(), Some(&only));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let answer: Value = call(&http, &url, &bob, &sb, "POST", "/v2/push", &register(&only))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(answer["relay"], json!(relay_url));
+
+    // A message wake the relay holds back is tried once more after the
+    // interval.
+    let limited = handle("limited");
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &bob,
+            &sb,
+            "POST",
+            "/v2/push",
+            &register(&limited)
+        )
+        .await
+        .status(),
+        200
+    );
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &alice,
+            &sa,
+            "POST",
+            "/v2/messages",
+            &submit(None)
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(relay_seen(&seen, 8).await.last(), Some(&limited));
+    for _ in 0..130 {
+        if seen.lock().unwrap().len() >= 9 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(seen.lock().unwrap().len(), 9);
+    assert_eq!(seen.lock().unwrap().last(), Some(&limited));
+}
+
+#[test]
+fn relay_option() {
+    use paranoid_server::self_service::RelayConfig;
+    assert!(RelayConfig::from_option(None, false).unwrap().is_some());
+    assert!(RelayConfig::from_option(Some("off"), false)
+        .unwrap()
+        .is_none());
+    assert!(
+        RelayConfig::from_option(Some("https://relay.example"), false)
+            .unwrap()
+            .is_some()
+    );
+    assert!(RelayConfig::from_option(Some("http://127.0.0.1:9"), false).is_err());
+    assert!(RelayConfig::from_option(Some("http://127.0.0.1:9"), true)
+        .unwrap()
+        .is_some());
+    assert!(RelayConfig::from_option(Some("http://10.0.0.1"), true).is_err());
+    for bad in [
+        "https://user:secret@relay.example",
+        "https://relay.example/?token=1",
+        "https://relay.example/#x",
+        "https://",
+        "ftp://relay.example",
+        "relay.example",
+    ] {
+        assert!(RelayConfig::from_option(Some(bad), false).is_err(), "{bad}");
+    }
+}
+
+/// A relay that sees this server at another address than its realm's is
+/// never named to phones (ADR-0023 point 9).
+#[tokio::test]
+async fn relay_seeing_another_address_is_not_named() {
+    use axum::{routing::get, Json, Router};
+    use paranoid_server::self_service::RelayConfig;
+    let router = Router::new().route(
+        "/v1/address",
+        get(|| async { Json(json!({"address":"198.51.100.9"})) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let db = database().await;
+    let relay = RelayConfig::from_option(Some(&relay_url), true).unwrap();
+    let url = serve(&db, PushConfig::with_relay(None, relay)).await;
+    let http = reqwest::Client::new();
+    let bob = seed(&db).await;
+    let sb = session(&http, &url, &bob).await;
+    let answer: Value = call(
+        &http,
+        &url,
+        &bob,
+        &sb,
+        "POST",
+        "/v2/push",
+        &json!({"relay":{"message":handle("m"),"call":""}}).to_string(),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(answer, json!({"registered": true}));
+}
+
+/// One `POST /v2/messages` authenticated by a one-request device proof.
+async fn proof_send(http: &reqwest::Client, url: &str, i: &Identity, body: &str) -> u16 {
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    let request = json!({"credential":i.credential.fingerprint(),"account":i.credential.account,
+        "device":i.credential.device,"purpose":"message","method":"POST","path":"/v2/messages",
+        "body":digest(body.as_bytes())});
+    let ch: Value = http
+        .post(format!("{url}/v2/auth/challenge"))
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let signature = sign(
+        i,
+        "paranoid-proof-v2",
+        &ch,
+        &[
+            "id",
+            "nonce",
+            "epoch",
+            "expires",
+            "realm",
+            "pin",
+            "account",
+            "device",
+            "credential",
+            "purpose",
+            "method",
+            "path",
+            "body",
+        ],
+        &[],
+    );
+    http.post(format!("{url}/v2/messages"))
+        .header(
+            "Authorization",
+            format!("ParanoidV2 {}.{signature}", ch["id"].as_str().unwrap()),
+        )
+        .body(body.to_owned())
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+/// A stored message wakes once, however it was authenticated; an exact
+/// retry wakes nobody again; a pending wake survives a transient failure.
+#[tokio::test]
+async fn relay_wakes_once_per_stored_message_for_sessions_and_proofs() {
+    use paranoid_server::self_service::RelayConfig;
+    let db = database().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let relay_url = fake_relay(seen.clone()).await;
+    let relay = RelayConfig::from_option(Some(&relay_url), true).unwrap();
+    let url = serve(&db, PushConfig::with_relay(None, relay)).await;
+    let http = reqwest::Client::new();
+    let (alice, bob) = (seed(&db).await, seed(&db).await);
+    let sa = session(&http, &url, &alice).await;
+    let sb = session(&http, &url, &bob).await;
+    let (message, call_handle) = (handle("m1"), handle("c1"));
+    let register = |m: &str, c: &str| json!({"relay":{"message":m,"call":c}}).to_string();
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &bob,
+            &sb,
+            "POST",
+            "/v2/push",
+            &register(&message, &call_handle)
+        )
+        .await
+        .status(),
+        200
+    );
+
+    // The same call knock sent twice (a lost response) rings once.
+    let knock = json!({"id":uuid::Uuid::new_v4().to_string(),"recipient":bob.credential.account,
+        "ciphertext":"AQID","wake":"call"})
+    .to_string();
+    for _ in 0..2 {
+        let r = call(&http, &url, &alice, &sa, "POST", "/v2/messages", &knock).await;
+        assert_eq!(r.status(), 200);
+    }
+    assert_eq!(relay_seen(&seen, 1).await, vec![call_handle.clone()]);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(seen.lock().unwrap().len(), 1, "a retried knock rang twice");
+
+    // A message sent with a one-request proof wakes too (after the interval
+    // the knock opened, as a trailing wake).
+    let text = json!({"id":uuid::Uuid::new_v4().to_string(),"recipient":bob.credential.account,
+        "ciphertext":"AQID"})
+    .to_string();
+    assert_eq!(proof_send(&http, &url, &alice, &text).await, 200);
+    assert_eq!(proof_send(&http, &url, &alice, &text).await, 200);
+    for _ in 0..150 {
+        if seen.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        seen.lock().unwrap().clone(),
+        vec![call_handle.clone(), message.clone()]
+    );
+
+    // limited, then failed, then sent: the pending wake gets through without
+    // another message.
+    let flaky = handle("flaky");
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &bob,
+            &sb,
+            "POST",
+            "/v2/push",
+            &register(&flaky, "")
+        )
+        .await
+        .status(),
+        200
+    );
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let text = json!({"id":uuid::Uuid::new_v4().to_string(),"recipient":bob.credential.account,
+        "ciphertext":"AQID"})
+    .to_string();
+    assert_eq!(
+        call(&http, &url, &alice, &sa, "POST", "/v2/messages", &text)
+            .await
+            .status(),
+        200
+    );
+    for _ in 0..400 {
+        if seen.lock().unwrap().iter().filter(|h| **h == flaky).count() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        seen.lock().unwrap().iter().filter(|h| **h == flaky).count(),
+        3
+    );
+}
+
+/// A long poll that waits is not yet a phone that hears: one that left its
+/// network keeps its request open on the server. A phone that fetched the
+/// knock says so with the cursor of its next request and is not woken by
+/// push; one that does not is woken after `Timing::heard`, so a call still
+/// rings.
+#[tokio::test]
+async fn a_long_poll_nobody_reads_does_not_swallow_the_wake() {
+    use paranoid_server::self_service::RelayConfig;
+    static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let db = database().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let times = Arc::new(Mutex::new(Vec::new()));
+    let relay_url = fake_relay_timed(seen.clone(), times.clone()).await;
+    let relay = RelayConfig::from_option(Some(&relay_url), true).unwrap();
+    let timing = paranoid_server::identity_v3::Timing {
+        looks: Some(&NOTES),
+        ..Default::default()
+    };
+    let router = paranoid_server::identity_v3::app_with_timing(
+        db.clone(),
+        None,
+        PushConfig::with_relay(None, relay),
+        Arc::new(common::NoRegistry),
+        timing,
+    )
+    .await
+    .unwrap();
+    let url = common::serve(&db, router).await.0;
+    let http = reqwest::Client::new();
+    let (alice, bob) = (seed(&db).await, Arc::new(seed(&db).await));
+    let sa = session(&http, &url, &alice).await;
+    let sb = session(&http, &url, &bob).await;
+    let (message, call_handle) = (handle("m1"), handle("c1"));
+    let register = json!({"relay":{"message":message,"call":call_handle}}).to_string();
+    let registered = call(&http, &url, &bob, &sb, "POST", "/v2/push", &register).await;
+    assert_eq!(registered.status(), 200);
+    let knock = || {
+        json!({"id":uuid::Uuid::new_v4().to_string(),"recipient":bob.credential.account,
+            "ciphertext":"AQID","wake":"call"})
+        .to_string()
+    };
+    // How often Bob's long polls have read an empty inbox and gone on
+    // waiting; one that waits adds to it with every tick.
+    let waits = format!("wait {}", bob.credential.account);
+    let waited = || {
+        NOTES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|n| **n == waits)
+            .count()
+    };
+    // Bob's request for what came after `after`; the cursor it brings.
+    let request = |after: i64| {
+        let (http, url, bob, sb) = (http.clone(), url.clone(), bob.clone(), sb.clone());
+        tokio::spawn(async move {
+            let path = format!("/v2/events?after={after}&limit=20");
+            let page: Value = call(&http, &url, &bob, &sb, "GET", &path, "")
+                .await
+                .json()
+                .await
+                .unwrap();
+            page["cursor"].as_i64().unwrap()
+        })
+    };
+    // A long poll of Bob that is known to wait: no other one is open, so
+    // the wait noted after the request began is its own.
+    let poll = |after: i64| {
+        let before = waited();
+        let poll = request(after);
+        async move {
+            for _ in 0..500 {
+                if waited() > before {
+                    return poll;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the long poll never started to wait");
+        }
+    };
+    let send = || async {
+        let sent = call(&http, &url, &alice, &sa, "POST", "/v2/messages", &knock()).await;
+        assert_eq!(sent.status(), 200);
+    };
+
+    // A phone that is there: it reads the knock and asks for what follows.
+    let waiting = poll(0).await;
+    send().await;
+    let first = waiting.await.unwrap();
+    assert!(first > 0, "the long poll did not bring the knock");
+    let waiting = poll(first).await;
+    // Something else stored meanwhile, which wakes nobody, does not ring
+    // the knock the phone already has.
+    let quiet = json!({"id":uuid::Uuid::new_v4().to_string(),
+        "recipient":bob.credential.account,"ciphertext":"AQID","wake":"none"})
+    .to_string();
+    let sent = call(&http, &url, &alice, &sa, "POST", "/v2/messages", &quiet).await;
+    assert_eq!(sent.status(), 200);
+    let second = waiting.await.unwrap();
+    assert!(second > first);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "a phone that has the knock was woken by push"
+    );
+
+    // The wake of a knock sent at `sent` is the `count`th the relay got, and
+    // it got there when the phone's time to fetch was over, not at once.
+    let rang_late = |sent: std::time::Instant, count: usize| {
+        let (seen, times, call_handle) = (seen.clone(), times.clone(), call_handle.clone());
+        async move {
+            assert_eq!(relay_seen(&seen, count).await, vec![call_handle; count]);
+            let arrived = times.lock().unwrap()[count - 1];
+            assert!(
+                arrived.duration_since(sent) >= Duration::from_secs(3),
+                "woken before its time"
+            );
+        }
+    };
+
+    // A phone that asks again without having the knock (the answer was
+    // lost on its way, the phone asks from where it was): a new request is
+    // no proof, and nothing fetched the knock in time.
+    let waiting = poll(second).await;
+    let sent = std::time::Instant::now();
+    send().await;
+    let third = waiting.await.unwrap();
+    assert!(third > second);
+    assert_eq!(request(second).await.unwrap(), third);
+    rang_late(sent, 1).await;
+
+    // A phone that is gone: the long poll is answered, and nobody asks again.
+    let waiting = poll(third).await;
+    let sent = std::time::Instant::now();
+    send().await;
+    assert!(waiting.await.unwrap() > third);
+    rang_late(sent, 2).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(seen.lock().unwrap().len(), 2, "one knock rang twice");
+}
+
+/// A phone moving from a direct FCM token to relay handles is woken once,
+/// through the relay, and turning notifications off stops both paths.
+#[tokio::test]
+async fn moving_to_the_relay_drops_the_direct_fcm_token() {
+    use paranoid_server::self_service::RelayConfig;
+    let db = database().await;
+    let fake = Arc::new(Mutex::new(Fake::default()));
+    let google = fake_google(fake.clone()).await;
+    let credential = credential_file(&google);
+    let fcm = PushConfig::from_options(
+        Some(&credential.path),
+        Some(&format!("{google}/v1/projects/{{project}}/messages:send")),
+    )
+    .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let relay_url = fake_relay(seen.clone()).await;
+    let relay = RelayConfig::from_option(Some(&relay_url), true).unwrap();
+    let url = serve(&db, PushConfig::with_relay(fcm, relay)).await;
+    let http = reqwest::Client::new();
+    let (alice, bob) = (seed(&db).await, seed(&db).await);
+    let sa = session(&http, &url, &alice).await;
+    let sb = session(&http, &url, &bob).await;
+    let push = |body: Value| {
+        let (http, url, bob, sb) = (&http, &url, &bob, &sb);
+        async move {
+            call(http, url, bob, sb, "POST", "/v2/push", &body.to_string())
+                .await
+                .status()
+        }
+    };
+    assert_eq!(
+        push(json!({"platform":"fcm","token":"old-token"})).await,
+        200
+    );
+    let message = handle("m2");
+    assert_eq!(
+        push(json!({"relay":{"message":message,"call":""}})).await,
+        200
+    );
+    let tokens: i64 = sqlx::query_scalar("SELECT count(*) FROM ss_push_tokens WHERE account=$1")
+        .bind(&bob.credential.account)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(tokens, 0, "the direct token went with the switch");
+    let text = || {
+        json!({"id":uuid::Uuid::new_v4().to_string(),"recipient":bob.credential.account,
+            "ciphertext":"AQID"})
+        .to_string()
+    };
+    assert_eq!(
+        call(&http, &url, &alice, &sa, "POST", "/v2/messages", &text())
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(relay_seen(&seen, 1).await, vec![message.clone()]);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(fake.lock().unwrap().sends.is_empty(), "woken twice");
+    // Notifications off: neither path wakes.
+    assert_eq!(push(json!({"relay":{"message":"","call":""}})).await, 200);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(
+        call(&http, &url, &alice, &sa, "POST", "/v2/messages", &text())
+            .await
+            .status(),
+        200
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(fake.lock().unwrap().sends.is_empty());
+}
+
+/// One transport per account, across configurations of the same database:
+/// a switch or opt-out made while direct FCM is off still holds when it
+/// comes back, and a switch back to a direct token drops relay handles.
+#[tokio::test]
+async fn one_push_transport_per_account_across_restarts() {
+    use paranoid_server::self_service::RelayConfig;
+    let db = database().await;
+    let fake = Arc::new(Mutex::new(Fake::default()));
+    let google = fake_google(fake.clone()).await;
+    let credential = credential_file(&google);
+    let fcm = || {
+        PushConfig::from_options(
+            Some(&credential.path),
+            Some(&format!("{google}/v1/projects/{{project}}/messages:send")),
+        )
+        .unwrap()
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let relay_url = fake_relay(seen.clone()).await;
+    let relay = || RelayConfig::from_option(Some(&relay_url), true).unwrap();
+    let http = reqwest::Client::new();
+    let (alice, bob) = (seed(&db).await, seed(&db).await);
+    let count = |table: &'static str| {
+        let (db, account) = (db.clone(), bob.credential.account.clone());
+        async move {
+            let query = match table {
+                "tokens" => "SELECT count(*) FROM ss_push_tokens WHERE account=$1",
+                _ => "SELECT count(*) FROM ss_push_handles WHERE account=$1",
+            };
+            sqlx::query_scalar::<_, i64>(query)
+                .bind(account)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+
+    // FCM and relay: a direct token.
+    let url = serve(&db, PushConfig::with_relay(fcm(), relay())).await;
+    let sb = session(&http, &url, &bob).await;
+    let r = call(
+        &http,
+        &url,
+        &bob,
+        &sb,
+        "POST",
+        "/v2/push",
+        &json!({"platform":"fcm","token":"old-token"}).to_string(),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(count("tokens").await, 1);
+
+    // Relay only: the phone opts out through the relay format.
+    let url = serve(&db, PushConfig::with_relay(None, relay())).await;
+    let sb = session(&http, &url, &bob).await;
+    let r = call(
+        &http,
+        &url,
+        &bob,
+        &sb,
+        "POST",
+        "/v2/push",
+        &json!({"relay":{"message":"","call":""}}).to_string(),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        count("tokens").await,
+        0,
+        "the direct token survived the opt-out"
+    );
+
+    // FCM back: nothing wakes the phone.
+    let url = serve(&db, PushConfig::with_relay(fcm(), relay())).await;
+    let sa = session(&http, &url, &alice).await;
+    let sb = session(&http, &url, &bob).await;
+    let text = || {
+        json!({"id":uuid::Uuid::new_v4().to_string(),"recipient":bob.credential.account,
+            "ciphertext":"AQID"})
+        .to_string()
+    };
+    assert_eq!(
+        call(&http, &url, &alice, &sa, "POST", "/v2/messages", &text())
+            .await
+            .status(),
+        200
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(fake.lock().unwrap().sends.is_empty());
+    assert!(seen.lock().unwrap().is_empty());
+
+    // Relay handles, then a rolled-back build registers a direct token and
+    // opts out: neither path wakes afterwards.
+    let r = call(
+        &http,
+        &url,
+        &bob,
+        &sb,
+        "POST",
+        "/v2/push",
+        &json!({"relay":{"message":handle("rb"),"call":""}}).to_string(),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    let r = call(
+        &http,
+        &url,
+        &bob,
+        &sb,
+        "POST",
+        "/v2/push",
+        &json!({"platform":"fcm","token":"back-token"}).to_string(),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        count("handles").await,
+        0,
+        "relay handles survived the switch back"
+    );
+    let r = call(
+        &http,
+        &url,
+        &bob,
+        &sb,
+        "POST",
+        "/v2/push",
+        &json!({"platform":"fcm","token":""}).to_string(),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(
+        call(&http, &url, &alice, &sa, "POST", "/v2/messages", &text())
+            .await
+            .status(),
+        200
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(fake.lock().unwrap().sends.is_empty());
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// A switch the server cannot take keeps the working registration; an
+/// opt-out in either format clears everything, also with its backend off.
+#[tokio::test]
+async fn refused_switches_keep_and_opt_outs_clear() {
+    use paranoid_server::self_service::RelayConfig;
+    let db = database().await;
+    let fake = Arc::new(Mutex::new(Fake::default()));
+    let google = fake_google(fake.clone()).await;
+    let credential = credential_file(&google);
+    let fcm = || {
+        PushConfig::from_options(
+            Some(&credential.path),
+            Some(&format!("{google}/v1/projects/{{project}}/messages:send")),
+        )
+        .unwrap()
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let relay_url = fake_relay(seen.clone()).await;
+    let relay = || RelayConfig::from_option(Some(&relay_url), true).unwrap();
+    let http = reqwest::Client::new();
+    let (alice, bob) = (seed(&db).await, seed(&db).await);
+    let text = || {
+        json!({"id":uuid::Uuid::new_v4().to_string(),"recipient":bob.credential.account,
+            "ciphertext":"AQID"})
+        .to_string()
+    };
+
+    // Relay only, with handles: a direct token is refused and the handles
+    // keep working.
+    let url = serve(&db, PushConfig::with_relay(None, relay())).await;
+    let sa = session(&http, &url, &alice).await;
+    let sb = session(&http, &url, &bob).await;
+    let message = handle("keep");
+    let push = |url: &str, sb: &Value, body: Value| {
+        let (http, url, bob, sb) = (http.clone(), url.to_owned(), &bob, sb.clone());
+        async move {
+            call(&http, &url, bob, &sb, "POST", "/v2/push", &body.to_string())
+                .await
+                .status()
+        }
+    };
+    assert_eq!(
+        push(&url, &sb, json!({"relay":{"message":message,"call":""}})).await,
+        200
+    );
+    assert_eq!(
+        push(&url, &sb, json!({"platform":"fcm","token":"new-token"})).await,
+        404
+    );
+    assert_eq!(
+        call(&http, &url, &alice, &sa, "POST", "/v2/messages", &text())
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(relay_seen(&seen, 1).await, vec![message.clone()]);
+
+    // FCM only (relay off): a relay-format opt-out is refused but clears.
+    let url = serve(&db, fcm()).await;
+    let sb = session(&http, &url, &bob).await;
+    assert_eq!(
+        push(&url, &sb, json!({"relay":{"message":"","call":""}})).await,
+        404
+    );
+    let left: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM ss_push_handles WHERE account=$1)+(SELECT count(*) FROM ss_push_tokens WHERE account=$1)",
+    )
+    .bind(&bob.credential.account)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+
+    // Both back: nothing wakes the phone.
+    let url = serve(&db, PushConfig::with_relay(fcm(), relay())).await;
+    let sa = session(&http, &url, &alice).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(
+        call(&http, &url, &alice, &sa, "POST", "/v2/messages", &text())
+            .await
+            .status(),
+        200
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(fake.lock().unwrap().sends.is_empty());
+}

@@ -1,0 +1,10912 @@
+//! RFC-0027 identity-login-v3 server tests (AUTH-01..05 subset) against real PostgreSQL.
+//! Registry RPC is a programmable fake here; live Devnet readback is tested separately.
+use paranoid_key_protocol::identity_v3::{
+    base58_encode, ChallengeRequestV3, IdentityChallengeV3, ProofRole, Purpose,
+};
+use paranoid_key_protocol::Identity;
+use paranoid_server::identity_v3::{RegistryFailure, RegistryVerifier};
+use serde_json::{json, Value};
+use sqlx::{postgres::PgPoolOptions, PgPool};
+use std::collections::HashMap;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
+use vodozemac::Ed25519SecretKey;
+
+const REALM: &str = "https://127.0.0.3:38444";
+
+#[derive(Default)]
+struct FakeRegistry {
+    calls: AtomicUsize,
+    names: Mutex<HashMap<String, ([u8; 32], u64)>>,
+    outage: Mutex<bool>,
+    /// Whether the registry has a history the server follows, and that
+    /// history: signatures with the accounts they touch, oldest first.
+    following: bool,
+    history: Mutex<Vec<(String, Vec<String>)>>,
+    /// The history cannot be read (the records still can).
+    history_outage: std::sync::atomic::AtomicBool,
+    /// Seconds the registry's clock is ahead of the wall clock.
+    ahead: std::sync::atomic::AtomicI64,
+    /// The oldest slot each proof was asked from.
+    asked_from: Mutex<Vec<Option<u64>>>,
+    /// The feed applies one more transaction while the next proof is read.
+    feed_moves_during_proof: Mutex<Option<sqlx::PgPool>>,
+}
+impl FakeRegistry {
+    /// The record of `u.name` holds `u`'s key at generation 1.
+    fn register(&self, u: &User) {
+        self.record(u, 1);
+    }
+    /// The record of `u.name` holds `u`'s key at `generation`.
+    fn record(&self, u: &User, generation: u64) {
+        self.names.lock().unwrap().insert(
+            u.name.clone(),
+            (*u.owner.public_key().as_bytes(), generation),
+        );
+    }
+}
+impl paranoid_server::registry_feed::RegistryFeed for FakeRegistry {
+    fn page<'a>(
+        &'a self,
+        before: Option<&'a str>,
+    ) -> paranoid_server::registry_feed::Reading<'a, Vec<paranoid_server::registry_feed::Entry>>
+    {
+        Box::pin(async move {
+            if self.history_outage.load(Ordering::SeqCst) {
+                return Err(RegistryFailure::Unavailable);
+            }
+            let history = self.history.lock().unwrap();
+            let end = match before {
+                None => history.len(),
+                Some(b) => history.iter().position(|(s, _)| s == b).unwrap_or(0),
+            };
+            Ok(history[..end]
+                .iter()
+                .enumerate()
+                .rev()
+                .map(
+                    |(i, (signature, _))| paranoid_server::registry_feed::Entry {
+                        signature: signature.clone(),
+                        slot: i as u64 + 1,
+                        failed: false,
+                    },
+                )
+                .collect())
+        })
+    }
+    fn now(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + self.ahead.load(Ordering::SeqCst)
+    }
+    fn accounts<'a>(
+        &'a self,
+        signature: &'a str,
+    ) -> paranoid_server::registry_feed::Reading<'a, Vec<String>> {
+        Box::pin(async move {
+            self.history
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(s, _)| s == signature)
+                .map(|(_, accounts)| accounts.clone())
+                .ok_or(RegistryFailure::Unavailable)
+        })
+    }
+    fn current<'a>(
+        &'a self,
+        name: &'a str,
+        _: Option<u64>,
+    ) -> paranoid_server::registry_feed::Reading<'a, paranoid_server::registry_feed::Current> {
+        Box::pin(async move {
+            self.names
+                .lock()
+                .unwrap()
+                .get(name)
+                .map(
+                    |(device, generation)| paranoid_server::registry_feed::Current {
+                        device: *device,
+                        generation: *generation,
+                    },
+                )
+                .ok_or(RegistryFailure::Invalid)
+        })
+    }
+}
+impl RegistryVerifier for FakeRegistry {
+    fn feed(&self) -> Option<&dyn paranoid_server::registry_feed::RegistryFeed> {
+        self.following
+            .then_some(self as &dyn paranoid_server::registry_feed::RegistryFeed)
+    }
+    fn verify_at<'a>(
+        &'a self,
+        name: &'a str,
+        owner: [u8; 32],
+        generation: u64,
+        min_slot: Option<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RegistryFailure>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            self.asked_from.lock().unwrap().push(min_slot);
+            let moving = self.feed_moves_during_proof.lock().unwrap().take();
+            if let Some(db) = moving {
+                sqlx::query("UPDATE id_registry_feed SET cursor='later', slot=COALESCE(slot,0)+1")
+                    .execute(&db)
+                    .await
+                    .unwrap();
+            }
+            self.verify(name, owner, generation).await
+        })
+    }
+    fn verify<'a>(
+        &'a self,
+        name: &'a str,
+        owner: [u8; 32],
+        generation: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RegistryFailure>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if *self.outage.lock().unwrap() {
+                return Err(RegistryFailure::Unavailable);
+            }
+            // The record of a name: its device key and its generation.
+            match self.names.lock().unwrap().get(name) {
+                Some((device, g)) if *device == owner && *g == generation => Ok(()),
+                _ => Err(RegistryFailure::Invalid),
+            }
+        })
+    }
+}
+
+struct User {
+    owner: Ed25519SecretKey,
+    name: String,
+}
+fn user(name: &str) -> User {
+    User {
+        owner: Ed25519SecretKey::new(),
+        name: name.into(),
+    }
+}
+fn device() -> Identity {
+    Identity::create(
+        REALM,
+        &"a".repeat(64),
+        "curve",
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .unwrap()
+}
+/// Address of the registry record of `name`.
+fn record_of(name: &str) -> String {
+    let v2 = paranoid_key_protocol::network::DEVNET.v2.as_ref().unwrap();
+    let program = paranoid_key_protocol::identity_v3::base58_decode32(v2.program).unwrap();
+    base58_encode(
+        &paranoid_key_protocol::registry_v2::name_address(&program, name)
+            .unwrap()
+            .0,
+    )
+}
+fn request(
+    u: &User,
+    d: &Identity,
+    purpose: Purpose,
+    generation: &str,
+    op: &str,
+) -> ChallengeRequestV3 {
+    request_at(u, d, purpose, generation, op, 1)
+}
+/// `request` for a given generation of the nickname's registry record.
+fn request_at(
+    u: &User,
+    d: &Identity,
+    purpose: Purpose,
+    generation: &str,
+    op: &str,
+    record_generation: u64,
+) -> ChallengeRequestV3 {
+    let owner = u.owner.public_key();
+    ChallengeRequestV3 {
+        purpose,
+        operation: op.into(),
+        genesis: paranoid_key_protocol::network::DEVNET.genesis.into(),
+        program: paranoid_key_protocol::network::DEVNET
+            .v2
+            .as_ref()
+            .unwrap()
+            .program
+            .into(),
+        identity: record_of(&u.name),
+        owner: base58_encode(owner.as_bytes()),
+        name: u.name.clone(),
+        credential_object: d.credential.clone(),
+        expected_generation: generation.into(),
+        record_generation: record_generation.to_string(),
+    }
+}
+fn op() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+struct Server {
+    url: String,
+    http: reqwest::Client,
+    db: PgPool,
+    registry: Arc<FakeRegistry>,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn database() -> (PgPool, String) {
+    let base = std::env::var("PARANOID_TEST_DATABASE_URL").unwrap();
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&base)
+        .await
+        .unwrap();
+    let name = format!("idv3_{}", uuid::Uuid::new_v4().simple());
+    sqlx::QueryBuilder::<sqlx::Postgres>::new("CREATE DATABASE ")
+        .push(&name)
+        .build()
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+    let url = base.replace("/postgres?", &format!("/{name}?"));
+    (
+        PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&url)
+            .await
+            .unwrap(),
+        url,
+    )
+}
+
+async fn server() -> Server {
+    let (db, _) = database().await;
+    paranoid_server::identity_v3::initialize(
+        &db,
+        REALM,
+        &"a".repeat(64),
+        &paranoid_key_protocol::network::DEVNET,
+    )
+    .await
+    .unwrap();
+    serve(db).await
+}
+async fn serve(db: PgPool) -> Server {
+    serve_with(db, None).await
+}
+/// A server that is closed when it has an administrator (ADR-0018).
+async fn serve_with(db: PgPool, administrator: Option<String>) -> Server {
+    serve_using(db, administrator, Arc::new(FakeRegistry::default())).await
+}
+
+/// The same database and registry behind a freshly started server: what the
+/// server keeps only in memory, such as its per-minute budgets, starts again.
+async fn restarted(s: Server, administrator: Option<String>) -> Server {
+    let (db, registry) = (s.db.clone(), s.registry.clone());
+    drop(s);
+    serve_using(db, administrator, registry).await
+}
+
+async fn serve_using(
+    db: PgPool,
+    administrator: Option<String>,
+    registry: Arc<FakeRegistry>,
+) -> Server {
+    // The registry is followed without the production minute between two
+    // passes; nothing else differs.
+    let timing = paranoid_server::identity_v3::Timing {
+        registry_period: std::time::Duration::from_millis(200),
+        ..Default::default()
+    };
+    serve_timed(db, administrator, registry, timing).await
+}
+
+/// A server with the limits of `timing`, as a host of another size has them.
+async fn serve_timed(
+    db: PgPool,
+    administrator: Option<String>,
+    registry: Arc<FakeRegistry>,
+    timing: paranoid_server::identity_v3::Timing,
+) -> Server {
+    let router = paranoid_server::identity_v3::app_with_admission(
+        db.clone(),
+        None,
+        None,
+        registry.clone(),
+        timing,
+        administrator,
+    )
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Server {
+        url,
+        http: reqwest::Client::new(),
+        db,
+        registry,
+        task,
+    }
+}
+
+async fn post(s: &Server, path: &str, body: &Value) -> (u16, Value) {
+    // Stay under the shared 8 auth-requests/second ingress window.
+    tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+    let r = s
+        .http
+        .post(format!("{}{path}", s.url))
+        .json(body)
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or(Value::Null))
+}
+
+async fn challenge(s: &Server, r: &ChallengeRequestV3) -> (u16, Value) {
+    post(
+        s,
+        "/v3/identity/challenge",
+        &serde_json::to_value(r).unwrap(),
+    )
+    .await
+}
+
+fn proofs(u: &User, d: &Identity, ch: &Value) -> Value {
+    let c: IdentityChallengeV3 = serde_json::from_value(ch.clone()).unwrap();
+    let auth = Ed25519SecretKey::from_base64(&d.auth_secret).unwrap();
+    let device_signature = auth
+        .sign(&c.transcript(ProofRole::Device).unwrap())
+        .to_base64();
+    if c.purpose == Purpose::Status {
+        json!({"id": c.id, "device_signature": device_signature})
+    } else {
+        let owner_signature = u
+            .owner
+            .sign(&c.transcript(ProofRole::Owner).unwrap())
+            .to_base64();
+        json!({"id": c.id, "owner_signature": owner_signature, "device_signature": device_signature})
+    }
+}
+
+async fn call(
+    s: &Server,
+    u: &User,
+    d: &Identity,
+    purpose: Purpose,
+    generation: &str,
+    op: &str,
+) -> (u16, Value) {
+    let (status, ch) = challenge(s, &request(u, d, purpose, generation, op)).await;
+    assert_eq!(status, 200, "challenge rejected: {ch}");
+    post(s, purpose.path(), &proofs(u, d, &ch)).await
+}
+
+/// Existing v2 device proof on /v2/auth/verify with the transport credential.
+async fn v2_status(s: &Server, d: &Identity) -> u16 {
+    let body = "{}";
+    let (status, ch) = post(
+        s,
+        "/v2/auth/challenge",
+        &json!({"account": d.credential.account, "device": d.credential.device,
+            "credential": d.credential.fingerprint(), "purpose": "status", "method": "POST",
+            "path": "/v2/auth/verify", "body": paranoid_key_protocol::digest(body.as_bytes())}),
+    )
+    .await;
+    if status != 200 {
+        return status;
+    }
+    let c: paranoid_key_protocol::ChallengeV2 = serde_json::from_value(ch).unwrap();
+    let sig = Ed25519SecretKey::from_base64(&d.auth_secret)
+        .unwrap()
+        .sign(&c.bytes())
+        .to_base64();
+    tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+    s.http
+        .post(format!("{}/v2/auth/verify", s.url))
+        .header("authorization", format!("ParanoidV2 {}.{sig}", c.id))
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+async fn send_message(s: &Server, from: &Identity, to: &str) -> (u16, Value) {
+    let body =
+        json!({"id": uuid::Uuid::new_v4().to_string(), "recipient": to, "ciphertext": "AQID"})
+            .to_string();
+    let (status, ch) = post(
+        s,
+        "/v2/auth/challenge",
+        &json!({"account": from.credential.account, "device": from.credential.device,
+            "credential": from.credential.fingerprint(), "purpose": "message", "method": "POST",
+            "path": "/v2/messages", "body": paranoid_key_protocol::digest(body.as_bytes())}),
+    )
+    .await;
+    assert_eq!(status, 200, "{ch}");
+    let c: paranoid_key_protocol::ChallengeV2 = serde_json::from_value(ch).unwrap();
+    let sig = Ed25519SecretKey::from_base64(&from.auth_secret)
+        .unwrap()
+        .sign(&c.bytes())
+        .to_base64();
+    tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+    let r = s
+        .http
+        .post(format!("{}/v2/messages", s.url))
+        .header("authorization", format!("ParanoidV2 {}.{sig}", c.id))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or(Value::Null))
+}
+
+async fn open_session(s: &Server, d: &Identity) -> paranoid_key_protocol::SessionV2 {
+    let (status, ch) = post(
+        s,
+        "/v2/auth/challenge",
+        &json!({"account": d.credential.account, "device": d.credential.device,
+            "credential": d.credential.fingerprint(), "purpose": "session", "method": "POST",
+            "path": "/v2/session", "body": paranoid_key_protocol::digest(b"{}")}),
+    )
+    .await;
+    assert_eq!(status, 200, "{ch}");
+    let c: paranoid_key_protocol::ChallengeV2 = serde_json::from_value(ch).unwrap();
+    let sig = Ed25519SecretKey::from_base64(&d.auth_secret)
+        .unwrap()
+        .sign(&c.bytes())
+        .to_base64();
+    tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+    s.http
+        .post(format!("{}/v2/session", s.url))
+        .header("authorization", format!("ParanoidV2 {}.{sig}", c.id))
+        .body("{}")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn session_call(
+    s: &Server,
+    d: &Identity,
+    session: &paranoid_key_protocol::SessionV2,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> u16 {
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let bytes = session.bytes(
+        &nonce,
+        method,
+        path,
+        &paranoid_key_protocol::digest(body.as_bytes()),
+    );
+    let sig = Ed25519SecretKey::from_base64(&d.auth_secret)
+        .unwrap()
+        .sign(&bytes)
+        .to_base64();
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let request = if method == "GET" {
+        s.http.get(format!("{}{path}", s.url))
+    } else {
+        s.http
+            .post(format!("{}{path}", s.url))
+            .body(body.to_owned())
+    };
+    request
+        .header(
+            "authorization",
+            format!("ParanoidSessionV2 {}.{nonce}.{sig}", session.id),
+        )
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn v2_auth_routes_cannot_register_accounts_in_v3_mode() {
+    let s = server().await;
+    let d = device();
+    for (path, body) in [
+        (
+            "/v2/auth/challenge",
+            json!({"credential": d.credential, "purpose": "register",
+            "method": "POST", "path": "/v2/registration/commit",
+            "body": paranoid_key_protocol::digest(b"{}")}),
+        ),
+        (
+            "/v2/auth/challenge",
+            json!({"account": d.credential.account, "device": d.credential.device,
+            "credential": d.credential.fingerprint(), "purpose": "register", "method": "POST",
+            "path": "/v2/registration/commit", "body": paranoid_key_protocol::digest(b"{}")}),
+        ),
+        (
+            "/v2/auth/challenge",
+            json!({"account": d.credential.account, "device": d.credential.device,
+            "credential": d.credential.fingerprint(), "purpose": "status", "method": "POST",
+            "path": "/v2/auth/verify", "body": paranoid_key_protocol::digest(b"{}")}),
+        ),
+    ] {
+        let (status, _) = post(&s, path, &body).await;
+        assert_eq!(status, 401, "{path} {body}");
+    }
+    for path in ["/v2/auth/verify", "/v2/session"] {
+        assert_eq!(post(&s, path, &json!({})).await.0, 401);
+    }
+    let accounts: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM ss_accounts)+(SELECT count(*) FROM ss_devices)+(SELECT count(*) FROM id_memberships)+(SELECT count(*) FROM id_bindings)")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(accounts, 0, "no rows created without a v3 commit");
+}
+
+#[tokio::test]
+async fn replacement_revokes_every_session_operation_of_the_old_device() {
+    let s = server().await;
+    let alice = user("alice_sess");
+    s.registry.register(&alice);
+    let (old, new) = (device(), device());
+    call(&s, &alice, &old, Purpose::Enroll, "0", &op()).await;
+    let session = open_session(&s, &old).await;
+    let push = r#"{"platform":"fcm","token":"t"}"#;
+    assert_eq!(
+        session_call(
+            &s,
+            &old,
+            &session,
+            "GET",
+            "/v2/messages?after=0&limit=20",
+            ""
+        )
+        .await,
+        200,
+        "session works before replacement"
+    );
+    call(&s, &alice, &new, Purpose::Replace, "1", &op()).await;
+    for (method, path, body) in [
+        ("GET", "/v2/messages?after=0&limit=20", ""),
+        ("GET", "/v2/events?after=0&limit=20", ""),
+        ("POST", "/v2/push", push),
+        ("GET", "/v2/voice/turn", ""),
+        (
+            "POST",
+            "/v2/messages",
+            r#"{"id":"11111111-1111-4111-8111-111111111111","recipient":"00","ciphertext":"AQ=="}"#,
+        ),
+    ] {
+        assert_eq!(
+            session_call(&s, &old, &session, method, path, body).await,
+            401,
+            "{method} {path} after replacement"
+        );
+    }
+    // A proof for a session obtained BEFORE replacement but redeemed after it must fail:
+    // the session is inserted only after the binding is rechecked under the lock.
+    let body = "{}";
+    let (status, ch) = post(
+        &s,
+        "/v2/auth/challenge",
+        &json!({"account": new.credential.account, "device": new.credential.device,
+            "credential": new.credential.fingerprint(), "purpose": "session", "method": "POST",
+            "path": "/v2/session", "body": paranoid_key_protocol::digest(body.as_bytes())}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let pending: paranoid_key_protocol::ChallengeV2 = serde_json::from_value(ch).unwrap();
+    let newer = device();
+    let mut tx = s.db.begin().await.unwrap();
+    sqlx::query("UPDATE id_memberships SET last_replace=NULL")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    call(&s, &alice, &newer, Purpose::Replace, "2", &op()).await;
+    let sig = Ed25519SecretKey::from_base64(&new.auth_secret)
+        .unwrap()
+        .sign(&pending.bytes())
+        .to_base64();
+    let late = s
+        .http
+        .post(format!("{}/v2/session", s.url))
+        .header("authorization", format!("ParanoidV2 {}.{sig}", pending.id))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    // Existing v2 contract: a revoked binding is a 409 conflict. No session is issued.
+    assert_eq!(
+        late.status().as_u16(),
+        409,
+        "stale proof redeemed after replacement"
+    );
+    let late: Value = late.json().await.unwrap();
+    assert_eq!(late["error"], "binding_conflict");
+    assert!(late.get("id").is_none());
+    // The old device cannot open a new session either.
+    let (status, _) = post(
+        &s,
+        "/v2/auth/challenge",
+        &json!({"account": old.credential.account, "device": old.credential.device,
+            "credential": old.credential.fingerprint(), "purpose": "session", "method": "POST",
+            "path": "/v2/session", "body": paranoid_key_protocol::digest(b"{}")}),
+    )
+    .await;
+    assert_eq!(status, 401);
+    let fresh = open_session(&s, &newer).await;
+    assert_eq!(
+        session_call(
+            &s,
+            &newer,
+            &fresh,
+            "GET",
+            "/v2/messages?after=0&limit=20",
+            ""
+        )
+        .await,
+        200
+    );
+}
+
+#[tokio::test]
+async fn ban_trigger_cannot_be_bypassed_by_application_sql() {
+    let s = server().await;
+    let alice = user("alice_trig");
+    s.registry.register(&alice);
+    let (d1, d2) = (device(), device());
+    call(&s, &alice, &d1, Purpose::Enroll, "0", &op()).await;
+    // Pre-create a second active transport account to try swapping in during a ban.
+    let spare = device();
+    sqlx::query("INSERT INTO ss_accounts VALUES($1,$2,'active')")
+        .bind(&spare.credential.account)
+        .bind(&spare.credential.root)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE id_memberships SET state='banned', account=$1")
+        .bind(&spare.credential.account)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let modes: Vec<String> =
+        sqlx::query_scalar("SELECT mode FROM ss_accounts WHERE account IN ($1,$2)")
+            .bind(&d1.credential.account)
+            .bind(&spare.credential.account)
+            .fetch_all(&s.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        modes,
+        ["revoked", "revoked"],
+        "both old and new account revoked"
+    );
+    for sql in [
+        "UPDATE id_memberships SET state='active'",
+        "UPDATE id_memberships SET account=(SELECT account FROM ss_accounts LIMIT 1)",
+    ] {
+        assert!(sqlx::query(sql).execute(&s.db).await.is_err(), "{sql}");
+    }
+    assert!(
+        sqlx::query("UPDATE ss_accounts SET mode='active' WHERE account=$1")
+            .bind(&d1.credential.account)
+            .execute(&s.db)
+            .await
+            .is_err(),
+        "no reactivation of a revoked transport account"
+    );
+    assert!(
+        sqlx::query(
+            "INSERT INTO id_memberships(membership,identity,owner,name,state,generation,account,operation,intent,result,last_replace,proof,record_generation) VALUES('m','i','o','n','banned',1,$1,'op','x','{}',NULL,'{}',1)"
+        )
+        .bind(&d2.credential.account)
+        .execute(&s.db)
+        .await
+        .is_err(),
+        "memberships start active"
+    );
+}
+
+#[tokio::test]
+async fn challenge_accepts_bodies_up_to_16_kib() {
+    let s = server().await;
+    let r = serde_json::to_string(&request(
+        &user("pad_user"),
+        &device(),
+        Purpose::Enroll,
+        "0",
+        &op(),
+    ))
+    .unwrap();
+    let padded = |size: usize| format!("{r}{}", " ".repeat(size - r.len()));
+    for (size, expected) in [(12_000, 200), (16_384, 200), (16_385, 413)] {
+        tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+        let status = s
+            .http
+            .post(format!("{}/v3/identity/challenge", s.url))
+            .header("content-type", "application/json")
+            .body(padded(size))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16();
+        assert_eq!(status, expected, "{size} bytes");
+    }
+}
+
+#[tokio::test]
+async fn initialization_ignores_a_hostile_search_path() {
+    let (db, url) = database().await;
+    sqlx::query("CREATE SCHEMA shadow")
+        .execute(&db)
+        .await
+        .unwrap();
+    let name = url
+        .split('/')
+        .nth(3)
+        .unwrap()
+        .split('?')
+        .next()
+        .unwrap()
+        .to_owned();
+    sqlx::QueryBuilder::<sqlx::Postgres>::new(format!(
+        "ALTER DATABASE {name} SET search_path = shadow"
+    ))
+    .build()
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    let db = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .unwrap();
+    paranoid_server::identity_v3::initialize(
+        &db,
+        REALM,
+        &"a".repeat(64),
+        &paranoid_key_protocol::network::DEVNET,
+    )
+    .await
+    .unwrap();
+    let placed: bool = sqlx::query_scalar("SELECT to_regclass('public.id_meta') IS NOT NULL AND to_regclass('shadow.id_meta') IS NULL")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(placed, "schema must be created in public");
+}
+
+#[tokio::test]
+async fn initialization_requires_empty_database_and_refuses_other_schemas() {
+    let (db, _) = database().await;
+    paranoid_server::identity_v3::initialize(
+        &db,
+        REALM,
+        &"a".repeat(64),
+        &paranoid_key_protocol::network::DEVNET,
+    )
+    .await
+    .unwrap();
+    assert!(
+        paranoid_server::identity_v3::initialize(
+            &db,
+            REALM,
+            &"a".repeat(64),
+            &paranoid_key_protocol::network::DEVNET
+        )
+        .await
+        .is_err(),
+        "never reinitialize a populated database"
+    );
+    // A database holding only the transport schema (the former v2 layout).
+    let (legacy, _) = database().await;
+    sqlx::raw_sql(include_str!("../self-service-schema.sql"))
+        .execute(&legacy)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO ss_meta(id,version,realm,pin) VALUES(1,2,$1,$2)")
+        .bind(REALM)
+        .bind("a".repeat(64))
+        .execute(&legacy)
+        .await
+        .unwrap();
+    assert!(
+        paranoid_server::identity_v3::initialize(
+            &legacy,
+            REALM,
+            &"a".repeat(64),
+            &paranoid_key_protocol::network::DEVNET
+        )
+        .await
+        .is_err(),
+        "never convert an existing database"
+    );
+    let registry = Arc::new(FakeRegistry::default());
+    assert!(
+        paranoid_server::identity_v3::app(legacy.clone(), None, None, registry)
+            .await
+            .is_err(),
+        "the runtime must refuse a database without the identity-v3 schema"
+    );
+}
+
+#[tokio::test]
+async fn legacy_registration_and_unknown_routes_are_absent() {
+    let s = server().await;
+    for path in [
+        "/v2/registration/challenge",
+        "/v2/registration/commit",
+        "/v1/enrollment/challenge",
+        "/v1/auth/challenge",
+        "/v0/messages",
+        "/v3/identity/lookup",
+    ] {
+        let (status, _) = post(&s, path, &json!({})).await;
+        assert_eq!(status, 404, "{path} must not be routed");
+    }
+    let health: Value = s
+        .http
+        .get(format!("{}/health", s.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["protocol"], "paranoid-identity-v3");
+    assert_eq!(health["admission"], "open");
+    assert_eq!(health["wake"], "submission-wake-v1");
+    assert_eq!(health["attachments"], "attachment-v1");
+    assert_eq!(health["groups"], "group-v1");
+    // Without a relay there is no forwarder: no group calls.
+    assert_eq!(health["group_calls"], "off");
+    assert_eq!(health["call_groups"], "off");
+    assert_eq!(health["avatars"], "avatar-v1");
+    assert_eq!(health["signals"], "signals-v1");
+    let mut fields: Vec<&str> = health
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "admission",
+            "attachments",
+            "avatars",
+            "call_groups",
+            "group_calls",
+            "groups",
+            "protocol",
+            "realtime",
+            "signals",
+            "status",
+            "wake"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn enroll_then_existing_transport_works_without_separate_registration() {
+    let s = server().await;
+    let (alice, bob) = (user("alice_one"), user("bob_one"));
+    s.registry.register(&alice);
+    s.registry.register(&bob);
+    let (da, db_) = (device(), device());
+    assert_eq!(v2_status(&s, &da).await, 401, "no account before login");
+    let (status, a) = call(&s, &alice, &da, Purpose::Enroll, "0", &op()).await;
+    assert_eq!(status, 200, "{a}");
+    assert_eq!(a["mode"], "active");
+    assert_eq!(a["generation"], "1");
+    assert_eq!(a["account"], da.credential.account);
+    assert_eq!(a["credential_fingerprint"], da.credential.fingerprint());
+    let keys: Vec<&str> = a.as_object().unwrap().keys().map(String::as_str).collect();
+    let mut sorted = keys.clone();
+    sorted.sort();
+    assert_eq!(
+        sorted,
+        [
+            "account",
+            "credential_fingerprint",
+            "device",
+            "generation",
+            "membership",
+            "mode",
+            "operation"
+        ]
+    );
+    assert_eq!(
+        call(&s, &bob, &db_, Purpose::Enroll, "0", &op()).await.0,
+        200
+    );
+    assert_eq!(v2_status(&s, &da).await, 200);
+    let (status, sent) = send_message(&s, &da, &db_.credential.account).await;
+    assert_eq!(status, 200, "{sent}");
+}
+
+#[tokio::test]
+async fn challenge_is_membership_independent_and_performs_no_rpc() {
+    let s = server().await;
+    let alice = user("alice_two");
+    s.registry.register(&alice);
+    let da = device();
+    call(&s, &alice, &da, Purpose::Enroll, "0", &op()).await;
+    let calls = s.registry.calls.load(Ordering::SeqCst);
+    let stranger = user("stranger_x");
+    let shape = |v: &Value| {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    };
+    let (s1, known) = challenge(
+        &s,
+        &request(&alice, &device(), Purpose::Replace, "1", &op()),
+    )
+    .await;
+    let (s2, unknown) = challenge(
+        &s,
+        &request(&stranger, &device(), Purpose::Replace, "1", &op()),
+    )
+    .await;
+    let (s3, stale) = challenge(
+        &s,
+        &request(&alice, &device(), Purpose::Replace, "5", &op()),
+    )
+    .await;
+    assert_eq!((s1, s2, s3), (200, 200, 200));
+    assert_eq!(shape(&known), shape(&unknown));
+    assert_eq!(shape(&known), shape(&stale));
+    assert_eq!(known.as_object().unwrap().len(), 18);
+    assert_eq!(
+        s.registry.calls.load(Ordering::SeqCst),
+        calls,
+        "no RPC before proof"
+    );
+    // Invalid syntax and a wrong-server credential are rejected before issuance.
+    let mut wrong = request(&stranger, &device(), Purpose::Enroll, "0", &op());
+    wrong.credential_object.pin = "b".repeat(64);
+    assert_eq!(challenge(&s, &wrong).await.0, 400);
+    let mut extra =
+        serde_json::to_value(request(&stranger, &device(), Purpose::Enroll, "0", &op())).unwrap();
+    extra["surprise"] = json!(1);
+    assert_eq!(post(&s, "/v3/identity/challenge", &extra).await.0, 400);
+}
+
+#[tokio::test]
+async fn proofs_are_route_bound_single_use_and_invalid_proof_does_not_consume() {
+    let s = server().await;
+    let alice = user("alice_three");
+    s.registry.register(&alice);
+    let da = device();
+    let (_, ch) = challenge(&s, &request(&alice, &da, Purpose::Enroll, "0", &op())).await;
+    let good = proofs(&alice, &da, &ch);
+    let mut bad = good.clone();
+    bad["owner_signature"] = good["device_signature"].clone();
+    assert_eq!(post(&s, "/v3/identity/commit", &bad).await.0, 401);
+    assert_eq!(
+        post(&s, "/v3/identity/inspect", &good).await.0,
+        401,
+        "route/purpose bound"
+    );
+    let mut stripped = good.clone();
+    stripped.as_object_mut().unwrap().remove("owner_signature");
+    assert_eq!(post(&s, "/v3/identity/commit", &stripped).await.0, 401);
+    assert_eq!(
+        post(&s, "/v3/identity/commit", &good).await.0,
+        200,
+        "legitimate proof survived"
+    );
+    assert_eq!(
+        post(&s, "/v3/identity/commit", &good).await.0,
+        401,
+        "replay"
+    );
+}
+
+#[tokio::test]
+async fn inspect_reveals_only_the_proven_identity() {
+    let s = server().await;
+    let alice = user("alice_four");
+    s.registry.register(&alice);
+    let (status, v) = call(&s, &alice, &device(), Purpose::Inspect, "0", &op()).await;
+    assert_eq!(
+        (status, v.clone()),
+        (200, json!({"mode": "absent", "generation": "0"}))
+    );
+    call(&s, &alice, &device(), Purpose::Enroll, "0", &op()).await;
+    let (_, v) = call(&s, &alice, &device(), Purpose::Inspect, "0", &op()).await;
+    assert_eq!(v, json!({"mode": "active", "generation": "1"}));
+    // An attacker controlling their own owner key but claiming alice's NAME learns nothing.
+    let mallory = user("alice_four");
+    let (status, v) = call(&s, &mallory, &device(), Purpose::Inspect, "0", &op()).await;
+    let random = user("nobody_here");
+    let (status2, v2) = call(&s, &random, &device(), Purpose::Inspect, "0", &op()).await;
+    assert_eq!((status, v), (status2, v2));
+}
+
+#[tokio::test]
+async fn replacement_retires_old_device_everywhere_and_status_reports_it() {
+    let s = server().await;
+    let (alice, bob) = (user("alice_five"), user("bob_five"));
+    s.registry.register(&alice);
+    s.registry.register(&bob);
+    let (old, new, peer) = (device(), device(), device());
+    let first = op();
+    call(&s, &alice, &old, Purpose::Enroll, "0", &first).await;
+    call(&s, &bob, &peer, Purpose::Enroll, "0", &op()).await;
+    sqlx::query("CREATE TABLE IF NOT EXISTS ss_push_tokens(account TEXT PRIMARY KEY REFERENCES ss_accounts(account),device TEXT NOT NULL REFERENCES ss_devices(device),platform TEXT NOT NULL CHECK(platform='fcm'),token TEXT NOT NULL CHECK(octet_length(token) BETWEEN 1 AND 4096),updated BIGINT NOT NULL CHECK(updated>0))")
+        .execute(&s.db).await.unwrap();
+    sqlx::query("INSERT INTO ss_push_tokens VALUES($1,$2,'fcm','token',1)")
+        .bind(&old.credential.account)
+        .bind(&old.credential.device)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let second = op();
+    let (status, r) = call(&s, &alice, &new, Purpose::Replace, "1", &second).await;
+    assert_eq!(status, 200, "{r}");
+    assert_eq!(r["generation"], "2");
+    assert_eq!(
+        v2_status(&s, &old).await,
+        401,
+        "old device lost transport access"
+    );
+    assert_eq!(v2_status(&s, &new).await, 200);
+    let tokens: i64 = sqlx::query_scalar("SELECT count(*) FROM ss_push_tokens")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(tokens, 0, "push token of retired device deleted");
+    let (_, st) = call(&s, &alice, &old, Purpose::Status, "0", &op()).await;
+    assert_eq!(
+        st,
+        json!({"mode": "revoked", "generation": "1", "operation": first, "renews": true})
+    );
+    let (_, st) = call(&s, &alice, &new, Purpose::Status, "0", &op()).await;
+    assert_eq!(
+        st,
+        json!({"mode": "active", "generation": "2", "operation": second,
+            "record_generation": "1", "renews": true})
+    );
+    let (_, st) = call(&s, &alice, &device(), Purpose::Status, "0", &op()).await;
+    assert_eq!(
+        st,
+        json!({"mode": "absent", "generation": "0", "operation": "", "renews": true})
+    );
+    // Retired recipients are rejected explicitly, not falsely accepted.
+    let (status, e) = send_message(&s, &peer, &old.credential.account).await;
+    assert_eq!(
+        (status, e["error"].as_str()),
+        (409, Some("recipient_retired"))
+    );
+    assert_eq!(
+        send_message(&s, &peer, &new.credential.account).await.0,
+        200
+    );
+}
+
+#[tokio::test]
+async fn lost_reply_retry_is_exact_and_retired_retry_is_revoked() {
+    let s = server().await;
+    let alice = user("alice_six");
+    s.registry.register(&alice);
+    let (d1, d2) = (device(), device());
+    let first = op();
+    let (_, original) = call(&s, &alice, &d1, Purpose::Enroll, "0", &first).await;
+    let calls = s.registry.calls.load(Ordering::SeqCst);
+    let (status, again) = call(&s, &alice, &d1, Purpose::Enroll, "0", &first).await;
+    assert_eq!((status, &again), (200, &original));
+    assert_eq!(
+        s.registry.calls.load(Ordering::SeqCst),
+        calls,
+        "exact retry needs no RPC"
+    );
+    // Same operation, different intent.
+    let (status, e) = call(&s, &alice, &d2, Purpose::Enroll, "0", &first).await;
+    assert_eq!(
+        (status, e["error"].as_str()),
+        (409, Some("operation_conflict"))
+    );
+    let second = op();
+    let (_, replaced) = call(&s, &alice, &d2, Purpose::Replace, "1", &second).await;
+    let (status, again) = call(&s, &alice, &d2, Purpose::Replace, "1", &second).await;
+    assert_eq!(
+        (status, &again),
+        (200, &replaced),
+        "retry after generation advanced"
+    );
+    let (status, e) = call(&s, &alice, &d1, Purpose::Enroll, "0", &first).await;
+    assert_eq!((status, e["error"].as_str()), (409, Some("device_revoked")));
+}
+
+#[tokio::test]
+async fn stale_generation_and_duplicate_enrollment_conflict() {
+    let s = server().await;
+    let alice = user("alice_seven");
+    s.registry.register(&alice);
+    call(&s, &alice, &device(), Purpose::Enroll, "0", &op()).await;
+    let (status, e) = call(&s, &alice, &device(), Purpose::Enroll, "0", &op()).await;
+    assert_eq!(
+        (status, e["error"].as_str()),
+        (409, Some("generation_conflict"))
+    );
+    let (status, e) = call(&s, &alice, &device(), Purpose::Replace, "2", &op()).await;
+    assert_eq!(
+        (status, e["error"].as_str()),
+        (409, Some("generation_conflict"))
+    );
+    let ghost = user("ghost_one");
+    s.registry.register(&ghost);
+    let (status, e) = call(&s, &ghost, &device(), Purpose::Replace, "1", &op()).await;
+    assert_eq!(
+        (status, e["error"].as_str()),
+        (409, Some("generation_conflict"))
+    );
+}
+
+#[tokio::test]
+async fn retired_or_foreign_transport_keys_cannot_be_rebound() {
+    let s = server().await;
+    let (alice, eve) = (user("alice_eight"), user("eve_eight"));
+    s.registry.register(&alice);
+    s.registry.register(&eve);
+    let (old, new) = (device(), device());
+    call(&s, &alice, &old, Purpose::Enroll, "0", &op()).await;
+    call(&s, &alice, &new, Purpose::Replace, "1", &op()).await;
+    // Retired device credential re-enrolled under a second identity.
+    let (status, e) = call(&s, &eve, &old, Purpose::Enroll, "0", &op()).await;
+    assert_eq!(
+        (status, e["error"].as_str()),
+        (403, Some("identity_invalid"))
+    );
+    // A live foreign binding is equally indistinguishable.
+    let (status, e) = call(&s, &eve, &new, Purpose::Enroll, "0", &op()).await;
+    assert_eq!(
+        (status, e["error"].as_str()),
+        (403, Some("identity_invalid"))
+    );
+    let memberships: i64 = sqlx::query_scalar("SELECT count(*) FROM id_memberships")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(memberships, 1);
+    assert_eq!(v2_status(&s, &old).await, 401);
+}
+
+#[tokio::test]
+async fn registry_failures_fail_closed_and_consume_the_challenge() {
+    let s = server().await;
+    let alice = user("alice_nine");
+    let da = device();
+    let (status, e) = call(&s, &alice, &da, Purpose::Enroll, "0", &op()).await;
+    assert_eq!(
+        (status, e["error"].as_str()),
+        (403, Some("identity_invalid")),
+        "unregistered"
+    );
+    s.registry.register(&alice);
+    *s.registry.outage.lock().unwrap() = true;
+    let o = op();
+    let (_, ch) = challenge(&s, &request(&alice, &da, Purpose::Enroll, "0", &o)).await;
+    let p = proofs(&alice, &da, &ch);
+    let (status, e) = post(&s, "/v3/identity/commit", &p).await;
+    assert_eq!(
+        (status, e["error"].as_str()),
+        (503, Some("registry_unavailable"))
+    );
+    assert_eq!(post(&s, "/v3/identity/commit", &p).await.0, 401, "consumed");
+    *s.registry.outage.lock().unwrap() = false;
+    assert_eq!(
+        call(&s, &alice, &da, Purpose::Enroll, "0", &o).await.0,
+        200,
+        "same intent retries"
+    );
+}
+
+#[tokio::test]
+async fn login_and_search_budgets_follow_the_host_and_old_caps_are_lifted() {
+    let (db, _) = database().await;
+    paranoid_server::identity_v3::initialize(
+        &db,
+        REALM,
+        &"a".repeat(64),
+        &paranoid_key_protocol::network::DEVNET,
+    )
+    .await
+    .unwrap();
+    // A database created while the limits were constants bound its counters to them.
+    sqlx::raw_sql(
+        "ALTER TABLE id_meta DROP CONSTRAINT id_meta_starts_check, ADD CONSTRAINT id_meta_starts_check CHECK (starts BETWEEN 0 AND 8); \
+         ALTER TABLE id_meta DROP CONSTRAINT id_meta_successes_check, ADD CONSTRAINT id_meta_successes_check CHECK (successes BETWEEN 0 AND 8); \
+         ALTER TABLE id_meta DROP CONSTRAINT id_meta_directory_count_check, ADD CONSTRAINT id_meta_directory_count_check CHECK (directory_count BETWEEN 0 AND 600)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let timing = paranoid_server::identity_v3::Timing {
+        registry_period: std::time::Duration::from_millis(200),
+        verifications: 10,
+        directory_searches: 3,
+        ..Default::default()
+    };
+    let s = serve_timed(db, None, Arc::new(FakeRegistry::default()), timing).await;
+    for column in ["starts", "successes", "directory_count"] {
+        let definition: String = sqlx::query_scalar(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname=$1",
+        )
+        .bind(format!("id_meta_{column}_check"))
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+        assert_eq!(definition, format!("CHECK (({column} >= 0))"));
+    }
+    // Searches: the server's hour holds three, whoever asks.
+    let alice = member(&s, "alice_host").await;
+    let bob = member(&s, "bob_host").await;
+    for _ in 0..3 {
+        assert_eq!(
+            search(&s, &alice.device, &alice.session, "", None).await.0,
+            200
+        );
+    }
+    let (status, v) = search(&s, &bob.device, &bob.session, "", None).await;
+    assert_eq!((status, v["error"].clone()), (429, json!("directory_rate")));
+    // Logins: ten ask the registry in a minute, more than the old cap of eight
+    // (the two members above took two of them); the next one is refused.
+    for i in 0..8 {
+        let u = user(&format!("unreg_host_{i}"));
+        let (status, _) = call(&s, &u, &device(), Purpose::Enroll, "0", &op()).await;
+        assert_eq!(status, 403, "start {i}");
+    }
+    let starts: i64 = sqlx::query_scalar("SELECT starts FROM id_meta")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(starts, 10);
+    let (status, e) = call(
+        &s,
+        &user("unreg_host_last"),
+        &device(),
+        Purpose::Enroll,
+        "0",
+        &op(),
+    )
+    .await;
+    assert_eq!(
+        (status, e["error"].as_str()),
+        (429, Some("verification_budget"))
+    );
+}
+
+#[tokio::test]
+async fn pending_identity_challenges_are_bounded_by_the_host() {
+    // The smallest host keeps 64 challenges that wait for their commit.
+    let s = server().await;
+    let asked = |n: usize| {
+        let (u, d) = (user(&format!("waits_{n}")), device());
+        request(&u, &d, Purpose::Enroll, "0", &op())
+    };
+    for n in 0..64 {
+        assert_eq!(challenge(&s, &asked(n)).await.0, 200, "challenge {n}");
+    }
+    let (status, e) = challenge(&s, &asked(64)).await;
+    assert_eq!(
+        (status, e["error"].as_str()),
+        (429, Some("challenge_capacity"))
+    );
+    // A larger host keeps more.
+    let (db, _) = database().await;
+    paranoid_server::identity_v3::initialize(
+        &db,
+        REALM,
+        &"a".repeat(64),
+        &paranoid_key_protocol::network::DEVNET,
+    )
+    .await
+    .unwrap();
+    let timing = paranoid_server::identity_v3::Timing {
+        identity_challenges: 66,
+        ..Default::default()
+    };
+    let s = serve_timed(db, None, Arc::new(FakeRegistry::default()), timing).await;
+    for n in 0..66 {
+        assert_eq!(challenge(&s, &asked(n)).await.0, 200, "challenge {n}");
+    }
+    assert_eq!(challenge(&s, &asked(66)).await.0, 429);
+}
+
+#[tokio::test]
+async fn verification_start_budget_is_global_and_counts_failures() {
+    let s = server().await;
+    for i in 0..8 {
+        let u = user(&format!("unreg_{i}"));
+        let (status, _) = call(&s, &u, &device(), Purpose::Enroll, "0", &op()).await;
+        assert_eq!(status, 403);
+    }
+    let alice = user("alice_ten");
+    s.registry.register(&alice);
+    let calls = s.registry.calls.load(Ordering::SeqCst);
+    let (status, e) = call(&s, &alice, &device(), Purpose::Enroll, "0", &op()).await;
+    assert_eq!(
+        (status, e["error"].as_str()),
+        (429, Some("verification_budget"))
+    );
+    assert_eq!(
+        s.registry.calls.load(Ordering::SeqCst),
+        calls,
+        "no RPC after budget"
+    );
+}
+
+#[tokio::test]
+async fn replacement_without_cooldown_and_banned_membership() {
+    let s = server().await;
+    let alice = user("alice_eleven");
+    s.registry.register(&alice);
+    let (d1, d2, d3) = (device(), device(), device());
+    call(&s, &alice, &d1, Purpose::Enroll, "0", &op()).await;
+    let (status, r) = call(&s, &alice, &d3, Purpose::Replace, "1", &op()).await;
+    assert_eq!(status, 200, "{r}");
+    // ADR-0012: no cooldown, a second replacement right away is accepted.
+    let (status, r) = call(&s, &alice, &d2, Purpose::Replace, "2", &op()).await;
+    assert_eq!(status, 200, "no cooldown: {r}");
+    // Fixture-only ban (no operator API): ONLY the membership state changes. The
+    // database itself must revoke the current transport account (RFC-0027 review B5).
+    let mut tx = s.db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM ss_meta WHERE id=1 FOR UPDATE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE id_memberships SET state='banned'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(v2_status(&s, &d2).await, 401);
+    let (_, st) = call(&s, &alice, &d2, Purpose::Status, "0", &op()).await;
+    assert_eq!(st["mode"], "banned");
+    let (_, v) = call(&s, &alice, &device(), Purpose::Inspect, "0", &op()).await;
+    assert_eq!(v["mode"], "banned");
+    let (status, e) = call(&s, &alice, &device(), Purpose::Replace, "3", &op()).await;
+    assert_eq!(
+        (status, e["error"].as_str()),
+        (403, Some("membership_banned"))
+    );
+    // A banned member is NOT "retired" (no phone took its place), but as final:
+    // senders are refused for good, under a name of its own.
+    let bob = user("bob_eleven");
+    s.registry.register(&bob);
+    let peer = device();
+    call(&s, &bob, &peer, Purpose::Enroll, "0", &op()).await;
+    let (status, e) = send_message(&s, &peer, &d2.credential.account).await;
+    assert_eq!(
+        (status, e["error"].as_str()),
+        (409, Some("recipient_removed"))
+    );
+    // The genuinely retired generation-1 device is still reported as retired.
+    let (status, e) = send_message(&s, &peer, &d1.credential.account).await;
+    assert_eq!(
+        (status, e["error"].as_str()),
+        (409, Some("recipient_retired"))
+    );
+}
+
+#[tokio::test]
+async fn startup_lifts_old_generation_cap_and_ninth_generation_works() {
+    let (db, _) = database().await;
+    paranoid_server::identity_v3::initialize(
+        &db,
+        REALM,
+        &"a".repeat(64),
+        &paranoid_key_protocol::network::DEVNET,
+    )
+    .await
+    .unwrap();
+    // A database created before ADR-0012 capped the generation at 8.
+    sqlx::raw_sql(
+        "ALTER TABLE id_memberships DROP CONSTRAINT id_memberships_generation_check, ADD CONSTRAINT id_memberships_generation_check CHECK (generation BETWEEN 1 AND 8); \
+         ALTER TABLE id_bindings DROP CONSTRAINT id_bindings_generation_check, ADD CONSTRAINT id_bindings_generation_check CHECK (generation BETWEEN 1 AND 8)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let s = serve(db).await;
+    for table in ["id_memberships", "id_bindings"] {
+        let definition: String = sqlx::query_scalar(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname=$1",
+        )
+        .bind(format!("{table}_generation_check"))
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+        assert_eq!(definition, "CHECK ((generation >= 1))", "{table}");
+    }
+    let alice = user("alice_twelve");
+    s.registry.register(&alice);
+    call(&s, &alice, &device(), Purpose::Enroll, "0", &op()).await;
+    // No cap and no cooldown (ADR-0012): nine replacements back to back reach
+    // generation 10, past the old cap of 8.
+    let mut generation = 1;
+    let mut last = None;
+    while generation < 10 {
+        let d = device();
+        let (status, r) = call(
+            &s,
+            &alice,
+            &d,
+            Purpose::Replace,
+            &generation.to_string(),
+            &op(),
+        )
+        .await;
+        assert_eq!(status, 200, "generation {generation}: {r}");
+        generation += 1;
+        last = Some(d);
+        // Stay under the global mutation window (8 per 60 s).
+        if generation % 4 == 0 {
+            sqlx::query(
+                "UPDATE id_meta SET success_window=0, successes=0, start_window=0, starts=0",
+            )
+            .execute(&s.db)
+            .await
+            .unwrap();
+        }
+    }
+    let stored: i64 =
+        sqlx::query_scalar("SELECT generation FROM id_memberships WHERE name='alice_twelve'")
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+    assert_eq!(stored, 10);
+    assert_eq!(
+        v2_status(&s, &last.unwrap()).await,
+        200,
+        "current generation keeps working"
+    );
+    // A restart on the upgraded database leaves it as it is.
+    serve(s.db.clone()).await;
+}
+
+// ---------------------------------------------------------------------------------------
+// RFC-0028 server member directory.
+
+/// Device whose credential commits to a known (curve, one-time key) pair, so a test can
+/// publish a matching contact card. The server checks binding and signature only.
+fn card_device() -> (Identity, String) {
+    let prekey = uuid::Uuid::new_v4().to_string();
+    let d = Identity::create(REALM, &"a".repeat(64), "curve", &prekey).unwrap();
+    (d, prekey)
+}
+
+fn card(d: &Identity, prekey: &str) -> Value {
+    let c = &d.credential;
+    let bytes = paranoid_key_protocol::transcript(&[
+        "paranoid-contact-v2",
+        &c.fingerprint(),
+        "unassigned",
+        REALM,
+        "curve",
+        prekey,
+        "fallback",
+    ]);
+    let signature = Ed25519SecretKey::from_base64(&d.auth_secret)
+        .unwrap()
+        .sign(&bytes)
+        .to_base64();
+    json!({"type":"paranoid-contact-v2","credential":c,
+        "bundle":{"device":"unassigned","realm":REALM,"curve":"curve","one_time_key":prekey},
+        "fallback_key":"fallback","signature":signature})
+}
+
+/// A signed `PUT` of raw bytes inside the session.
+async fn session_put(
+    s: &Server,
+    d: &Identity,
+    session: &paranoid_key_protocol::SessionV2,
+    path: &str,
+    body: &[u8],
+) -> (u16, Value) {
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let bytes = session.bytes(&nonce, "PUT", path, &paranoid_key_protocol::digest(body));
+    let sig = Ed25519SecretKey::from_base64(&d.auth_secret)
+        .unwrap()
+        .sign(&bytes)
+        .to_base64();
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let r = s
+        .http
+        .put(format!("{}{path}", s.url))
+        .header(
+            "authorization",
+            format!("ParanoidSessionV2 {}.{nonce}.{sig}", session.id),
+        )
+        .body(body.to_vec())
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or(Value::Null))
+}
+
+async fn session_json(
+    s: &Server,
+    d: &Identity,
+    session: &paranoid_key_protocol::SessionV2,
+    path: &str,
+    body: &Value,
+) -> (u16, Value) {
+    session_text(s, d, session, path, body.to_string()).await
+}
+
+/// `session_json` with the body as it is written: what `json!` cannot say,
+/// such as a field named twice.
+async fn session_text(
+    s: &Server,
+    d: &Identity,
+    session: &paranoid_key_protocol::SessionV2,
+    path: &str,
+    body: String,
+) -> (u16, Value) {
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let bytes = session.bytes(
+        &nonce,
+        "POST",
+        path,
+        &paranoid_key_protocol::digest(body.as_bytes()),
+    );
+    let sig = Ed25519SecretKey::from_base64(&d.auth_secret)
+        .unwrap()
+        .sign(&bytes)
+        .to_base64();
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let r = s
+        .http
+        .post(format!("{}{path}", s.url))
+        .header(
+            "authorization",
+            format!("ParanoidSessionV2 {}.{nonce}.{sig}", session.id),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or(Value::Null))
+}
+
+async fn search(
+    s: &Server,
+    d: &Identity,
+    session: &paranoid_key_protocol::SessionV2,
+    query: &str,
+    after: Option<&str>,
+) -> (u16, Value) {
+    session_json(
+        s,
+        d,
+        session,
+        "/v3/directory/search",
+        &json!({"query": query, "after": after}),
+    )
+    .await
+}
+
+fn names(v: &Value) -> Vec<String> {
+    v["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A logged-in member with a published card and an open session.
+struct Member {
+    user: User,
+    device: Identity,
+    session: paranoid_key_protocol::SessionV2,
+}
+
+async fn member(s: &Server, name: &str) -> Member {
+    let user = user(name);
+    s.registry.register(&user);
+    let (device, prekey) = card_device();
+    let (status, v) = call(s, &user, &device, Purpose::Enroll, "0", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    let session = open_session(s, &device).await;
+    let (status, v) = session_json(
+        s,
+        &device,
+        &session,
+        "/v3/directory/card",
+        &card(&device, &prekey),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    Member {
+        user,
+        device,
+        session,
+    }
+}
+
+/// Synthetic active member rows for paging (no RPC or enrollment budget needed).
+async fn synthetic_member(s: &Server, name: &str) {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    sqlx::query("INSERT INTO ss_accounts VALUES($1,$2,'active')")
+        .bind(&id)
+        .bind(format!("root{id}"))
+        .execute(&s.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO id_memberships(membership,identity,owner,name,state,generation,account,operation,intent,result,proof,card,record_generation) VALUES($1,$2,$3,$4,'active',1,$1,$5,'i','{}','{}','{}',1)")
+        .bind(&id).bind(format!("id{id}")).bind(format!("ow{id}")).bind(name).bind(format!("op{id}"))
+        .execute(&s.db).await.unwrap();
+    sqlx::query("INSERT INTO id_bindings VALUES($1,$1,1,$2,$3,$4,$5,$6,$7,false)")
+        .bind(&id)
+        .bind(format!("op{id}"))
+        .bind(format!("root{id}"))
+        .bind(format!("dev{id}"))
+        .bind(format!("auth{id}"))
+        .bind(format!("fp{id}"))
+        .bind(format!("olm{id}"))
+        .execute(&s.db)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn directory_refuses_unauthenticated_and_non_member_callers() {
+    let s = server().await;
+    let alice = member(&s, "alice_dir").await;
+    for path in [
+        "/v3/directory/search",
+        "/v3/directory/visibility",
+        "/v3/directory/card",
+    ] {
+        let (status, _) = post(&s, path, &json!({"query":"","after":null})).await;
+        assert_eq!(status, 401, "{path} without a session");
+        let r = s
+            .http
+            .post(format!("{}{path}", s.url))
+            .header("authorization", "ParanoidSessionV2 x.y.z")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 401, "{path} with a forged session");
+    }
+    // GET and query strings are not part of the signed allowlist.
+    assert_eq!(
+        session_call(
+            &s,
+            &alice.device,
+            &alice.session,
+            "GET",
+            "/v3/directory/search",
+            ""
+        )
+        .await,
+        405
+    );
+    // Signature over a different body is refused.
+    let (status, _) = search(&s, &alice.device, &alice.session, "", None).await;
+    assert_eq!(status, 200);
+    let bad = session_call(
+        &s,
+        &alice.device,
+        &alice.session,
+        "POST",
+        "/v3/directory/search?x=1",
+        r#"{"query":"","after":null}"#,
+    )
+    .await;
+    assert_eq!(bad, 401);
+    // Malformed requests are rejected strictly.
+    for body in [
+        json!({"query":"A","after":null}),
+        json!({"query":"%","after":null}),
+        json!({"query":"","after":"Bad"}),
+        json!({"query":"","after":null,"extra":1}),
+        json!({"query":"a".repeat(25),"after":null}),
+    ] {
+        let (status, _) = session_json(
+            &s,
+            &alice.device,
+            &alice.session,
+            "/v3/directory/search",
+            &body,
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn directory_lists_prefix_pages_and_hides_hidden_retired_and_banned() {
+    let s = server().await;
+    let alice = member(&s, "alice_list").await;
+    let bob = member(&s, "bob_list").await;
+    let carol = member(&s, "carol_list").await;
+    // A member without a published card is not listed.
+    let dan = user("dan_nocard");
+    s.registry.register(&dan);
+    call(&s, &dan, &device(), Purpose::Enroll, "0", &op()).await;
+    let (status, v) = search(&s, &alice.device, &alice.session, "", None).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        names(&v),
+        ["bob_list", "carol_list"],
+        "caller itself is not listed"
+    );
+    assert_eq!(v["next"], Value::Null);
+    assert_eq!(
+        v["me"],
+        json!({"name": "alice_list", "visible": true, "card": true})
+    );
+    let entry = &v["members"][0];
+    assert_eq!(
+        entry["owner"],
+        base58_encode(bob.user.owner.public_key().as_bytes())
+    );
+    assert_eq!(entry["contact"]["credential"], json!(bob.device.credential));
+    let (_, v) = search(&s, &alice.device, &alice.session, "car", None).await;
+    assert_eq!(names(&v), ["carol_list"]);
+    let (_, v) = search(&s, &alice.device, &alice.session, "zzz", None).await;
+    assert_eq!(names(&v), Vec::<String>::new());
+    // Hidden: absent for others, still able to search itself.
+    let (status, v) = session_json(
+        &s,
+        &carol.device,
+        &carol.session,
+        "/v3/directory/visibility",
+        &json!({"visible": false}),
+    )
+    .await;
+    assert_eq!(
+        (status, v),
+        (200, json!({"name": "carol_list", "visible": false}))
+    );
+    let (_, v) = search(&s, &alice.device, &alice.session, "", None).await;
+    assert_eq!(names(&v), ["bob_list"]);
+    let (status, v) = search(&s, &carol.device, &carol.session, "", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(v["me"]["visible"], false);
+    // Retired: bob replaces his phone; the old phone is refused, bob is absent until the new
+    // phone publishes a card for the new credential.
+    sqlx::query("UPDATE id_memberships SET last_replace=NULL")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (new_bob, prekey) = card_device();
+    assert_eq!(
+        call(&s, &bob.user, &new_bob, Purpose::Replace, "1", &op())
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        search(&s, &bob.device, &bob.session, "", None).await.0,
+        401,
+        "retired caller"
+    );
+    let (_, v) = search(&s, &alice.device, &alice.session, "", None).await;
+    assert_eq!(
+        names(&v),
+        Vec::<String>::new(),
+        "replacement drops the old card"
+    );
+    let new_session = open_session(&s, &new_bob).await;
+    // The old credential's card cannot be published for the new generation.
+    let stale = card(&bob.device, "whatever");
+    assert_eq!(
+        session_json(&s, &new_bob, &new_session, "/v3/directory/card", &stale)
+            .await
+            .0,
+        409
+    );
+    assert_eq!(
+        session_json(
+            &s,
+            &new_bob,
+            &new_session,
+            "/v3/directory/card",
+            &card(&new_bob, &prekey)
+        )
+        .await
+        .0,
+        200
+    );
+    let (_, v) = search(&s, &alice.device, &alice.session, "", None).await;
+    assert_eq!(names(&v), ["bob_list"]);
+    assert_eq!(
+        v["members"][0]["contact"]["credential"],
+        json!(new_bob.credential)
+    );
+    // Banned: absent and refused.
+    sqlx::query("UPDATE id_memberships SET state='banned' WHERE name='bob_list'")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (_, v) = search(&s, &alice.device, &alice.session, "", None).await;
+    assert_eq!(names(&v), Vec::<String>::new());
+    assert_eq!(
+        search(&s, &new_bob, &new_session, "", None).await.0,
+        401,
+        "banned caller"
+    );
+    // Paging: 55 synthetic visible members -> 50 + 5, ordered by name, `next` cursor.
+    for n in 0..55 {
+        synthetic_member(&s, &format!("page_{n:02}")).await;
+    }
+    let (_, first) = search(&s, &alice.device, &alice.session, "page_", None).await;
+    let first_names = names(&first);
+    assert_eq!(first_names.len(), 50);
+    assert_eq!(first_names[0], "page_00");
+    assert_eq!(first["next"], "page_49");
+    let (_, second) = search(&s, &alice.device, &alice.session, "page_", Some("page_49")).await;
+    assert_eq!(
+        names(&second),
+        ["page_50", "page_51", "page_52", "page_53", "page_54"]
+    );
+    assert_eq!(second["next"], Value::Null);
+}
+
+async fn lookup(s: &Server, m: &Member, account: &str) -> (u16, Value) {
+    session_json(
+        s,
+        &m.device,
+        &m.session,
+        "/v3/directory/member",
+        &json!({ "account": account }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn directory_names_one_account_under_the_search_rules() {
+    let s = server().await;
+    let alice = member(&s, "alice_one").await;
+    let bob = member(&s, "bob_one").await;
+    let carol = member(&s, "carol_one").await;
+    let (status, v) = lookup(&s, &alice, &bob.device.credential.account).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["member"]["name"], "bob_one");
+    assert_eq!(
+        v["member"]["owner"],
+        base58_encode(bob.user.owner.public_key().as_bytes())
+    );
+    assert_eq!(
+        v["member"]["contact"]["credential"],
+        json!(bob.device.credential)
+    );
+    // The caller itself and an unknown account are not named.
+    let (status, v) = lookup(&s, &alice, &alice.device.credential.account).await;
+    assert_eq!((status, v), (200, json!({ "member": null })));
+    let (status, v) = lookup(&s, &alice, "nobody").await;
+    assert_eq!((status, v), (200, json!({ "member": null })));
+    // A member hidden from search is not named either.
+    session_json(
+        &s,
+        &carol.device,
+        &carol.session,
+        "/v3/directory/visibility",
+        &json!({"visible": false}),
+    )
+    .await;
+    let (status, v) = lookup(&s, &alice, &carol.device.credential.account).await;
+    assert_eq!((status, v), (200, json!({ "member": null })));
+    // Strict body.
+    for bad in [
+        json!({}),
+        json!({"account": ""}),
+        json!({"account": "a b"}),
+        json!({"account": "a", "x": 1}),
+    ] {
+        let (status, _) = session_json(
+            &s,
+            &alice.device,
+            &alice.session,
+            "/v3/directory/member",
+            &bad,
+        )
+        .await;
+        assert_eq!(status, 400, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn directory_rate_limits_member_and_server_windows() {
+    let s = server().await;
+    let alice = member(&s, "alice_rate").await;
+    let bob = member(&s, "bob_rate").await;
+    // `member` published one card (1 request). 59 more succeed, the 61st is refused.
+    for n in 0..59 {
+        let (status, v) = search(&s, &alice.device, &alice.session, "", None).await;
+        assert_eq!(status, 200, "request {n}: {v}");
+    }
+    let (status, v) = search(&s, &alice.device, &alice.session, "", None).await;
+    assert_eq!((status, v["error"].clone()), (429, json!("directory_rate")));
+    // Other members are unaffected by alice's window.
+    assert_eq!(search(&s, &bob.device, &bob.session, "", None).await.0, 200);
+    // Server window: exhaust it directly and every member is refused without charge.
+    sqlx::query("UPDATE id_meta SET directory_count=600, directory_window=floor(extract(epoch FROM clock_timestamp()))::bigint")
+        .execute(&s.db).await.unwrap();
+    let before: i64 =
+        sqlx::query_scalar("SELECT directory_count FROM id_memberships WHERE name='bob_rate'")
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+    let (status, v) = search(&s, &bob.device, &bob.session, "", None).await;
+    assert_eq!((status, v["error"].clone()), (429, json!("directory_rate")));
+    let after: i64 =
+        sqlx::query_scalar("SELECT directory_count FROM id_memberships WHERE name='bob_rate'")
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+    assert_eq!(before, after, "refused request consumes nothing");
+    // Review P2-1: an exhausted server window never blocks hiding or re-publishing a card.
+    let (status, v) = session_json(
+        &s,
+        &bob.device,
+        &bob.session,
+        "/v3/directory/visibility",
+        &json!({"visible": false}),
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "hiding must not depend on the server window: {v}"
+    );
+    let (status, v) = session_json(
+        &s,
+        &bob.device,
+        &bob.session,
+        "/v3/directory/visibility",
+        &json!({"visible": true}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    // Directory requests never use the tight login ingress bucket (8/s): a concurrent burst
+    // of 17 signed searches all succeed. 17 is above two login windows (2 x 8), so the burst
+    // would be refused even if it straddled a window boundary, and it stays within the
+    // global budget (20/s). No wall-clock assertion: a slow runner cannot make it fail.
+    // The path rule itself is unit-tested in self_service_http.
+    sqlx::query("UPDATE id_meta SET directory_count=0")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let carol = member(&s, "carol_rate").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let burst = (0..17).map(|_| {
+        let body = json!({"query":"","after":null}).to_string();
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let bytes = carol.session.bytes(
+            &nonce,
+            "POST",
+            "/v3/directory/search",
+            &paranoid_key_protocol::digest(body.as_bytes()),
+        );
+        let sig = Ed25519SecretKey::from_base64(&carol.device.auth_secret)
+            .unwrap()
+            .sign(&bytes)
+            .to_base64();
+        s.http
+            .post(format!("{}/v3/directory/search", s.url))
+            .header(
+                "authorization",
+                format!("ParanoidSessionV2 {}.{nonce}.{sig}", carol.session.id),
+            )
+            .body(body)
+            .send()
+    });
+    let statuses: Vec<u16> = futures_join(burst).await;
+    assert_eq!(statuses, vec![200; 17]);
+}
+
+async fn futures_join<F>(requests: impl Iterator<Item = F>) -> Vec<u16>
+where
+    F: std::future::Future<Output = reqwest::Result<reqwest::Response>> + Send + 'static,
+{
+    let tasks: Vec<_> = requests.map(tokio::spawn).collect();
+    let mut out = Vec::new();
+    for t in tasks {
+        out.push(t.await.unwrap().unwrap().status().as_u16());
+    }
+    out
+}
+
+async fn listing(s: &Server, m: &Member, after: Option<&str>) -> (u16, Value) {
+    session_json(
+        s,
+        &m.device,
+        &m.session,
+        "/v3/directory/listing",
+        &json!({ "after": after }),
+    )
+    .await
+}
+
+/// The listed names of a page, and the entry ids it removes.
+fn changes(v: &Value) -> (Vec<String>, Vec<String>) {
+    let mut names = Vec::new();
+    let mut removed = Vec::new();
+    for e in v["entries"].as_array().unwrap() {
+        if e["removed"] == true {
+            removed.push(e["entry"].as_str().unwrap().to_owned());
+        } else {
+            names.push(e["member"]["name"].as_str().unwrap().to_owned());
+        }
+    }
+    (names, removed)
+}
+
+fn entry_of<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["member"]["name"] == name)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn directory_listing_carries_device_signatures_changes_and_removals() {
+    use paranoid_key_protocol::identity_v3::DirectoryProof;
+    let s = server().await;
+    let alice = member(&s, "alice_lst").await;
+    let bob = member(&s, "bob_lst").await;
+    let carol = member(&s, "carol_lst").await;
+    let (status, v) = listing(&s, &alice, None).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        changes(&v).0,
+        ["bob_lst", "carol_lst"],
+        "the caller is not listed"
+    );
+    assert_eq!(v["next"], Value::Null);
+    assert_eq!(v["reset"], false);
+    // Both directions of the binding verify.
+    let bob_entry = entry_of(&v, "bob_lst");
+    let proof: DirectoryProof =
+        serde_json::from_value(bob_entry["member"]["proof"].clone()).unwrap();
+    proof
+        .verify_device(
+            &bob.device.credential,
+            bob_entry["device_signature"].as_str().unwrap(),
+        )
+        .unwrap();
+    assert!(proof
+        .verify_device(
+            &carol.device.credential,
+            bob_entry["device_signature"].as_str().unwrap()
+        )
+        .is_err());
+    let cursor = v["cursor"].as_str().unwrap().to_owned();
+    let carol_entry = entry_of(&v, "carol_lst")["entry"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Nothing changed: an empty page with the same cursor.
+    let (_, v) = listing(&s, &alice, Some(&cursor)).await;
+    assert_eq!(v["entries"], json!([]));
+    assert_eq!(v["cursor"], cursor);
+    // Carol hides: her entry is removed, naming nothing but its id.
+    session_json(
+        &s,
+        &carol.device,
+        &carol.session,
+        "/v3/directory/visibility",
+        &json!({"visible": false}),
+    )
+    .await;
+    let (_, v) = listing(&s, &alice, Some(&cursor)).await;
+    assert_eq!(changes(&v), (vec![], vec![carol_entry.clone()]));
+    assert_eq!(v["entries"][0].as_object().unwrap().len(), 3, "{v}");
+    let cursor = v["cursor"].as_str().unwrap().to_owned();
+    // She shows again under a new id; bob's new card lists him again too.
+    session_json(
+        &s,
+        &carol.device,
+        &carol.session,
+        "/v3/directory/visibility",
+        &json!({"visible": true}),
+    )
+    .await;
+    sqlx::query("UPDATE id_memberships SET card=card||' ' WHERE name='bob_lst'")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (_, v) = listing(&s, &alice, Some(&cursor)).await;
+    assert_eq!(
+        changes(&v).0,
+        ["carol_lst", "bob_lst"],
+        "in the order of the changes"
+    );
+    assert_ne!(entry_of(&v, "carol_lst")["entry"], carol_entry);
+    // A deleted account leaves only the removal of its entry.
+    let cursor = v["cursor"].as_str().unwrap().to_owned();
+    let bob_entry = entry_of(&v, "bob_lst")["entry"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    sqlx::query("UPDATE id_memberships SET state='banned' WHERE name='bob_lst'")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (_, v) = listing(&s, &alice, Some(&cursor)).await;
+    assert_eq!(changes(&v), (vec![], vec![bob_entry]));
+    // A binding the registry retires (the membership row itself does not change):
+    // one removal of its entry.
+    let dan = member(&s, "dan_lst").await;
+    let (_, v) = listing(&s, &alice, Some(&cursor)).await;
+    let dan_entry = entry_of(&v, "dan_lst")["entry"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cursor = v["cursor"].as_str().unwrap().to_owned();
+    sqlx::query("UPDATE id_bindings SET retired=true WHERE account=$1")
+        .bind(&dan.device.credential.account)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (_, v) = listing(&s, &alice, Some(&cursor)).await;
+    assert_eq!(changes(&v), (vec![], vec![dan_entry]));
+    // A deleted account, through its own route: one removal of its entry, nothing else.
+    let cursor = v["cursor"].as_str().unwrap().to_owned();
+    let (_, v) = listing(&s, &alice, Some(&cursor)).await;
+    assert_eq!(v["entries"], json!([]));
+    let carol_now = {
+        let (_, all) = listing(&s, &alice, None).await;
+        entry_of(&all, "carol_lst")["entry"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (status, deleted) = session_json(
+        &s,
+        &carol.device,
+        &carol.session,
+        "/v3/account/delete",
+        &json!({"name": "carol_lst"}),
+    )
+    .await;
+    assert_eq!((status, deleted), (200, json!({"deleted": true})));
+    let (_, v) = listing(&s, &alice, Some(&cursor)).await;
+    assert_eq!(changes(&v), (vec![], vec![carol_now]));
+    assert_eq!(v["entries"][0].as_object().unwrap().len(), 3, "{v}");
+    // A cursor ahead of the newest change (a restored database) starts over.
+    let (_, v) = listing(&s, &alice, Some("99999999")).await;
+    assert_eq!(v["reset"], true);
+    // A cursor older than the kept removals starts over.
+    sqlx::query("UPDATE id_meta SET listing_floor=1000000")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (_, v) = listing(&s, &alice, Some("5")).await;
+    assert_eq!(v["reset"], true);
+    assert_eq!(
+        changes(&v).0,
+        Vec::<String>::new(),
+        "bob is banned, carol deleted"
+    );
+    // Strict body.
+    for bad in [
+        json!({"after": "x"}),
+        json!({"after": "-1"}),
+        json!({"after": "01"}),
+        json!({"after": "f"}),
+        json!({"after": "ff1"}),
+        json!({"after": "f1"}),
+        json!({"after": "f1.x"}),
+        json!(["1"]),
+        json!([]),
+        json!({"after": 5}),
+        json!({"x": 1}),
+    ] {
+        let (status, _) = session_json(
+            &s,
+            &alice.device,
+            &alice.session,
+            "/v3/directory/listing",
+            &bad,
+        )
+        .await;
+        assert_eq!(status, 400, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn directory_listing_reads_from_the_start_past_pruned_removals() {
+    let s = server().await;
+    let alice = member(&s, "alice_far").await;
+    for n in 0..55 {
+        synthetic_member(&s, &format!("far_{n:02}")).await;
+    }
+    sqlx::query("UPDATE id_memberships SET device_signature='sig' WHERE name LIKE 'far_%'")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    // Old removals go when a new one is written; the oldest cursor served moves past them.
+    sqlx::query("INSERT INTO id_listing_removals VALUES(nextval('id_listing_seq'),'old',0)")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE id_memberships SET visible=false WHERE name='far_54'")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (floor, old): (i64, i64) = sqlx::query_as("SELECT (SELECT listing_floor FROM id_meta),(SELECT count(*) FROM id_listing_removals WHERE entry='old')")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert!(floor > 1);
+    assert_eq!(old, 0);
+    // A cursor older than that starts over and is continued, not reset again.
+    let (_, first) = listing(&s, &alice, Some("1")).await;
+    assert_eq!(first["reset"], true);
+    assert_eq!(first["entries"].as_array().unwrap().len(), 50);
+    let next = first["next"].as_str().unwrap().to_owned();
+    assert!(next.starts_with('f'), "{next}");
+    let (_, second) = listing(&s, &alice, Some(&next)).await;
+    assert_eq!(second["reset"], false);
+    assert_eq!(second["next"], Value::Null);
+    let mut seen: Vec<String> = changes(&first).0;
+    seen.extend(changes(&second).0);
+    assert_eq!(seen.len(), 54, "every listed member once");
+    // A reading from the start whose removals are gone starts over too.
+    let (_, v) = listing(&s, &alice, Some("f1.5")).await;
+    assert_eq!(v["reset"], true);
+    // One that has read past the oldest kept removal goes on.
+    let resumed = format!("f1.{}", floor);
+    let (_, v) = listing(&s, &alice, Some(&resumed)).await;
+    assert_eq!(v["reset"], false, "{v}");
+    // Then only new changes.
+    let cursor = second["cursor"].as_str().unwrap().to_owned();
+    sqlx::query("UPDATE id_memberships SET visible=false WHERE name='far_00'")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (_, v) = listing(&s, &alice, Some(&cursor)).await;
+    assert_eq!(v["reset"], false);
+    assert_eq!(changes(&v).1.len(), 1);
+    assert_eq!(changes(&v).0, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn directory_attestation_lists_a_binding_made_before_it() {
+    let s = server().await;
+    let alice = member(&s, "alice_att").await;
+    let bob = member(&s, "bob_att").await;
+    // A binding from before the device signature was kept.
+    sqlx::query("UPDATE id_memberships SET device_signature=NULL WHERE name='bob_att'")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (_, v) = listing(&s, &alice, None).await;
+    assert_eq!(changes(&v).0, Vec::<String>::new());
+    let (status, own) = session_json(
+        &s,
+        &bob.device,
+        &bob.session,
+        "/v3/directory/own",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "{own}");
+    assert_eq!(own["name"], "bob_att");
+    assert_eq!(own["attested"], false);
+    let challenge: IdentityChallengeV3 =
+        serde_json::from_value(own["proof"]["challenge"].clone()).unwrap();
+    let auth = Ed25519SecretKey::from_base64(&bob.device.auth_secret).unwrap();
+    let signature = auth
+        .sign(&challenge.transcript(ProofRole::Device).unwrap())
+        .to_base64();
+    // A signature of another key is refused and changes nothing.
+    let other = Ed25519SecretKey::from_base64(&alice.device.auth_secret).unwrap();
+    let wrong = other
+        .sign(&challenge.transcript(ProofRole::Device).unwrap())
+        .to_base64();
+    let (status, v) = session_json(
+        &s,
+        &bob.device,
+        &bob.session,
+        "/v3/directory/attest",
+        &json!({"device_signature": wrong}),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].clone()),
+        (409, json!("attestation_invalid"))
+    );
+    for _ in 0..2 {
+        let (status, v) = session_json(
+            &s,
+            &bob.device,
+            &bob.session,
+            "/v3/directory/attest",
+            &json!({"device_signature": signature}),
+        )
+        .await;
+        assert_eq!(
+            (status, v),
+            (200, json!({"name": "bob_att", "attested": true}))
+        );
+    }
+    let (_, own) = session_json(
+        &s,
+        &bob.device,
+        &bob.session,
+        "/v3/directory/own",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(own["attested"], true);
+    let (_, v) = listing(&s, &alice, None).await;
+    assert_eq!(changes(&v).0, ["bob_att"]);
+    assert_eq!(entry_of(&v, "bob_att")["device_signature"], signature);
+    // A proof written without its signature (an earlier build) clears the old one.
+    sqlx::query("UPDATE id_memberships SET proof=proof||' ' WHERE name='bob_att'")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (_, own) = session_json(
+        &s,
+        &bob.device,
+        &bob.session,
+        "/v3/directory/own",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(own["attested"], false);
+    // Requests are objects, never arrays.
+    for (path, body) in [
+        ("/v3/directory/own", json!([])),
+        ("/v3/directory/attest", json!([signature.clone()])),
+    ] {
+        let (status, _) = session_json(&s, &bob.device, &bob.session, path, &body).await;
+        assert_eq!(status, 400, "{path}");
+    }
+    let (_, v) = session_json(
+        &s,
+        &bob.device,
+        &bob.session,
+        "/v3/directory/attest",
+        &json!({"device_signature": signature}),
+    )
+    .await;
+    assert_eq!(v["attested"], true);
+    // A hidden member still reads and attests its own binding.
+    session_json(
+        &s,
+        &bob.device,
+        &bob.session,
+        "/v3/directory/visibility",
+        &json!({"visible": false}),
+    )
+    .await;
+    let (status, own) = session_json(
+        &s,
+        &bob.device,
+        &bob.session,
+        "/v3/directory/own",
+        &json!({}),
+    )
+    .await;
+    assert_eq!((status, own["attested"].clone()), (200, json!(true)));
+}
+
+#[tokio::test]
+async fn directory_member_attested_by_account_or_name() {
+    let s = server().await;
+    let alice = member(&s, "alice_atm").await;
+    let bob = member(&s, "bob_atm").await;
+    let ask = |body: Value| {
+        let s = &s;
+        let alice = &alice;
+        async move {
+            session_json(
+                s,
+                &alice.device,
+                &alice.session,
+                "/v3/directory/member",
+                &body,
+            )
+            .await
+        }
+    };
+    let (status, by_name) = ask(json!({"name": "bob_atm", "attested": true})).await;
+    assert_eq!(status, 200, "{by_name}");
+    assert_eq!(
+        by_name["member"]["contact"]["credential"],
+        json!(bob.device.credential)
+    );
+    assert!(by_name["member"]["device_signature"].is_string());
+    let (_, by_account) =
+        ask(json!({"account": bob.device.credential.account, "attested": true})).await;
+    assert_eq!(by_account, by_name);
+    // Today's form is unchanged: no device signature beside the proof.
+    let (_, plain) = lookup(&s, &alice, &bob.device.credential.account).await;
+    assert!(plain["member"].get("device_signature").is_none());
+    // Hidden: not named, by account or by name.
+    session_json(
+        &s,
+        &bob.device,
+        &bob.session,
+        "/v3/directory/visibility",
+        &json!({"visible": false}),
+    )
+    .await;
+    assert_eq!(
+        ask(json!({"name": "bob_atm", "attested": true})).await,
+        (200, json!({"member": null}))
+    );
+    assert_eq!(
+        ask(json!({"account": bob.device.credential.account, "attested": true})).await,
+        (200, json!({"member": null}))
+    );
+    for bad in [
+        json!({"name": "bob_atm"}),
+        json!({"name": "Bob", "attested": true}),
+        json!({"name": "bob_atm", "account": "a", "attested": true}),
+        json!({"attested": true}),
+        json!(["bob_atm", true]),
+    ] {
+        assert_eq!(ask(bad.clone()).await.0, 400, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn directory_listing_has_its_own_daily_window() {
+    let s = server().await;
+    let alice = member(&s, "alice_win").await;
+    sqlx::query("UPDATE id_memberships SET listing_count=200, listing_window=floor(extract(epoch FROM clock_timestamp()))::bigint WHERE name='alice_win'")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (status, v) = listing(&s, &alice, None).await;
+    assert_eq!((status, v["error"].clone()), (429, json!("directory_rate")));
+    // Searches are not spent by the listing.
+    assert_eq!(
+        search(&s, &alice.device, &alice.session, "", None).await.0,
+        200
+    );
+}
+
+#[tokio::test]
+async fn directory_owner_proof_is_stored_on_enroll_and_replace_and_verifies() {
+    use paranoid_key_protocol::identity_v3::DirectoryProof;
+    let s = server().await;
+    let alice = member(&s, "alice_proof").await;
+    let viewer = member(&s, "viewer_proof").await;
+    let pin = "a".repeat(64);
+    let owner = base58_encode(alice.user.owner.public_key().as_bytes());
+    let identity = record_of("alice_proof");
+    let (_, v) = search(&s, &viewer.device, &viewer.session, "alice", None).await;
+    let entry = &v["members"][0];
+    let proof: DirectoryProof = serde_json::from_value(entry["proof"].clone()).unwrap();
+    assert_eq!(proof.challenge.purpose, Purpose::Enroll);
+    assert_eq!(entry["owner"], owner);
+    assert_eq!(entry["identity"], identity);
+    proof
+        .verify(
+            &paranoid_key_protocol::network::DEVNET,
+            REALM,
+            &pin,
+            "alice_proof",
+            &owner,
+            &identity,
+            &alice.device.credential,
+        )
+        .unwrap();
+    // Stored JSON equals the served proof.
+    let stored: String =
+        sqlx::query_scalar("SELECT proof FROM id_memberships WHERE name='alice_proof'")
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&stored).unwrap(),
+        entry["proof"]
+    );
+    // Replace: the stored proof is replaced in the same commit and binds the new credential.
+    sqlx::query("UPDATE id_memberships SET last_replace=NULL")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (next, prekey) = card_device();
+    assert_eq!(
+        call(&s, &alice.user, &next, Purpose::Replace, "1", &op())
+            .await
+            .0,
+        200
+    );
+    let stored: String =
+        sqlx::query_scalar("SELECT proof FROM id_memberships WHERE name='alice_proof'")
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+    let replaced: DirectoryProof = serde_json::from_str(&stored).unwrap();
+    assert_eq!(replaced.challenge.purpose, Purpose::Replace);
+    replaced
+        .verify(
+            &paranoid_key_protocol::network::DEVNET,
+            REALM,
+            &pin,
+            "alice_proof",
+            &owner,
+            &identity,
+            &next.credential,
+        )
+        .unwrap();
+    assert!(replaced
+        .verify(
+            &paranoid_key_protocol::network::DEVNET,
+            REALM,
+            &pin,
+            "alice_proof",
+            &owner,
+            &identity,
+            &alice.device.credential
+        )
+        .is_err());
+    let session = open_session(&s, &next).await;
+    assert_eq!(
+        session_json(
+            &s,
+            &next,
+            &session,
+            "/v3/directory/card",
+            &card(&next, &prekey)
+        )
+        .await
+        .0,
+        200
+    );
+    let (_, v) = search(&s, &viewer.device, &viewer.session, "alice", None).await;
+    assert_eq!(
+        v["members"][0]["proof"],
+        serde_json::to_value(&replaced).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn directory_card_must_match_the_active_credential() {
+    let s = server().await;
+    let alice = member(&s, "alice_card").await;
+    let (other, other_prekey) = card_device();
+    // Somebody else's (validly self-signed) card.
+    let (status, v) = session_json(
+        &s,
+        &alice.device,
+        &alice.session,
+        "/v3/directory/card",
+        &card(&other, &other_prekey),
+    )
+    .await;
+    assert_eq!((status, v["error"].clone()), (409, json!("card_mismatch")));
+    // Own credential but a substituted one-time key (Olm digest mismatch).
+    let mut swapped = card(&alice.device, "substituted");
+    swapped["bundle"]["one_time_key"] = json!("other");
+    assert_eq!(
+        session_json(
+            &s,
+            &alice.device,
+            &alice.session,
+            "/v3/directory/card",
+            &swapped
+        )
+        .await
+        .0,
+        409
+    );
+    // Own binding but a forged signature.
+    let stored: String =
+        sqlx::query_scalar("SELECT card FROM id_memberships WHERE name='alice_card'")
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+    let mut forged: Value = serde_json::from_str(&stored).unwrap();
+    forged["fallback_key"] = json!("changed");
+    assert_eq!(
+        session_json(
+            &s,
+            &alice.device,
+            &alice.session,
+            "/v3/directory/card",
+            &forged
+        )
+        .await
+        .0,
+        400
+    );
+    let mut extra: Value = serde_json::from_str(&stored).unwrap();
+    extra["extra"] = json!(1);
+    assert_eq!(
+        session_json(
+            &s,
+            &alice.device,
+            &alice.session,
+            "/v3/directory/card",
+            &extra
+        )
+        .await
+        .0,
+        400
+    );
+    let after: String =
+        sqlx::query_scalar("SELECT card FROM id_memberships WHERE name='alice_card'")
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        after, stored,
+        "rejected cards never replace the published one"
+    );
+}
+
+#[tokio::test]
+async fn member_reports_another_member_and_the_operator_bans() {
+    let s = server().await;
+    let (alice, bob) = (user("alice_rep"), user("bob_rep"));
+    s.registry.register(&alice);
+    s.registry.register(&bob);
+    let (da, db_) = (device(), device());
+    assert_eq!(
+        call(&s, &alice, &da, Purpose::Enroll, "0", &op()).await.0,
+        200
+    );
+    assert_eq!(
+        call(&s, &bob, &db_, Purpose::Enroll, "0", &op()).await.0,
+        200
+    );
+    let session = open_session(&s, &da).await;
+    let id = "11111111-1111-4111-8111-111111111111";
+    let report = json!({"id": id, "account": db_.credential.account, "reason": "spam",
+        "comment": "again", "messages": [{"from": "reported", "phone_time": 1, "text": "buy now"}]})
+    .to_string();
+    for _ in 0..2 {
+        assert_eq!(
+            session_call(&s, &da, &session, "POST", "/v2/report", &report).await,
+            200,
+            "a report and its exact repeat"
+        );
+    }
+    let changed = json!({"id": id, "account": db_.credential.account, "reason": "other"});
+    assert_eq!(
+        session_call(
+            &s,
+            &da,
+            &session,
+            "POST",
+            "/v2/report",
+            &changed.to_string()
+        )
+        .await,
+        409
+    );
+    let stranger = json!({"id": uuid::Uuid::new_v4().to_string(),
+        "account": device().credential.account, "reason": "spam"});
+    assert_eq!(
+        session_call(
+            &s,
+            &da,
+            &session,
+            "POST",
+            "/v2/report",
+            &stranger.to_string()
+        )
+        .await,
+        404,
+        "only members of this server"
+    );
+    let reports = paranoid_server::reports::list(&s.db).await.unwrap();
+    assert_eq!(reports.len(), 1);
+    // The daily quota belongs to the member, not to its current phone.
+    for _ in 0..19 {
+        sqlx::query("INSERT INTO ss_reports SELECT reporter,$1,reported,created,body FROM ss_reports LIMIT 1")
+            .bind(uuid::Uuid::new_v4().to_string())
+            .execute(&s.db)
+            .await
+            .unwrap();
+    }
+    // The operator's listing reads in pages and hands out each report once, in order.
+    let mut seen = Vec::new();
+    paranoid_server::reports::each(&s.db, 3, |r| seen.push(r))
+        .await
+        .unwrap();
+    assert_eq!(seen.len(), 20);
+    assert_eq!(seen, paranoid_server::reports::list(&s.db).await.unwrap());
+    let ids: std::collections::BTreeSet<String> =
+        sqlx::query_scalar("SELECT report_id FROM ss_reports")
+            .fetch_all(&s.db)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+    assert_eq!(ids.len(), 20);
+    let emitted: std::collections::BTreeSet<String> = seen
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(emitted, ids, "every report once");
+    let da2 = device();
+    assert_eq!(
+        call(&s, &alice, &da2, Purpose::Replace, "1", &op()).await.0,
+        200
+    );
+    let session2 = open_session(&s, &da2).await;
+    let more = json!({"id": uuid::Uuid::new_v4().to_string(), "account": db_.credential.account, "reason": "spam"});
+    assert_eq!(
+        session_call(&s, &da2, &session2, "POST", "/v2/report", &more.to_string()).await,
+        429,
+        "a new phone does not reset the quota"
+    );
+    sqlx::query("DELETE FROM ss_reports WHERE report_id<>$1")
+        .bind(id)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(reports[0]["reporter"], "alice_rep");
+    assert_eq!(reports[0]["reported"], "bob_rep");
+    assert_eq!(reports[0]["messages"][0]["text"], "buy now");
+    assert_eq!(reports[0]["banned"], false);
+    assert!(paranoid_server::reports::ban(&s.db, "bob_rep")
+        .await
+        .unwrap());
+    assert!(!paranoid_server::reports::ban(&s.db, "nobody")
+        .await
+        .unwrap());
+    assert_eq!(
+        paranoid_server::reports::list(&s.db).await.unwrap()[0]["banned"],
+        true
+    );
+    assert_eq!(v2_status(&s, &db_).await, 401, "a banned member is out");
+    // A report past 90 days is deleted when the server starts, with no new report.
+    sqlx::query("UPDATE ss_reports SET created=1")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let restarted = serve(s.db.clone()).await;
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM ss_reports")
+        .fetch_one(&restarted.db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// A closed server whose administrator is `admin` (ADR-0018).
+async fn closed_server(admin: &User) -> Server {
+    let (db, _) = database().await;
+    paranoid_server::identity_v3::initialize(
+        &db,
+        REALM,
+        &"a".repeat(64),
+        &paranoid_key_protocol::network::DEVNET,
+    )
+    .await
+    .unwrap();
+    serve_with(db, Some(record_of(&admin.name))).await
+}
+
+/// `enroll` carrying an invitation code.
+async fn enroll_invited(s: &Server, u: &User, d: &Identity, code: &str) -> (u16, Value) {
+    let (status, ch) = challenge(s, &request(u, d, Purpose::Enroll, "0", &op())).await;
+    assert_eq!(status, 200, "challenge rejected: {ch}");
+    let mut proof = proofs(u, d, &ch);
+    proof["invitation"] = json!(code);
+    post(s, Purpose::Enroll.path(), &proof).await
+}
+
+async fn invite(s: &Server, admin: &Member) -> (String, String) {
+    let (status, v) = session_json(
+        s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/invitation/create",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    (
+        v["invitation"].as_str().unwrap().to_owned(),
+        v["code"].as_str().unwrap().to_owned(),
+    )
+}
+
+async fn invitations(s: &Server, admin: &Member) -> Vec<Value> {
+    let (status, v) = session_json(
+        s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/invitation/list",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    v["invitations"].as_array().unwrap().clone()
+}
+
+fn listed<'a>(list: &'a [Value], invitation: &str) -> &'a Value {
+    list.iter()
+        .find(|i| i["invitation"] == invitation)
+        .expect("invitation is listed")
+}
+
+/// ADR-0030: an invitation that names its people and days.
+async fn invite_many(s: &Server, admin: &Member, body: Value) -> (u16, Value) {
+    session_json(
+        s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/invitation/create",
+        &body,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_invitation_for_many_admits_as_many_people_as_it_has_places() {
+    let admin_user = user("admin_many");
+    let (db, url) = database().await;
+    paranoid_server::identity_v3::initialize(
+        &db,
+        REALM,
+        &"a".repeat(64),
+        &paranoid_key_protocol::network::DEVNET,
+    )
+    .await
+    .unwrap();
+    // A database created before invitations had places gets the columns at start,
+    // and its check that tied `used` to a membership gives way to the one that
+    // knows invitations for many, also in a database that prints every
+    // identifier in quotes.
+    let name: String = sqlx::query_scalar("SELECT current_database()::text")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    sqlx::QueryBuilder::<sqlx::Postgres>::new("ALTER DATABASE ")
+        .push(&name)
+        .push(" SET quote_all_identifiers = on")
+        .build()
+        .execute(&db)
+        .await
+        .unwrap();
+    // The setting holds for connections made from now on: the server gets those.
+    db.close().await;
+    let db = PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&url)
+        .await
+        .unwrap();
+    let quoting: String = sqlx::query_scalar("SHOW quote_all_identifiers")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(quoting, "on");
+    sqlx::raw_sql(
+        "ALTER TABLE id_invitations DROP COLUMN places, DROP COLUMN taken; \
+         ALTER TABLE id_invitations ADD CHECK((state = 'used') = (membership IS NOT NULL))",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let s = serve_with(db, Some(record_of(&admin_user.name))).await;
+    let checks: Vec<String> = sqlx::query_scalar(
+        "SELECT conname::text FROM pg_constraint WHERE conrelid='public.id_invitations'::regclass AND contype='c' AND replace(pg_get_constraintdef(oid), '\"', '') LIKE '%membership IS NOT NULL%'",
+    )
+    .fetch_all(&s.db)
+    .await
+    .unwrap();
+    assert_eq!(checks, ["id_invitations_member"]);
+    // Another check that happens to speak of the membership is not this
+    // decision's to remove: it is still there after the next start.
+    sqlx::raw_sql(
+        "ALTER TABLE id_invitations ADD CONSTRAINT id_invitations_other CHECK (membership IS NOT NULL OR state <> 'none')",
+    )
+    .execute(&s.db)
+    .await
+    .unwrap();
+    let s = restarted(s, Some(record_of(&admin_user.name))).await;
+    let mut checks: Vec<String> = sqlx::query_scalar(
+        "SELECT conname::text FROM pg_constraint WHERE conrelid='public.id_invitations'::regclass AND contype='c' AND replace(pg_get_constraintdef(oid), '\"', '') LIKE '%membership IS NOT NULL%'",
+    )
+    .fetch_all(&s.db)
+    .await
+    .unwrap();
+    checks.sort();
+    assert_eq!(checks, ["id_invitations_member", "id_invitations_other"]);
+    s.registry.register(&admin_user);
+    let admin_device = device();
+    let (status, v) = call(&s, &admin_user, &admin_device, Purpose::Enroll, "0", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    let admin = Member {
+        session: open_session(&s, &admin_device).await,
+        user: admin_user,
+        device: admin_device,
+    };
+
+    // The places and the days have their bounds; nothing else is a field.
+    for bad in [
+        json!({"people": 0}),
+        json!({"people": 100_001}),
+        json!({"people": 2, "days": 0}),
+        json!({"people": 2, "days": 366}),
+        json!({"people": "2"}),
+        json!({"people": 2.5}),
+        json!({"people": null}),
+        json!({"people": 2, "days": null}),
+        json!({"places": 2}),
+        json!([2, 30]),
+        json!(null),
+    ] {
+        assert_eq!(invite_many(&s, &admin, bad.clone()).await.0, 400, "{bad}");
+    }
+    // A field named twice is refused, whichever value comes last.
+    for bad in [
+        r#"{"people":2,"people":3}"#,
+        r#"{"people":2,"days":7,"days":8}"#,
+        r#"{"people":2,"people":2}"#,
+    ] {
+        let (status, v) = session_text(
+            &s,
+            &admin.device,
+            &admin.session,
+            "/v3/admin/invitation/create",
+            bad.to_owned(),
+        )
+        .await;
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (400, Some("invalid_envelope")),
+            "{bad}"
+        );
+    }
+    let made: i64 = sqlx::query_scalar("SELECT count(*) FROM id_invitations")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(made, 0, "a refused creation made an invitation");
+    let (status, made) = invite_many(&s, &admin, json!({"people": 3, "days": 30})).await;
+    assert_eq!(status, 200, "{made}");
+    assert_eq!(made["people"], 3);
+    assert_eq!(
+        made["expires"].as_i64().unwrap() - made["created"].as_i64().unwrap(),
+        30 * 24 * 3600
+    );
+    let (invitation, code) = (
+        made["invitation"].as_str().unwrap().to_owned(),
+        made["code"].as_str().unwrap().to_owned(),
+    );
+    // What a person holding the link learns is what it was: nothing about places.
+    let (status, v) = post(&s, "/v3/invitation/inspect", &json!({"code": code})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        v.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["administrator", "expires"]
+    );
+
+    // Three people join with the same code, one place each.
+    let mut joined = Vec::new();
+    for n in 0..3 {
+        let u = user(&format!("many_{n}"));
+        s.registry.register(&u);
+        let d = device();
+        let (status, v) = enroll_invited(&s, &u, &d, &code).await;
+        assert_eq!(status, 200, "{n}: {v}");
+        let list = invitations(&s, &admin).await;
+        let entry = listed(&list, &invitation);
+        assert_eq!(entry["people"], 3);
+        assert_eq!(entry["joined"], n + 1);
+        assert_eq!(entry["state"], if n < 2 { "open" } else { "used" });
+        // An invitation for many names nobody.
+        assert_eq!(entry["name"], Value::Null);
+        joined.push((u, d));
+    }
+    // The last place closed the invitation in the database too, so that a
+    // build from before places takes it for used; it names nobody.
+    let (state, named, taken): (String, bool, i64) = sqlx::query_as(
+        "SELECT state, membership IS NOT NULL, taken FROM id_invitations WHERE invitation=$1",
+    )
+    .bind(&invitation)
+    .fetch_one(&s.db)
+    .await
+    .unwrap();
+    assert_eq!((state.as_str(), named, taken), ("used", false, 3));
+    let list = invitations(&s, &admin).await;
+    assert_eq!(listed(&list, &invitation)["used"], Value::Null);
+    // The places are taken: the code admits nobody, says nothing, and cannot be
+    // revoked any more. The refusal comes before any registry call.
+    let late = user("many_late");
+    s.registry.register(&late);
+    let rpc = s.registry.calls.load(Ordering::SeqCst);
+    let (status, v) = enroll_invited(&s, &late, &device(), &code).await;
+    assert_eq!((status, v["error"].as_str()), (403, Some("not_admitted")));
+    assert_eq!(s.registry.calls.load(Ordering::SeqCst), rpc);
+    assert_eq!(
+        post(&s, "/v3/invitation/inspect", &json!({"code": code}))
+            .await
+            .0,
+        403
+    );
+    let (status, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/invitation/revoke",
+        &json!({"invitation": invitation}),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("invitation_closed"))
+    );
+    // A place is taken for good: removing a member gives none back.
+    let (status, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/member/remove",
+        &json!({"name": "many_0"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let (status, _) = enroll_invited(&s, &late, &device(), &code).await;
+    assert_eq!(status, 403);
+
+    // Revoking one with places left keeps the people who joined with it.
+    let (_, made) = invite_many(&s, &admin, json!({"people": 5})).await;
+    let (second, code) = (
+        made["invitation"].as_str().unwrap().to_owned(),
+        made["code"].as_str().unwrap().to_owned(),
+    );
+    // Seven days when no days are named.
+    assert_eq!(
+        made["expires"].as_i64().unwrap() - made["created"].as_i64().unwrap(),
+        7 * 24 * 3600
+    );
+    let (status, v) = enroll_invited(&s, &late, &device(), &code).await;
+    assert_eq!(status, 200, "{v}");
+    // A build from before places uses an invitation up by writing its member into
+    // it. The table refuses that for an invitation for many, so such a build
+    // admits nobody by one and cannot lose count.
+    let earlier = sqlx::query(
+        "UPDATE id_invitations SET state='used', membership=(SELECT membership FROM id_memberships WHERE name='many_late'), used=1 WHERE invitation=$1 AND state='open'",
+    )
+    .bind(&second)
+    .execute(&s.db)
+    .await;
+    assert!(earlier.is_err(), "an invitation for many took a membership");
+    let (status, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/invitation/revoke",
+        &json!({"invitation": second}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let list = invitations(&s, &admin).await;
+    let entry = listed(&list, &second);
+    assert_eq!(
+        (&entry["state"], &entry["joined"]),
+        (&json!("revoked"), &json!(1))
+    );
+    let members: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM id_memberships WHERE state='active' AND name IN ('many_1','many_2','many_late')",
+    )
+    .fetch_one(&s.db)
+    .await
+    .unwrap();
+    assert_eq!(members, 3);
+    // An invitation for one person is what it was, and says so in the same words.
+    let (single, _) = invite(&s, &admin).await;
+    let list = invitations(&s, &admin).await;
+    let entry = listed(&list, &single);
+    assert_eq!((&entry["people"], &entry["joined"]), (&json!(1), &json!(0)));
+    // Long after their time, creating an invitation forgets the one nobody
+    // used and keeps the one that admitted somebody, with its count.
+    sqlx::query("UPDATE id_invitations SET created=1, expires=2 WHERE invitation=ANY($1)")
+        .bind(vec![second.clone(), single.clone()])
+        .execute(&s.db)
+        .await
+        .unwrap();
+    invite(&s, &admin).await;
+    let kept: Vec<String> =
+        sqlx::query_scalar("SELECT invitation FROM id_invitations WHERE invitation=ANY($1)")
+            .bind(vec![second.clone(), single])
+            .fetch_all(&s.db)
+            .await
+            .unwrap();
+    assert_eq!(kept, std::slice::from_ref(&second));
+    let list = invitations(&s, &admin).await;
+    assert_eq!(listed(&list, &second)["joined"], 1);
+    let _ = joined;
+}
+
+#[tokio::test]
+async fn closed_server_admits_the_administrator_and_one_person_per_invitation() {
+    let admin_user = user("admin_one");
+    let s = closed_server(&admin_user).await;
+    assert_eq!(
+        s.http
+            .get(format!("{}/health", s.url))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["admission"],
+        "closed"
+    );
+    // The administrator needs no invitation.
+    s.registry.register(&admin_user);
+    let admin_device = device();
+    let (status, v) = call(&s, &admin_user, &admin_device, Purpose::Enroll, "0", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    let admin = Member {
+        session: open_session(&s, &admin_device).await,
+        user: admin_user,
+        device: admin_device,
+    };
+
+    // A stranger is refused. Without a code the server asks the registry once, from
+    // its small budget for members who come back on a new device, and refuses all
+    // the same; with a made-up code it does not ask at all.
+    let stranger = user("stranger_one");
+    s.registry.register(&stranger);
+    let rpc = s.registry.calls.load(Ordering::SeqCst);
+    let (status, v) = call(&s, &stranger, &device(), Purpose::Enroll, "0", &op()).await;
+    assert_eq!((status, v["error"].as_str()), (403, Some("not_admitted")));
+    assert_eq!(s.registry.calls.load(Ordering::SeqCst), rpc + 1);
+    for code in ["0".repeat(32), "not a code".into(), String::new()] {
+        let (status, v) = enroll_invited(&s, &stranger, &device(), &code).await;
+        assert_eq!((status, v["error"].as_str()), (403, Some("not_admitted")));
+    }
+    assert_eq!(s.registry.calls.load(Ordering::SeqCst), rpc + 1);
+
+    // An invitation says who invites, admits one person and is then used up.
+    let (invitation, code) = invite(&s, &admin).await;
+    let (status, v) = post(&s, "/v3/invitation/inspect", &json!({"code": code})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["administrator"], "admin_one");
+    assert!(v["expires"].as_i64().unwrap() > 0);
+    let open = invitations(&s, &admin).await;
+    assert_eq!(listed(&open, &invitation)["state"], "open");
+    assert!(listed(&open, &invitation).get("code").is_none());
+    let stored: String = sqlx::query_scalar("SELECT code FROM id_invitations WHERE invitation=$1")
+        .bind(&invitation)
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_ne!(stored, code, "only a digest of the code is stored");
+
+    // An enrollment that fails for another reason leaves the invitation open.
+    let unregistered = user("ghost_one");
+    let (status, v) = enroll_invited(&s, &unregistered, &device(), &code).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (403, Some("identity_invalid"))
+    );
+
+    let bob = user("bob_invited");
+    s.registry.register(&bob);
+    let bob_device = device();
+    let (status, v) = enroll_invited(&s, &bob, &bob_device, &code).await;
+    assert_eq!(status, 200, "{v}");
+    let used = invitations(&s, &admin).await;
+    assert_eq!(listed(&used, &invitation)["state"], "used");
+    assert_eq!(listed(&used, &invitation)["name"], "bob_invited");
+    let (status, v) = enroll_invited(&s, &stranger, &device(), &code).await;
+    assert_eq!((status, v["error"].as_str()), (403, Some("not_admitted")));
+    let (status, _) = post(&s, "/v3/invitation/inspect", &json!({"code": code})).await;
+    assert_eq!(status, 403);
+
+    // A member who is not the administrator manages nothing.
+    let bob_session = open_session(&s, &bob_device).await;
+    for (path, body) in [
+        ("/v3/admin/invitation/create", json!({})),
+        ("/v3/admin/invitation/list", json!({})),
+        (
+            "/v3/admin/invitation/revoke",
+            json!({"invitation": invitation}),
+        ),
+    ] {
+        let (status, v) = session_json(&s, &bob_device, &bob_session, path, &body).await;
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (403, Some("not_administrator")),
+            "{path}"
+        );
+    }
+    // A new phone of a member needs no invitation.
+    let (status, v) = call(&s, &bob, &device(), Purpose::Replace, "1", &op()).await;
+    assert_eq!(status, 200, "{v}");
+
+    // A revoked invitation admits nobody and cannot be revoked twice.
+    let (revoked, revoked_code) = invite(&s, &admin).await;
+    let revoke = json!({"invitation": revoked});
+    let (status, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/invitation/revoke",
+        &revoke,
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = enroll_invited(&s, &stranger, &device(), &revoked_code).await;
+    assert_eq!((status, v["error"].as_str()), (403, Some("not_admitted")));
+    let (status, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/invitation/revoke",
+        &revoke,
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("invitation_closed"))
+    );
+
+    // An expired invitation admits nobody.
+    let (expired, expired_code) = invite(&s, &admin).await;
+    sqlx::query("UPDATE id_invitations SET created=1, expires=2 WHERE invitation=$1")
+        .bind(&expired)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (status, v) = enroll_invited(&s, &stranger, &device(), &expired_code).await;
+    assert_eq!((status, v["error"].as_str()), (403, Some("not_admitted")));
+    let (status, _) = post(&s, "/v3/invitation/inspect", &json!({"code": expired_code})).await;
+    assert_eq!(status, 403);
+    // Revoking it is too late: it stays expired.
+    let (status, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/invitation/revoke",
+        &json!({"invitation": expired}),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("invitation_closed"))
+    );
+    let all = invitations(&s, &admin).await;
+    assert_eq!(listed(&all, &revoked)["state"], "revoked");
+    assert_eq!(listed(&all, &expired)["state"], "expired");
+    let members: i64 = sqlx::query_scalar("SELECT count(*) FROM id_memberships")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(members, 2, "the administrator and the one invited person");
+}
+
+#[tokio::test]
+async fn open_server_has_no_administrator_and_no_invitations() {
+    let s = server().await;
+    assert_eq!(
+        s.http
+            .get(format!("{}/health", s.url))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["admission"],
+        "open"
+    );
+    let alice = member(&s, "alice_open").await;
+    let (status, v) = session_json(
+        &s,
+        &alice.device,
+        &alice.session,
+        "/v3/admin/invitation/create",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (403, Some("not_administrator"))
+    );
+    let (status, v) = post(
+        &s,
+        "/v3/invitation/inspect",
+        &json!({"code": "0".repeat(32)}),
+    )
+    .await;
+    assert_eq!((status, v["error"].as_str()), (403, Some("not_admitted")));
+    // An invitation names a closed server. Brought to an open one, it does not turn
+    // into an ordinary login there; the ordinary login stays a choice of its own.
+    let bob = user("bob_open");
+    s.registry.register(&bob);
+    let bob_device = device();
+    let rpc = s.registry.calls.load(Ordering::SeqCst);
+    let (status, v) = enroll_invited(&s, &bob, &bob_device, &"0".repeat(32)).await;
+    assert_eq!((status, v["error"].as_str()), (403, Some("not_admitted")));
+    assert_eq!(s.registry.calls.load(Ordering::SeqCst), rpc);
+    let members: i64 = sqlx::query_scalar("SELECT count(*) FROM id_memberships WHERE name=$1")
+        .bind("bob_open")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(members, 0);
+    let (status, v) = call(&s, &bob, &bob_device, Purpose::Enroll, "0", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    // An invitation is accepted only on the enroll commit.
+    let (status, ch) = challenge(
+        &s,
+        &request(&alice.user, &alice.device, Purpose::Inspect, "0", &op()),
+    )
+    .await;
+    assert_eq!(status, 200, "{ch}");
+    let mut proof = proofs(&alice.user, &alice.device, &ch);
+    proof["invitation"] = json!("0".repeat(32));
+    assert_eq!(post(&s, Purpose::Inspect.path(), &proof).await.0, 401);
+}
+
+#[tokio::test]
+async fn startup_adds_invitations_to_a_database_created_before_them() {
+    let (db, _) = database().await;
+    paranoid_server::identity_v3::initialize(
+        &db,
+        REALM,
+        &"a".repeat(64),
+        &paranoid_key_protocol::network::DEVNET,
+    )
+    .await
+    .unwrap();
+    sqlx::query("DROP TABLE id_invitations")
+        .execute(&db)
+        .await
+        .unwrap();
+    let admin_user = user("admin_two");
+    let s = serve_with(db, Some(record_of(&admin_user.name))).await;
+    s.registry.register(&admin_user);
+    let admin_device = device();
+    let (status, v) = call(&s, &admin_user, &admin_device, Purpose::Enroll, "0", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    let admin = Member {
+        session: open_session(&s, &admin_device).await,
+        user: admin_user,
+        device: admin_device,
+    };
+    let (invitation, _) = invite(&s, &admin).await;
+    assert_eq!(invitations(&s, &admin).await.len(), 1);
+    assert_eq!(
+        listed(&invitations(&s, &admin).await, &invitation)["state"],
+        "open"
+    );
+}
+
+/// The administrator `user`, enrolled and with a session, on the closed server `s`.
+async fn administrator_of(s: &Server, user: User) -> Member {
+    s.registry.register(&user);
+    let device = device();
+    let (status, v) = call(s, &user, &device, Purpose::Enroll, "0", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    Member {
+        session: open_session(s, &device).await,
+        user,
+        device,
+    }
+}
+
+#[tokio::test]
+async fn a_new_administrator_does_not_inherit_open_invitations() {
+    let (db, _) = database().await;
+    paranoid_server::identity_v3::initialize(
+        &db,
+        REALM,
+        &"a".repeat(64),
+        &paranoid_key_protocol::network::DEVNET,
+    )
+    .await
+    .unwrap();
+    let (first, second) = (user("admin_first"), user("admin_second"));
+    let second_address = record_of(&second.name);
+    let s = serve_with(db.clone(), Some(record_of(&first.name))).await;
+    let first = administrator_of(&s, first).await;
+    let (old, old_code) = invite(&s, &first).await;
+    // The second administrator-to-be joins as an ordinary invited member.
+    let (_, entry_code) = invite(&s, &first).await;
+    s.registry.register(&second);
+    let second_device = device();
+    let (status, v) = enroll_invited(&s, &second, &second_device, &entry_code).await;
+    assert_eq!(status, 200, "{v}");
+    // One more invitation of the first administrator ran out before the handover.
+    let (lapsed, _) = invite(&s, &first).await;
+    sqlx::query("UPDATE id_invitations SET created=1, expires=2 WHERE invitation=$1")
+        .bind(&lapsed)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    drop(s);
+
+    // The server starts again with the second owner as its administrator.
+    let s = serve_with(db, Some(second_address)).await;
+    let second = Member {
+        session: open_session(&s, &second_device).await,
+        user: second,
+        device: second_device,
+    };
+    // The former administrator's unused invitation admits nobody and names nobody.
+    let (status, _) = post(&s, "/v3/invitation/inspect", &json!({"code": old_code})).await;
+    assert_eq!(status, 403);
+    let stranger = user("late_guest");
+    s.registry.register(&stranger);
+    let (status, v) = enroll_invited(&s, &stranger, &device(), &old_code).await;
+    assert_eq!((status, v["error"].as_str()), (403, Some("not_admitted")));
+    // The list tells why each of the former administrator's links stopped working:
+    // the usable one was revoked by the handover, the other had expired before it.
+    let inherited = invitations(&s, &second).await;
+    assert_eq!(listed(&inherited, &old)["state"], "revoked");
+    assert_eq!(listed(&inherited, &lapsed)["state"], "expired");
+    // The former administrator is a member like any other now.
+    let first_session = open_session(&s, &first.device).await;
+    let (status, v) = session_json(
+        &s,
+        &first.device,
+        &first_session,
+        "/v3/admin/invitation/create",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (403, Some("not_administrator"))
+    );
+    // The new administrator's invitation names the new administrator and works.
+    let (_, code) = invite(&s, &second).await;
+    let (status, v) = post(&s, "/v3/invitation/inspect", &json!({"code": code})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["administrator"], "admin_second");
+    let (status, v) = enroll_invited(&s, &stranger, &device(), &code).await;
+    assert_eq!(status, 200, "{v}");
+}
+
+#[tokio::test]
+async fn every_open_invitation_stays_listed_and_revocable() {
+    let admin = user("admin_many");
+    let s = closed_server(&admin).await;
+    let admin = administrator_of(&s, admin).await;
+    let (old, _) = invite(&s, &admin).await;
+    // More closed invitations than one listing shows, all newer than the open one.
+    sqlx::query("INSERT INTO id_invitations(invitation,code,issuer,created,expires,state) SELECT 'closed-'||n, 'digest-'||n, $1, i.created+n, i.expires+n, 'revoked' FROM generate_series(1,150) n, id_invitations i WHERE i.invitation=$2")
+        .bind(record_of(&admin.user.name))
+        .bind(&old)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let all = invitations(&s, &admin).await;
+    assert_eq!(all.len(), 101, "the open one and the newest hundred others");
+    assert_eq!(listed(&all, &old)["state"], "open");
+    let (status, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/invitation/revoke",
+        &json!({"invitation": old}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+}
+
+/// The server binary itself, started the way the service starts it. `environment`
+/// is added to a loopback identity-v3 configuration over a fresh database.
+struct Started {
+    child: std::process::Child,
+    address: std::net::SocketAddr,
+    certificate: std::path::PathBuf,
+    directory: std::path::PathBuf,
+}
+impl Drop for Started {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+impl Started {
+    /// `curl` to the server; the HTTP status and the body.
+    fn request(&self, method: &str, path: &str) -> Option<(u16, String)> {
+        let output = std::process::Command::new("curl")
+            .args(["--silent", "--max-time", "2", "--cacert"])
+            .arg(&self.certificate)
+            .args(["-X", method, "-w", "\n%{http_code}"])
+            .args(if method == "POST" {
+                &["-d", "{}"][..]
+            } else {
+                &[]
+            })
+            .arg(format!("https://{}{path}", self.address))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let (body, status) = text.rsplit_once('\n')?;
+        match status.parse() {
+            Ok(0) | Err(_) => None,
+            Ok(status) => Some((status, body.to_owned())),
+        }
+    }
+}
+
+/// Held by a test that starts the binary: `start_binary` learns a free port
+/// by binding and releasing it, and two tests doing that at once can be
+/// given the same one.
+static ONE_BINARY_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn start_binary(environment: &[(&str, &str)]) -> Started {
+    let (db, url) = database().await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    paranoid_server::identity_v3::initialize(
+        &db,
+        &format!("https://{address}"),
+        &"a".repeat(64),
+        &paranoid_key_protocol::network::DEVNET,
+    )
+    .await
+    .unwrap();
+    db.close().await;
+    let directory = std::env::temp_dir().join(format!("paranoid-startup-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let (certificate, key) = (directory.join("cert.pem"), directory.join("key.pem"));
+    assert!(std::process::Command::new("openssl")
+        .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1"])
+        .args([
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1"
+        ])
+        .arg("-keyout")
+        .arg(&key)
+        .arg("-out")
+        .arg(&certificate)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_paranoid-server"))
+        .env_clear()
+        .env("PARANOID_MODE", "identity-v3-local")
+        .env("PARANOID_BIND", address.to_string())
+        .env("PARANOID_DATABASE_URL", &url)
+        .env("PARANOID_TLS_CERT", &certificate)
+        .env("PARANOID_TLS_KEY", &key)
+        .envs(environment.iter().copied())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    Started {
+        child,
+        address,
+        certificate,
+        directory,
+    }
+}
+
+/// Registrar limits left empty by a configuration template do not keep a
+/// server that is no registrar from starting; a registrar with such a limit
+/// does not start.
+#[tokio::test]
+async fn an_unused_registrar_limit_does_not_stop_a_server() {
+    let _one = ONE_BINARY_TEST.lock().await;
+    let plain = start_binary(&[
+        ("PARANOID_REGISTRAR_PER_HOUR", ""),
+        ("PARANOID_REGISTRAR_PER_DAY", "many"),
+    ])
+    .await;
+    let mut health = None;
+    let mut plain = plain;
+    for _ in 0..100 {
+        assert!(
+            plain.child.try_wait().unwrap().is_none(),
+            "the server stopped over a registrar limit it does not use"
+        );
+        health = plain.request("GET", "/health");
+        if health.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(health.expect("the server answers").0, 200);
+
+    let mut registrar = start_binary(&[
+        (
+            "PARANOID_REGISTRAR_KEYPAIR_FILE",
+            "/nonexistent/paranoid/registrar.json",
+        ),
+        ("PARANOID_REGISTRAR_PER_HOUR", ""),
+    ])
+    .await;
+    let mut stopped = None;
+    for _ in 0..100 {
+        stopped = registrar.child.try_wait().unwrap();
+        if stopped.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(stopped.is_some_and(|status| !status.success()));
+}
+
+/// Without a registrar key a server serves no registrar route. Configured with
+/// a key it cannot read it does not start, open or closed: it would otherwise
+/// silently register nobody.
+#[tokio::test]
+async fn a_server_is_a_registrar_only_with_a_key_it_can_read() {
+    let _one = ONE_BINARY_TEST.lock().await;
+    let plain = start_binary(&[]).await;
+    let mut health = None;
+    for _ in 0..100 {
+        health = plain.request("GET", "/health");
+        if health.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(health.expect("the server answers").0, 200);
+    assert_eq!(
+        plain.request("POST", "/v4/registrar/prepare").map(|r| r.0),
+        Some(404)
+    );
+
+    let admin = record_of("admin_boot");
+    let missing = "/nonexistent/paranoid/registrar.json";
+    for settings in [
+        vec![("PARANOID_REGISTRAR_KEYPAIR_FILE", missing)],
+        vec![
+            ("PARANOID_ADMIN_OWNER", admin.as_str()),
+            ("PARANOID_REGISTRAR_KEYPAIR_FILE", missing),
+        ],
+    ] {
+        let mut server = start_binary(&settings).await;
+        let mut stopped = None;
+        for _ in 0..100 {
+            stopped = server.child.try_wait().unwrap();
+            if stopped.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            stopped.is_some_and(|status| !status.success()),
+            "a server with an unreadable registrar key must not start"
+        );
+    }
+}
+
+async fn count(s: &Server, sql: &'static str, accounts: &[&str]) -> i64 {
+    let accounts: Vec<String> = accounts.iter().map(|a| a.to_string()).collect();
+    sqlx::query_scalar(sql)
+        .bind(&accounts)
+        .fetch_one(&s.db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn account_deletion_erases_every_generation_and_allows_a_fresh_enrollment() {
+    let s = server().await;
+    let alice = member(&s, "alice_del").await;
+    let bob = member(&s, "bob_del").await;
+    // A second generation: the first phone becomes a retired binding of the same member.
+    let (phone, prekey) = card_device();
+    let (status, v) = call(&s, &alice.user, &phone, Purpose::Replace, "1", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    let session = open_session(&s, &phone).await;
+    let (status, v) = session_json(
+        &s,
+        &phone,
+        &session,
+        "/v3/directory/card",
+        &card(&phone, &prekey),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        send_message(&s, &phone, &bob.device.credential.account)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        send_message(&s, &bob.device, &phone.credential.account)
+            .await
+            .0,
+        200
+    );
+    sqlx::query("CREATE TABLE IF NOT EXISTS ss_push_tokens(account TEXT PRIMARY KEY REFERENCES ss_accounts(account),device TEXT NOT NULL REFERENCES ss_devices(device),platform TEXT NOT NULL CHECK(platform='fcm'),token TEXT NOT NULL CHECK(octet_length(token) BETWEEN 1 AND 4096),updated BIGINT NOT NULL CHECK(updated>0))")
+        .execute(&s.db).await.unwrap();
+    sqlx::query("INSERT INTO ss_push_tokens VALUES($1,$2,'fcm','token',1)")
+        .bind(&phone.credential.account)
+        .bind(&phone.credential.device)
+        .execute(&s.db)
+        .await
+        .unwrap();
+
+    // Only the current device, inside a session, with the exact name.
+    let path = "/v3/account/delete";
+    assert_eq!(
+        session_json(&s, &phone, &session, path, &json!({"name": "bob_del"})).await,
+        (409, json!({"error": "name_mismatch"}))
+    );
+    assert_eq!(
+        session_json(
+            &s,
+            &phone,
+            &session,
+            path,
+            &json!({"name": "alice_del", "x": 1})
+        )
+        .await
+        .0,
+        400
+    );
+    let (status, _) = session_json(
+        &s,
+        &alice.device,
+        &alice.session,
+        path,
+        &json!({"name": "alice_del"}),
+    )
+    .await;
+    assert_eq!(status, 401, "a retired generation cannot delete the member");
+    let (status, v) = session_json(&s, &phone, &session, path, &json!({"name": "alice_del"})).await;
+    assert_eq!((status, v), (200, json!({"deleted": true})));
+
+    let mine = [
+        alice.device.credential.account.as_str(),
+        phone.credential.account.as_str(),
+    ];
+    for (sql, expected) in [
+        ("SELECT count(*) FROM ss_messages WHERE sender=ANY($1) OR recipient=ANY($1)", 0),
+        ("SELECT count(*) FROM ss_conversations WHERE first_account=ANY($1) OR second_account=ANY($1)", 0),
+        ("SELECT count(*) FROM ss_push_tokens WHERE account=ANY($1)", 0),
+        ("SELECT count(*) FROM ss_devices WHERE account=ANY($1)", 0),
+        ("SELECT count(*) FROM id_memberships WHERE account=ANY($1)", 0),
+        ("SELECT count(*) FROM ss_accounts WHERE account=ANY($1) AND mode<>'revoked'", 0),
+        ("SELECT count(*) FROM id_bindings WHERE account=ANY($1) AND retired AND membership IS NULL", 2),
+    ] {
+        assert_eq!(count(&s, sql, &mine).await, expected, "{sql}");
+    }
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM id_memberships WHERE name='alice_del'")
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+    assert_eq!(left, 0, "name, owner, proof and card are gone");
+
+    // The deleted device has no access left; its session is dropped.
+    assert_eq!(
+        session_call(&s, &phone, &session, "GET", "/v2/messages?after=0", "").await,
+        401
+    );
+    assert_eq!(v2_status(&s, &phone).await, 401);
+    let (status, e) = send_message(&s, &bob.device, &phone.credential.account).await;
+    assert_eq!(
+        (status, e["error"].as_str()),
+        (409, Some("recipient_retired"))
+    );
+    let (_, found) = search(&s, &bob.device, &bob.session, "alice", None).await;
+    assert!(names(&found).is_empty(), "{found}");
+    // Bob's own data is untouched.
+    assert_eq!(v2_status(&s, &bob.device).await, 200);
+
+    // Old keys can never be bound again, but the same owner may start over with a new phone.
+    let (status, _) = call(&s, &alice.user, &phone, Purpose::Enroll, "0", &op()).await;
+    assert_eq!(status, 403);
+    let fresh = device();
+    let (status, v) = call(&s, &alice.user, &fresh, Purpose::Enroll, "0", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["generation"], "1");
+    assert_eq!(v2_status(&s, &fresh).await, 200);
+}
+
+#[tokio::test]
+async fn startup_allows_deleted_bindings_on_an_old_schema() {
+    let (db, _) = database().await;
+    paranoid_server::identity_v3::initialize(
+        &db,
+        REALM,
+        &"a".repeat(64),
+        &paranoid_key_protocol::network::DEVNET,
+    )
+    .await
+    .unwrap();
+    sqlx::query("ALTER TABLE id_bindings ALTER COLUMN membership SET NOT NULL")
+        .execute(&db)
+        .await
+        .unwrap();
+    let s = serve(db).await;
+    let nullable: String = sqlx::query_scalar("SELECT is_nullable FROM information_schema.columns WHERE table_schema='public' AND table_name='id_bindings' AND column_name='membership'")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(nullable, "YES");
+    let alice = member(&s, "alice_old").await;
+    let (status, v) = session_json(
+        &s,
+        &alice.device,
+        &alice.session,
+        "/v3/account/delete",
+        &json!({"name": "alice_old"}),
+    )
+    .await;
+    assert_eq!((status, v), (200, json!({"deleted": true})));
+}
+
+#[tokio::test]
+async fn operator_deletes_an_account_by_nickname_without_the_app() {
+    let s = server().await;
+    let alice = member(&s, "alice_mail").await;
+    let bob = member(&s, "bob_mail").await;
+    assert_eq!(
+        send_message(&s, &bob.device, &alice.device.credential.account)
+            .await
+            .0,
+        200
+    );
+    assert!(
+        !paranoid_server::account_deletion::delete_by_name(&s.db, "nobody_here")
+            .await
+            .unwrap()
+    );
+    assert!(
+        paranoid_server::account_deletion::delete_by_name(&s.db, "alice_mail")
+            .await
+            .unwrap()
+    );
+    let mine = [alice.device.credential.account.as_str()];
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM ss_messages WHERE sender=ANY($1) OR recipient=ANY($1)",
+            &mine
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM id_memberships WHERE account=ANY($1)",
+            &mine
+        )
+        .await,
+        0
+    );
+    // The running server's live session of the deleted phone is refused.
+    assert_eq!(
+        session_call(
+            &s,
+            &alice.device,
+            &alice.session,
+            "GET",
+            "/v2/messages?after=0",
+            ""
+        )
+        .await,
+        401
+    );
+    // Bob's own proofs stay under the per-device rate.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(v2_status(&s, &bob.device).await, 200);
+}
+
+#[tokio::test]
+async fn an_invited_member_of_a_closed_server_can_delete_the_account() {
+    let admin_user = user("admin_del");
+    let s = closed_server(&admin_user).await;
+    let admin = administrator_of(&s, admin_user).await;
+    let (invitation, code) = invite(&s, &admin).await;
+    let guest = user("guest_del");
+    s.registry.register(&guest);
+    let phone = device();
+    let (status, v) = enroll_invited(&s, &guest, &phone, &code).await;
+    assert_eq!(status, 200, "{v}");
+    let session = open_session(&s, &phone).await;
+    let (status, v) = session_json(
+        &s,
+        &phone,
+        &session,
+        "/v3/account/delete",
+        &json!({"name": "guest_del"}),
+    )
+    .await;
+    assert_eq!((status, v), (200, json!({"deleted": true})));
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM id_invitations WHERE invitation=$1")
+        .bind(&invitation)
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "the used invitation goes with the member");
+    // Coming back needs a new invitation, like anybody else.
+    let (status, _) = call(&s, &guest, &device(), Purpose::Enroll, "0", &op()).await;
+    assert_ne!(status, 200);
+}
+
+#[tokio::test]
+async fn a_deleted_administrator_leaves_no_open_invitation() {
+    let admin_user = user("admin_gone");
+    let s = closed_server(&admin_user).await;
+    let admin = administrator_of(&s, admin_user).await;
+    let (invitation, code) = invite(&s, &admin).await;
+    let (status, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/account/delete",
+        &json!({"name": "admin_gone"}),
+    )
+    .await;
+    assert_eq!((status, v), (200, json!({"deleted": true})));
+    let state: String = sqlx::query_scalar("SELECT state FROM id_invitations WHERE invitation=$1")
+        .bind(&invitation)
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(state, "revoked");
+    let guest = user("guest_late");
+    s.registry.register(&guest);
+    let (status, _) = enroll_invited(&s, &guest, &device(), &code).await;
+    assert_ne!(status, 200);
+}
+
+#[tokio::test]
+async fn deletion_drops_the_reports_a_member_sent_and_keeps_those_about_it() {
+    let s = server().await;
+    let alice = member(&s, "alice_rdel").await;
+    let bob = member(&s, "bob_rdel").await;
+    let report = |id: &str, about: &str| {
+        json!({"id": id, "account": about, "reason": "spam", "comment": "x",
+            "messages": [{"from": "reported", "phone_time": 1, "text": "hi"}]})
+        .to_string()
+    };
+    let sent = report(
+        "22222222-2222-4222-8222-222222222222",
+        &bob.device.credential.account,
+    );
+    let about = report(
+        "33333333-3333-4333-8333-333333333333",
+        &alice.device.credential.account,
+    );
+    assert_eq!(
+        session_call(
+            &s,
+            &alice.device,
+            &alice.session,
+            "POST",
+            "/v2/report",
+            &sent
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        session_call(&s, &bob.device, &bob.session, "POST", "/v2/report", &about).await,
+        200
+    );
+    let (status, _) = session_json(
+        &s,
+        &alice.device,
+        &alice.session,
+        "/v3/account/delete",
+        &json!({"name": "alice_rdel"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let mine = [alice.device.credential.account.as_str()];
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM ss_reports WHERE reporter=ANY($1)",
+            &mine
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM ss_reports WHERE reported=ANY($1)",
+            &mine
+        )
+        .await,
+        1
+    );
+    // The operator still sees whom the kept report is about, nobody is
+    // banned by it, and the link ends with the report's retention.
+    let reported = || async {
+        let mut seen = Vec::new();
+        paranoid_server::reports::each(&s.db, 100, |r| seen.push(r["reported"].clone()))
+            .await
+            .unwrap();
+        seen
+    };
+    assert_eq!(reported().await, [json!("alice_rdel")]);
+    let again = user("alice_rdel");
+    s.registry.register(&again);
+    assert_eq!(
+        call(&s, &again, &device(), Purpose::Enroll, "0", &op())
+            .await
+            .0,
+        200,
+        "a report alone bans nobody"
+    );
+    // A report filed after the deletion is refused: there is no member
+    // left to moderate, and the kept name does not last longer for it.
+    let until_before: i64 = sqlx::query_scalar("SELECT until FROM ss_report_subjects")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    let late = report(
+        "66666666-6666-4666-8666-666666666666",
+        &alice.device.credential.account,
+    );
+    assert_eq!(
+        session_call(&s, &bob.device, &bob.session, "POST", "/v2/report", &late).await,
+        410
+    );
+    let until_after: i64 = sqlx::query_scalar("SELECT until FROM ss_report_subjects")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(until_before, until_after);
+    // The link ends with the report's retention.
+    sqlx::query("UPDATE ss_report_subjects SET until=1")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        reported().await,
+        [json!(alice.device.credential.account.clone())]
+    );
+    sqlx::query("UPDATE ss_report_subjects SET until=9999999999")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    // When the reporter deletes its own account, its reports and the name
+    // kept for them go too.
+    let (status, _) = session_json(
+        &s,
+        &bob.device,
+        &bob.session,
+        "/v3/account/delete",
+        &json!({"name": "bob_rdel"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM ss_report_subjects WHERE account=ANY($1)",
+            &mine
+        )
+        .await,
+        0
+    );
+    assert!(reported().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_kept_name_lasts_as_long_as_the_reports_left_about_it() {
+    let s = server().await;
+    let subject = member(&s, "sam_rdel").await;
+    let older = member(&s, "olga_rdel").await;
+    let newer = member(&s, "nina_rdel").await;
+    let report = |id: &str| {
+        json!({"id": id, "account": subject.device.credential.account, "reason": "spam",
+            "comment": "x", "messages": [{"from": "reported", "phone_time": 1, "text": "hi"}]})
+        .to_string()
+    };
+    for (who, id) in [
+        (&older, "44444444-4444-4444-8444-444444444444"),
+        (&newer, "55555555-5555-4555-8555-555555555555"),
+    ] {
+        assert_eq!(
+            session_call(
+                &s,
+                &who.device,
+                &who.session,
+                "POST",
+                "/v2/report",
+                &report(id)
+            )
+            .await,
+            200
+        );
+    }
+    sqlx::query(
+        "UPDATE ss_reports SET created=1000 WHERE report_id='44444444-4444-4444-8444-444444444444'",
+    )
+    .execute(&s.db)
+    .await
+    .unwrap();
+    for (who, name) in [(&subject, "sam_rdel"), (&newer, "nina_rdel")] {
+        let (status, _) = session_json(
+            &s,
+            &who.device,
+            &who.session,
+            "/v3/account/delete",
+            &json!({"name": name}),
+        )
+        .await;
+        assert_eq!(status, 200);
+    }
+    let until: i64 = sqlx::query_scalar("SELECT until FROM ss_report_subjects WHERE account=$1")
+        .bind(&subject.device.credential.account)
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        until,
+        1000 + 90 * 24 * 3600,
+        "only the older report is left"
+    );
+}
+
+async fn member_list(
+    s: &Server,
+    device: &Identity,
+    session: &paranoid_key_protocol::SessionV2,
+) -> (u16, Value) {
+    member_page(s, device, session, None).await
+}
+
+async fn member_page(
+    s: &Server,
+    device: &Identity,
+    session: &paranoid_key_protocol::SessionV2,
+    after: Option<&str>,
+) -> (u16, Value) {
+    session_json(
+        s,
+        device,
+        session,
+        "/v3/admin/member/list",
+        &json!({"after": after}),
+    )
+    .await
+}
+
+async fn member_remove(s: &Server, admin: &Member, name: &str) -> (u16, Value) {
+    session_json(
+        s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/member/remove",
+        &json!({"name": name}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn the_administrator_removes_a_member_for_good() {
+    let admin = user("admin_rm");
+    let s = closed_server(&admin).await;
+    let admin = administrator_of(&s, admin).await;
+    let (invitation, code) = invite(&s, &admin).await;
+    let bob = user("bob_rm");
+    s.registry.register(&bob);
+    let bob_device = device();
+    let (status, v) = enroll_invited(&s, &bob, &bob_device, &code).await;
+    assert_eq!(status, 200, "{v}");
+    let bob_session = open_session(&s, &bob_device).await;
+    let members = |v: &Value| -> Vec<(String, bool)> {
+        v["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["name"].as_str().unwrap().to_owned(),
+                    m["administrator"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let (status, v) = member_list(&s, &admin.device, &admin.session).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        members(&v),
+        [("admin_rm".to_owned(), true), ("bob_rm".to_owned(), false)]
+    );
+    // A member who is not the administrator sees no list and removes nobody.
+    let (status, v) = member_list(&s, &bob_device, &bob_session).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (403, Some("not_administrator"))
+    );
+    let (status, v) = session_json(
+        &s,
+        &bob_device,
+        &bob_session,
+        "/v3/admin/member/remove",
+        &json!({"name": "admin_rm"}),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (403, Some("not_administrator"))
+    );
+    // The administrator is not removable, and a stranger's name is nobody.
+    let (status, v) = member_remove(&s, &admin, "admin_rm").await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("member_is_administrator"))
+    );
+    let (status, v) = member_remove(&s, &admin, "nobody_rm").await;
+    assert_eq!((status, v["error"].as_str()), (404, Some("member_unknown")));
+
+    // Removing Bob cuts his phone off at once.
+    let (status, v) = member_remove(&s, &admin, "bob_rm").await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v, json!({"name":"bob_rm","state":"removed"}));
+    let (status, _) = search(&s, &bob_device, &bob_session, "", None).await;
+    assert_eq!(status, 401, "the removed member's session is gone");
+    assert_eq!(v2_status(&s, &bob_device).await, 401);
+    let (status, v) = member_list(&s, &admin.device, &admin.session).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(members(&v), [("admin_rm".to_owned(), true)]);
+    let (status, v) = member_remove(&s, &admin, "bob_rm").await;
+    assert_eq!((status, v["error"].as_str()), (404, Some("member_unknown")));
+    // The invitation's history still says who used it.
+    assert_eq!(
+        listed(&invitations(&s, &admin).await, &invitation)["name"],
+        "bob_rm"
+    );
+
+    // Nothing can be delivered to the removed member any more, and a sender is told
+    // so for good (a refusal as final as for a replaced phone), not asked to repeat:
+    // an envelope for Bob must not hold up what the sender has for others.
+    let (status, v) = send_message(&s, &admin.device, &bob_device.credential.account).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("recipient_removed"))
+    );
+    let dave = user("dave_rm");
+    s.registry.register(&dave);
+    let dave_device = device();
+    let (_, dave_code) = invite(&s, &admin).await;
+    let (status, v) = enroll_invited(&s, &dave, &dave_device, &dave_code).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = send_message(&s, &admin.device, &dave_device.credential.account).await;
+    assert_eq!(status, 200, "{v}");
+
+    // For good: neither his phone, nor a new phone, nor a new invitation brings
+    // that nickname back.
+    let (status, v) = call(&s, &bob, &bob_device, Purpose::Status, "0", &op()).await;
+    assert_eq!((status, v["mode"].as_str()), (200, Some("banned")));
+    let (_, again) = invite(&s, &admin).await;
+    let (status, v) = enroll_invited(&s, &bob, &device(), &again).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (403, Some("membership_banned"))
+    );
+    let (status, v) = call(&s, &bob, &device(), Purpose::Replace, "1", &op()).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (403, Some("membership_banned"))
+    );
+    // The refused attempt did not use the new invitation up.
+    let carol = user("carol_rm");
+    s.registry.register(&carol);
+    let (status, v) = enroll_invited(&s, &carol, &device(), &again).await;
+    assert_eq!(status, 200, "{v}");
+}
+
+/// A server has no member cap: the list comes a page at a time, and the last of
+/// more than a thousand members can be found and removed without touching the rest.
+#[tokio::test]
+async fn every_member_of_a_large_server_can_be_found_and_removed() {
+    let admin = user("admin_big");
+    let s = closed_server(&admin).await;
+    let admin = administrator_of(&s, admin).await;
+    for n in 0..1000 {
+        synthetic_member(&s, &format!("member_{n:04}")).await;
+    }
+    let active = "SELECT count(*) FROM id_memberships WHERE state='active'";
+    let before: i64 = sqlx::query_scalar(active).fetch_one(&s.db).await.unwrap();
+    assert_eq!(before, 1001);
+
+    let (mut seen, mut after, mut pages) = (Vec::new(), None::<String>, 0);
+    loop {
+        let (status, v) = member_page(&s, &admin.device, &admin.session, after.as_deref()).await;
+        assert_eq!(status, 200, "{v}");
+        let page = v["members"].as_array().unwrap();
+        assert!(!page.is_empty() && page.len() <= 100, "{}", page.len());
+        seen.extend(page.iter().map(|m| m["name"].as_str().unwrap().to_owned()));
+        pages += 1;
+        match v["next"].as_str() {
+            Some(next) => after = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!((seen.len(), pages), (1001, 11));
+    let mut sorted = seen.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted, seen, "each member once, by nickname");
+    // The last nickname of the last page.
+    assert_eq!(seen.last().map(String::as_str), Some("member_0999"));
+    let (status, v) = member_remove(&s, &admin, "member_0999").await;
+    assert_eq!(status, 200, "{v}");
+    let left: i64 = sqlx::query_scalar(active).fetch_one(&s.db).await.unwrap();
+    assert_eq!(left, 1000);
+    let removed: String =
+        sqlx::query_scalar("SELECT name FROM id_memberships WHERE state='banned'")
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+    assert_eq!(removed, "member_0999");
+    // A malformed cursor is refused.
+    let (status, _) = member_page(&s, &admin.device, &admin.session, Some("Not A Name")).await;
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
+async fn deletion_removes_only_the_members_relay_push_handles() {
+    let s = server().await;
+    let alice = member(&s, "alice_push").await;
+    let bob = member(&s, "bob_push").await;
+    sqlx::query("CREATE TABLE IF NOT EXISTS ss_push_handles(account TEXT NOT NULL REFERENCES ss_accounts(account),kind TEXT NOT NULL CHECK(kind IN ('message','call')),device TEXT NOT NULL REFERENCES ss_devices(device),handle TEXT NOT NULL CHECK(octet_length(handle) BETWEEN 1 AND 6000),updated BIGINT NOT NULL CHECK(updated>0),PRIMARY KEY(account,kind))")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    for (who, kind) in [(&alice, "message"), (&alice, "call"), (&bob, "message")] {
+        sqlx::query("INSERT INTO ss_push_handles VALUES($1,$2,$3,'h',1)")
+            .bind(&who.device.credential.account)
+            .bind(kind)
+            .bind(&who.device.credential.device)
+            .execute(&s.db)
+            .await
+            .unwrap();
+    }
+    let (status, v) = session_json(
+        &s,
+        &alice.device,
+        &alice.session,
+        "/v3/account/delete",
+        &json!({"name": "alice_push"}),
+    )
+    .await;
+    assert_eq!((status, v), (200, json!({"deleted": true})));
+    let left = |account: String| {
+        let db = s.db.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM ss_push_handles WHERE account=$1")
+                .bind(account)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(left(alice.device.credential.account.clone()).await, 0);
+    assert_eq!(left(bob.device.credential.account.clone()).await, 1);
+    // The operator's deletion goes through the same erase.
+    assert!(
+        paranoid_server::account_deletion::delete_by_name(&s.db, "bob_push")
+            .await
+            .unwrap()
+    );
+    assert_eq!(left(bob.device.credential.account.clone()).await, 0);
+}
+
+#[tokio::test]
+async fn the_administrator_sees_the_host_and_nobody_else_does() {
+    let admin = user("admin_host");
+    let s = closed_server(&admin).await;
+    let admin = administrator_of(&s, admin).await;
+    let (_, code) = invite(&s, &admin).await;
+    let (_, _open) = invite(&s, &admin).await;
+    let bob = user("bob_host");
+    s.registry.register(&bob);
+    let bob_device = device();
+    let (status, v) = enroll_invited(&s, &bob, &bob_device, &code).await;
+    assert_eq!(status, 200, "{v}");
+
+    let (status, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/server/status",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["release"], paranoid_server::RELEASE);
+    // Totals of people only, never one member's activity.
+    assert_eq!(
+        (&v["members"], &v["invitations"], &v["reports"]),
+        (&json!(2), &json!(1), &json!(0))
+    );
+    // People connected now (the administrator at least) and how many the
+    // server lets connect; this server was not started with a measured host.
+    let (online, limit) = (
+        v["online"].as_u64().unwrap(),
+        v["online_limit"].as_u64().unwrap(),
+    );
+    assert!((1..=2).contains(&online) && limit >= online, "{v}");
+    assert!(v["capacity"].is_null(), "{v}");
+    // The host this test runs on.
+    assert!(v["cores"].as_u64().unwrap() >= 1, "{v}");
+    let (total, available) = (
+        v["memory"]["total"].as_u64().unwrap(),
+        v["memory"]["available"].as_u64().unwrap(),
+    );
+    assert!(total > 0 && available <= total, "{v}");
+    let (total, free) = (
+        v["disk"]["total"].as_u64().unwrap(),
+        v["disk"]["free"].as_u64().unwrap(),
+    );
+    assert!(total > 0 && free <= total, "{v}");
+    assert!(v["disk"]["data"].as_u64().unwrap() > 0, "{v}");
+    assert!((0.0..=1.0).contains(&v["cpu"].as_f64().unwrap()), "{v}");
+    let now = v["now"].as_i64().unwrap();
+    assert!(v["started"].as_i64().unwrap() <= now && v["boot"].as_i64().unwrap() <= now);
+    assert!(v["system"].is_string() && v["restart_required"].is_boolean());
+    // This server has neither a voice relay nor a push relay.
+    assert_eq!((&v["calls"], &v["wake"]), (&json!("off"), &json!("off")));
+    for key in ["in", "out"] {
+        assert!(v["network"][key].as_f64().unwrap() >= 0.0, "{v}");
+    }
+
+    // Charts come from the stored samples: five-minute steps for a day,
+    // hours for a week.
+    let at = now - now % 3600 - 3600;
+    for (offset, cpu, rx) in [(0i64, 0.2f32, 100i64), (300, 0.4, 300)] {
+        sqlx::query(
+            "INSERT INTO id_status_samples(at,cpu,memory,disk,rx,tx) VALUES($1,$2,0.5,0.25,$3,$3)",
+        )
+        .bind(at + offset)
+        .bind(cpu)
+        .bind(rx)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO id_status_samples(at,cpu,memory,disk,rx,tx) VALUES($1,0.9,0.9,0.9,7,7)",
+    )
+    .bind(now - 8 * 24 * 3600)
+    .execute(&s.db)
+    .await
+    .unwrap();
+    let history = |range: &'static str| {
+        let (s, admin) = (&s, &admin);
+        async move {
+            session_json(
+                s,
+                &admin.device,
+                &admin.session,
+                "/v3/admin/server/history",
+                &json!({"range": range}),
+            )
+            .await
+        }
+    };
+    let (status, day) = history("day").await;
+    assert_eq!(status, 200, "{day}");
+    assert_eq!(day["step"], 300);
+    let points = day["points"].as_array().unwrap();
+    assert_eq!(points.len(), 2, "{day}");
+    assert_eq!((&points[0][0], &points[0][4]), (&json!(at), &json!(100)));
+    let (status, week) = history("week").await;
+    assert_eq!(status, 200, "{week}");
+    assert_eq!(week["step"], 3600);
+    let points = week["points"].as_array().unwrap();
+    assert_eq!(points.len(), 1, "one hour holds both samples: {week}");
+    assert_eq!((&points[0][0], &points[0][4]), (&json!(at), &json!(400)));
+    assert!(
+        (points[0][1].as_f64().unwrap() - 0.3).abs() < 1e-6,
+        "{week}"
+    );
+    let (status, v) = history("year").await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (400, Some("invalid_envelope"))
+    );
+    // The day's traffic in the status is the sum of the day's samples.
+    let (_, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/server/status",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(v["network"]["day"]["received"], 400, "{v}");
+
+    // «30 days» is the last 30 days to the sample, whatever the date is: a
+    // sample just inside the window counts, one just outside does not, and a
+    // sample without a disk or memory reading stays without one.
+    for (at, rx) in [
+        (now - 30 * 24 * 3600 + 120, 5000i64),
+        (now - 30 * 24 * 3600 - 120, 70000),
+    ] {
+        sqlx::query(
+            "INSERT INTO id_status_samples(at,cpu,memory,disk,rx,tx) VALUES($1,0.1,NULL,NULL,$2,0)",
+        )
+        .bind(at)
+        .bind(rx)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    }
+    let (_, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/server/status",
+        &json!({}),
+    )
+    .await;
+    // 400 of the day, 7 of eight days ago, 5000 just inside the window.
+    assert_eq!(v["network"]["month"]["received"], 5407, "{v}");
+    sqlx::query(
+        "INSERT INTO id_status_samples(at,cpu,memory,disk,rx,tx) VALUES($1,0.5,NULL,NULL,1,1)",
+    )
+    .bind(now - 30)
+    .execute(&s.db)
+    .await
+    .unwrap();
+    let (_, day) = history("day").await;
+    let last = day["points"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!((&last[2], &last[3]), (&Value::Null, &Value::Null), "{day}");
+
+    // A member who is not the administrator learns nothing about the host.
+    let bob_session = open_session(&s, &bob_device).await;
+    for (path, body) in [
+        ("/v3/admin/server/status", json!({})),
+        ("/v3/admin/server/history", json!({"range": "day"})),
+    ] {
+        let (status, v) = session_json(&s, &bob_device, &bob_session, path, &body).await;
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (403, Some("not_administrator")),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_open_server_has_no_host_view() {
+    let s = server().await;
+    let alice = user("alice_host");
+    s.registry.register(&alice);
+    let d = device();
+    let (status, v) = call(&s, &alice, &d, Purpose::Enroll, "0", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    let session = open_session(&s, &d).await;
+    let (status, v) = session_json(&s, &d, &session, "/v3/admin/server/status", &json!({})).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (403, Some("not_administrator"))
+    );
+}
+
+/// The same nickname on another device: a new key, as the words leave it in the
+/// registry record after a recovery.
+fn recovered(u: &User) -> User {
+    User {
+        owner: Ed25519SecretKey::new(),
+        name: u.name.clone(),
+    }
+}
+
+/// `call` for a given generation of the nickname's registry record.
+async fn call_at(
+    s: &Server,
+    u: &User,
+    d: &Identity,
+    purpose: Purpose,
+    generation: &str,
+    record_generation: u64,
+) -> (u16, Value) {
+    let r = request_at(u, d, purpose, generation, &op(), record_generation);
+    let (status, ch) = challenge(s, &r).await;
+    assert_eq!(status, 200, "challenge rejected: {ch}");
+    post(s, purpose.path(), &proofs(u, d, &ch)).await
+}
+
+/// ADR-0027: after the words moved the nickname to a new device key, that device
+/// takes the membership over. It cannot see the membership before the registry has
+/// proved its key, so it enrolls; the old device is revoked.
+#[tokio::test]
+async fn a_recovered_nickname_takes_its_membership_over_on_a_new_device() {
+    let s = server().await;
+    let alice = user("alice_moves");
+    s.registry.register(&alice);
+    let old = device();
+    let (status, v) = call(&s, &alice, &old, Purpose::Enroll, "0", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v2_status(&s, &old).await, 200);
+
+    // The words name a new device key: generation 2 of the record.
+    let moved = recovered(&alice);
+    s.registry.record(&moved, 2);
+    // To the new key the membership does not exist yet.
+    let (status, v) = call_at(&s, &moved, &device(), Purpose::Inspect, "0", 2).await;
+    assert_eq!(
+        (status, v),
+        (200, json!({"mode":"absent","generation":"0"}))
+    );
+    // The old key, which the registry no longer names, proves nothing any more.
+    let (status, v) = call(&s, &alice, &device(), Purpose::Replace, "1", &op()).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (403, Some("identity_invalid"))
+    );
+    assert_eq!(v2_status(&s, &old).await, 200, "nothing changed so far");
+
+    let new = device();
+    let (status, v) = call_at(&s, &moved, &new, Purpose::Enroll, "0", 2).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["generation"], "2");
+    assert_eq!(v2_status(&s, &new).await, 200);
+    assert_ne!(v2_status(&s, &old).await, 200, "the old device is out");
+    let bound: (String, i64) = sqlx::query_as(
+        "SELECT owner,record_generation FROM id_memberships WHERE name='alice_moves'",
+    )
+    .fetch_one(&s.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        bound,
+        (base58_encode(moved.owner.public_key().as_bytes()), 2)
+    );
+    // The new key now sees its membership and replaces its own phone as before.
+    let (_, v) = call_at(&s, &moved, &device(), Purpose::Inspect, "0", 2).await;
+    assert_eq!(v, json!({"mode":"active","generation":"2"}));
+    let (status, v) = call_at(&s, &moved, &device(), Purpose::Replace, "2", 2).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["generation"], "3");
+}
+
+/// The feed saw the record move on and revoked the device. A login of that
+/// device whose registry proof is still of the earlier generation, read from
+/// a node that lags behind, does not bring it back; the device the registry
+/// names now gets in.
+#[tokio::test]
+async fn a_proof_older_than_what_the_feed_saw_does_not_revive_a_revoked_device() {
+    let s = server().await;
+    let alice = user("alice_floor");
+    s.registry.register(&alice);
+    let (status, v) = call_at(&s, &alice, &device(), Purpose::Enroll, "0", 1).await;
+    assert_eq!(status, 200, "{v}");
+    // What the feed does when it finds generation 2 with another device.
+    sqlx::query("UPDATE id_memberships SET record_floor=2 WHERE name='alice_floor'")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    // The fake registry still proves generation 1 for the old key.
+    for purpose in [Purpose::Replace, Purpose::Enroll] {
+        let generation = if purpose == Purpose::Replace {
+            "1"
+        } else {
+            "0"
+        };
+        let (status, v) = call_at(&s, &alice, &device(), purpose, generation, 1).await;
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (409, Some("record_superseded")),
+            "{purpose:?}"
+        );
+    }
+    let moved = recovered(&alice);
+    s.registry.record(&moved, 2);
+    let (status, v) = call_at(&s, &moved, &device(), Purpose::Enroll, "0", 2).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["generation"], "2");
+}
+
+/// A key the registry proves for a generation that is not newer than the bound one
+/// is a device the words have already replaced.
+#[tokio::test]
+async fn an_older_record_generation_does_not_take_a_membership_back() {
+    let s = server().await;
+    let alice = user("alice_stays");
+    s.registry.record(&alice, 5);
+    let (status, v) = call_at(&s, &alice, &device(), Purpose::Enroll, "0", 5).await;
+    assert_eq!(status, 200, "{v}");
+    // A fake registry may be made to prove anything; the server still refuses to
+    // move a membership to a key of an equal or older generation.
+    let other = recovered(&alice);
+    for generation in [5, 4] {
+        s.registry.record(&other, generation);
+        let (status, v) = call_at(&s, &other, &device(), Purpose::Enroll, "0", generation).await;
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (409, Some("record_superseded"))
+        );
+    }
+    // And a proof for a generation the registry does not show is no proof.
+    let (status, v) = call_at(&s, &other, &device(), Purpose::Enroll, "0", 9).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (403, Some("identity_invalid"))
+    );
+    let bound: i64 =
+        sqlx::query_scalar("SELECT record_generation FROM id_memberships WHERE name='alice_stays'")
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+    assert_eq!(bound, 5);
+}
+
+/// A membership is shown only to the key it is bound to: with any other key, a
+/// member's nickname and a nickname nobody has here answer the same on every route.
+#[tokio::test]
+async fn a_strangers_key_cannot_tell_a_members_nickname_from_any_other() {
+    let s = server().await;
+    let alice = user("alice_here");
+    s.registry.register(&alice);
+    call(&s, &alice, &device(), Purpose::Enroll, "0", &op()).await;
+    let claims_member = recovered(&alice);
+    let claims_nobody = user("nobody_here");
+    for purpose in [Purpose::Inspect, Purpose::Enroll, Purpose::Replace] {
+        let generation = if purpose == Purpose::Replace {
+            "1"
+        } else {
+            "0"
+        };
+        let a = call(&s, &claims_member, &device(), purpose, generation, &op()).await;
+        let b = call(&s, &claims_nobody, &device(), purpose, generation, &op()).await;
+        assert_eq!(a, b, "{purpose:?}");
+    }
+}
+
+/// ADR-0018 with ADR-0027: a member of a closed server comes back with the words on
+/// a new device without a new invitation, and a stranger who names a member's
+/// nickname learns nothing from how the server refuses.
+#[tokio::test]
+async fn a_member_returns_to_a_closed_server_on_a_new_device_without_an_invitation() {
+    let admin_user = user("admin_gate");
+    let s = closed_server(&admin_user).await;
+    let admin = administrator_of(&s, admin_user).await;
+    let (_, code) = invite(&s, &admin).await;
+    let bob = user("bob_returns");
+    s.registry.register(&bob);
+    let old = device();
+    let (status, v) = enroll_invited(&s, &bob, &old, &code).await;
+    assert_eq!(status, 200, "{v}");
+
+    // A stranger with a key of their own, naming bob's nickname or nobody's.
+    let a = call(&s, &recovered(&bob), &device(), Purpose::Enroll, "0", &op()).await;
+    assert_eq!((a.0, a.1["error"].as_str()), (403, Some("not_admitted")));
+    let b = call(
+        &s,
+        &user("nobody_gate"),
+        &device(),
+        Purpose::Enroll,
+        "0",
+        &op(),
+    )
+    .await;
+    assert_eq!(a, b);
+    // The budget for such requests is two a minute.
+    let c = call(
+        &s,
+        &user("third_gate"),
+        &device(),
+        Purpose::Enroll,
+        "0",
+        &op(),
+    )
+    .await;
+    assert_eq!(
+        (c.0, c.1["error"].as_str()),
+        (429, Some("verification_budget"))
+    );
+    assert_eq!(v2_status(&s, &old).await, 200);
+
+    // Bob himself, once the budget is there again, with the key the words put
+    // into the record.
+    let gate = Some(record_of("admin_gate"));
+    let s = restarted(s, gate.clone()).await;
+    let moved = recovered(&bob);
+    s.registry.record(&moved, 2);
+    let new = device();
+    let (status, v) = call_at(&s, &moved, &new, Purpose::Enroll, "0", 2).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["generation"], "2");
+    assert_ne!(v2_status(&s, &old).await, 200);
+    // The administrator returns the same way and is still the administrator.
+    let s = restarted(s, gate).await;
+    let admin_moved = recovered(&admin.user);
+    s.registry.record(&admin_moved, 2);
+    let admin_new = device();
+    let (status, v) = call_at(&s, &admin_moved, &admin_new, Purpose::Enroll, "0", 2).await;
+    assert_eq!(status, 200, "{v}");
+    let admin = Member {
+        session: open_session(&s, &admin_new).await,
+        user: admin_moved,
+        device: admin_new,
+    };
+    invite(&s, &admin).await;
+}
+
+/// The server on the database of `s` started again with `until` as the
+/// operator's trial setting (#439), which only a database without a word on
+/// the trial takes.
+async fn trial(s: Server, administrator: &str, until: Option<i64>) -> Server {
+    let (db, registry) = (s.db.clone(), s.registry.clone());
+    drop(s);
+    let router = paranoid_server::identity_v3::app_with_trial(
+        db.clone(),
+        None,
+        None,
+        registry.clone(),
+        paranoid_server::identity_v3::Timing::default(),
+        Some(record_of(administrator)),
+        None,
+        None,
+        until,
+    )
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Server {
+        url,
+        http: reqwest::Client::new(),
+        db,
+        registry,
+        task,
+    }
+}
+
+/// #439: a trial server says until when it admits new members; after that
+/// it admits nobody new, also with an invitation, while its members keep
+/// working and one who comes back on a new device is let in.
+#[tokio::test]
+async fn a_trial_server_admits_nobody_new_after_its_end() {
+    let admin_user = user("admin_trial");
+    let s = closed_server(&admin_user).await;
+    let health = |s: &Server| {
+        let request = s.http.get(format!("{}/health", s.url));
+        async move { request.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    assert!(
+        health(&s).await.get("trial").is_none(),
+        "an ordinary server is no trial"
+    );
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    };
+    let until = now() + 3600;
+    let s = trial(s, "admin_trial", Some(until)).await;
+    assert_eq!(health(&s).await["trial"], json!({"until": until}));
+    // The database keeps it; a new value from the operator replaces it.
+    let s = trial(s, "admin_trial", None).await;
+    assert_eq!(health(&s).await["trial"], json!({"until": until}));
+    let s = trial(s, "admin_trial", Some(until + 99)).await;
+    assert_eq!(health(&s).await["trial"], json!({"until": until + 99}));
+    let s = trial(s, "admin_trial", Some(until)).await;
+    assert_eq!(health(&s).await["trial"], json!({"until": until}));
+    let admin = administrator_of(&s, admin_user).await;
+    let (_, code) = invite(&s, &admin).await;
+    let (late, late_code) = invite(&s, &admin).await;
+    // A link can be used until the trial's end when that comes first.
+    let (status, v) = post(&s, "/v3/invitation/inspect", &json!({"code": late_code})).await;
+    assert_eq!((status, v["expires"].as_i64()), (200, Some(until)), "{v}");
+    let bob = user("bob_trial");
+    s.registry.register(&bob);
+    let bob_device = device();
+    let (status, v) = enroll_invited(&s, &bob, &bob_device, &code).await;
+    assert_eq!(status, 200, "{v}");
+
+    // The end has come: the link admits nobody new, with the refusal after
+    // which an app offers a member to come back, and the enrollment itself is
+    // refused after the registry was asked once.
+    let ended = now() - 1;
+    sqlx::query("UPDATE id_trial SET until=$1")
+        .bind(ended)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let s = trial(s, "admin_trial", None).await;
+    assert_eq!(health(&s).await["trial"], json!({"until": ended}));
+    let (status, v) = post(&s, "/v3/invitation/inspect", &json!({"code": late_code})).await;
+    assert_eq!((status, v["error"].as_str()), (403, Some("not_admitted")));
+    let carol = user("carol_trial");
+    s.registry.register(&carol);
+    let rpc = s.registry.calls.load(Ordering::SeqCst);
+    // With the link: refused before the registry is asked.
+    let (status, v) = enroll_invited(&s, &carol, &device(), &late_code).await;
+    assert_eq!((status, v["error"].as_str()), (403, Some("not_admitted")));
+    assert_eq!(s.registry.calls.load(Ordering::SeqCst), rpc);
+    // Without it: one registry call, which could have found a member.
+    let (status, v) = call(&s, &carol, &device(), Purpose::Enroll, "0", &op()).await;
+    assert_eq!((status, v["error"].as_str()), (403, Some("not_admitted")));
+    assert_eq!(s.registry.calls.load(Ordering::SeqCst), rpc + 1);
+    let still: String = sqlx::query_scalar("SELECT state FROM id_invitations WHERE invitation=$1")
+        .bind(&late)
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(still, "open", "a refused enrollment takes no place");
+
+    // The members keep working; bob comes back on a new device.
+    assert_eq!(v2_status(&s, &bob_device).await, 200);
+    let admin = Member {
+        session: open_session(&s, &admin.device).await,
+        ..admin
+    };
+    // The administrator invites nobody any more and sees the links end with
+    // the trial: they cannot be revoked, as they admit nobody.
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM id_invitations")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    let (status, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/invitation/create",
+        &json!({"people": 50, "days": 30}),
+    )
+    .await;
+    assert_eq!((status, v["error"].as_str()), (403, Some("trial_over")));
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM id_invitations")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(after, before, "a refused invitation is not stored");
+    let listed_late = invitations(&s, &admin).await;
+    assert_eq!(listed(&listed_late, &late)["state"], "expired");
+    // Made a moment before the end that was set later: ends a second after it was made.
+    assert!(listed(&listed_late, &late)["expires"].as_i64().unwrap() <= now());
+    let (status, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/invitation/revoke",
+        &json!({"invitation": late}),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("invitation_closed"))
+    );
+    let moved = recovered(&bob);
+    s.registry.record(&moved, 2);
+    let (status, v) = call_at(&s, &moved, &device(), Purpose::Enroll, "0", 2).await;
+    assert_eq!(status, 200, "{v}");
+}
+
+/// #439: the administrator sets, moves and ends the trial from the app; it is
+/// in force at once, and nobody else may change it.
+#[tokio::test]
+async fn the_administrator_sets_moves_and_ends_the_trial() {
+    let admin_user = user("admin_sets");
+    let s = closed_server(&admin_user).await;
+    let admin = administrator_of(&s, admin_user).await;
+    let (_, code) = invite(&s, &admin).await;
+    let bob = user("bob_sets");
+    s.registry.register(&bob);
+    let bob_device = device();
+    assert_eq!(enroll_invited(&s, &bob, &bob_device, &code).await.0, 200);
+    let bob_session = open_session(&s, &bob_device).await;
+    let health = || {
+        let request = s.http.get(format!("{}/health", s.url));
+        async move {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            response.json::<Value>().await.unwrap()
+        }
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    // A member who is not the administrator changes nothing.
+    let (status, v) = session_json(
+        &s,
+        &bob_device,
+        &bob_session,
+        "/v3/admin/trial",
+        &json!({"until": now + 600}),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (403, Some("not_administrator"))
+    );
+    // An end in the past, a missing field, another field: refused.
+    for body in [
+        json!({"until": now - 5}),
+        json!({}),
+        json!({"until": now + 600, "x": 1}),
+        json!({"until": "soon"}),
+    ] {
+        assert_eq!(
+            session_json(&s, &admin.device, &admin.session, "/v3/admin/trial", &body)
+                .await
+                .0,
+            400,
+            "{body}"
+        );
+    }
+    assert!(health().await.get("trial").is_none());
+
+    let (open_link, _) = invite(&s, &admin).await;
+    // Set: in force at once; open links end with it.
+    let (status, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/trial",
+        &json!({"until": now + 600}),
+    )
+    .await;
+    assert_eq!((status, v), (200, json!({"until": now + 600})));
+    assert_eq!(health().await["trial"], json!({"until": now + 600}));
+    let (status, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/invitation/create",
+        &json!({"people": 20, "days": 30}),
+    )
+    .await;
+    assert_eq!(
+        (status, v["expires"].as_i64()),
+        (200, Some(now + 600)),
+        "{v}"
+    );
+    assert_eq!(
+        listed(&invitations(&s, &admin).await, &open_link)["expires"],
+        now + 600,
+        "an open link is shortened at once"
+    );
+    // Moved later: new links follow, the server keeps it after a restart,
+    // and a link shortened before is not lengthened.
+    assert_eq!(
+        session_json(
+            &s,
+            &admin.device,
+            &admin.session,
+            "/v3/admin/trial",
+            &json!({"until": now + 7200})
+        )
+        .await
+        .0,
+        200
+    );
+    let s = restarted(s, Some(record_of("admin_sets"))).await;
+    let response = s
+        .http
+        .get(format!("{}/health", s.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let after: Value = response.json().await.unwrap();
+    assert_eq!(after["trial"], json!({"until": now + 7200}));
+    let admin = Member {
+        session: open_session(&s, &admin.device).await,
+        ..admin
+    };
+    assert_eq!(
+        listed(&invitations(&s, &admin).await, &open_link)["expires"],
+        now + 600
+    );
+    // Ended: an ordinary server again, also after a restart without the
+    // setting; a new value from the operator makes it a trial again.
+    let (status, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/trial",
+        &json!({"until": null}),
+    )
+    .await;
+    assert_eq!((status, v), (200, json!({"until": null})));
+    let s = restarted(s, Some(record_of("admin_sets"))).await;
+    let response = s
+        .http
+        .get(format!("{}/health", s.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let after: Value = response.json().await.unwrap();
+    assert!(after.get("trial").is_none(), "{after}");
+    let s = trial_restart(s, "admin_sets", now + 99).await;
+    let response = s
+        .http
+        .get(format!("{}/health", s.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let after: Value = response.json().await.unwrap();
+    assert_eq!(after["trial"], json!({"until": now + 99}));
+    // The administrator's word stands through a restart with the same
+    // setting; the operator's `off` (0) ends the trial.
+    let admin = Member {
+        session: open_session(&s, &admin.device).await,
+        ..admin
+    };
+    let (status, _) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/trial",
+        &json!({"until": now + 5000}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let s = trial_restart(s, "admin_sets", now + 99).await;
+    let response = s
+        .http
+        .get(format!("{}/health", s.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let after: Value = response.json().await.unwrap();
+    assert_eq!(after["trial"], json!({"until": now + 5000}));
+    let s = trial_restart(s, "admin_sets", 0).await;
+    let response = s
+        .http
+        .get(format!("{}/health", s.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let after: Value = response.json().await.unwrap();
+    assert!(after.get("trial").is_none(), "{after}");
+}
+
+async fn trial_restart(s: Server, administrator: &str, until: i64) -> Server {
+    trial(s, administrator, Some(until)).await
+}
+
+/// A server whose registry has a history it follows.
+async fn following_server(outage: bool) -> Server {
+    let (db, _) = database().await;
+    paranoid_server::identity_v3::initialize(
+        &db,
+        REALM,
+        &"a".repeat(64),
+        &paranoid_key_protocol::network::DEVNET,
+    )
+    .await
+    .unwrap();
+    let registry = Arc::new(FakeRegistry {
+        following: true,
+        history_outage: std::sync::atomic::AtomicBool::new(outage),
+        ..FakeRegistry::default()
+    });
+    serve_using(db, None, registry).await
+}
+
+async fn session_challenge(s: &Server, d: &Identity) -> (u16, Value) {
+    post(
+        s,
+        "/v2/auth/challenge",
+        &json!({"account": d.credential.account, "device": d.credential.device,
+            "credential": d.credential.fingerprint(), "purpose": "session", "method": "POST",
+            "path": "/v2/session", "body": paranoid_key_protocol::digest(b"{}")}),
+    )
+    .await
+}
+
+/// A login is proved from a state of the registry that holds everything the
+/// feed has applied, and counts only if the feed applied nothing more while
+/// the registry was asked: otherwise a change of the record could lie between
+/// the proof and the cursor, where no pass would ever look again.
+#[tokio::test]
+async fn a_login_is_proved_no_older_than_what_the_feed_has_applied() {
+    let s = following_server(false).await;
+    let alice = user("alice_mark");
+    s.registry.register(&alice);
+    sqlx::query("UPDATE id_registry_feed SET cursor='applied', slot=77")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    // The feed moves on while the registry is asked: no binding is written.
+    *s.registry.feed_moves_during_proof.lock().unwrap() = Some(s.db.clone());
+    let d = device();
+    let operation = op();
+    let (status, v) = call(&s, &alice, &d, Purpose::Enroll, "0", &operation).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (503, Some("registry_unavailable"))
+    );
+    let members: i64 = sqlx::query_scalar("SELECT count(*) FROM id_memberships")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(members, 0);
+    // Asked again, the proof is read from the newer state and counts.
+    let (status, v) = call(&s, &alice, &d, Purpose::Enroll, "0", &operation).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(*s.registry.asked_from.lock().unwrap(), [Some(77), Some(78)]);
+    // Every binding is numbered, for the feed to notice it.
+    let numbered: i64 = sqlx::query_scalar("SELECT bound_seq FROM id_memberships")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert!(numbered > 0);
+
+    // A registry that is not followed has no position to hold a login to.
+    let plain = server().await;
+    plain.registry.register(&alice);
+    let (status, v) = call(&plain, &alice, &device(), Purpose::Enroll, "0", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(*plain.registry.asked_from.lock().unwrap(), [None]);
+}
+
+/// ADR-0027: a server that follows the registry opens sessions only while the
+/// registry's changes are known to be applied.
+#[tokio::test]
+async fn no_session_opens_while_the_registry_cannot_be_followed() {
+    let s = following_server(true).await;
+    let alice = user("alice_stale");
+    s.registry.register(&alice);
+    let d = device();
+    // Login itself does not depend on the feed; it has its own registry proof.
+    let (status, v) = call(&s, &alice, &d, Purpose::Enroll, "0", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    // No pass has completed since the server started.
+    let (status, v) = session_challenge(&s, &d).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (503, Some("registry_unavailable"))
+    );
+    // Other proofs of the device are not sessions and still work.
+    assert_eq!(v2_status(&s, &d).await, 200);
+}
+
+#[tokio::test]
+async fn sessions_open_once_a_pass_over_the_registry_is_complete() {
+    let s = following_server(false).await;
+    let alice = user("alice_fresh");
+    s.registry.register(&alice);
+    let d = device();
+    let (status, v) = call(&s, &alice, &d, Purpose::Enroll, "0", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    // The first pass runs when the server starts.
+    let mut opened = 0;
+    for _ in 0..40 {
+        opened = session_challenge(&s, &d).await.0;
+        if opened == 200 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(opened, 200);
+}
+
+/// One request authorized by a challenge: the challenge first, then, after
+/// `between`, the request itself. Returns both answers.
+async fn challenged<F: std::future::Future<Output = ()>>(
+    s: &Server,
+    d: &Identity,
+    purpose: &str,
+    method: &str,
+    path: &str,
+    body: &str,
+    between: F,
+) -> ((u16, Value), Option<(u16, Value)>) {
+    let asked = post(
+        s,
+        "/v2/auth/challenge",
+        &json!({"account": d.credential.account, "device": d.credential.device,
+            "credential": d.credential.fingerprint(), "purpose": purpose, "method": method,
+            "path": path, "body": paranoid_key_protocol::digest(body.as_bytes())}),
+    )
+    .await;
+    if asked.0 != 200 {
+        return (asked, None);
+    }
+    let c: paranoid_key_protocol::ChallengeV2 = serde_json::from_value(asked.1.clone()).unwrap();
+    let sig = Ed25519SecretKey::from_base64(&d.auth_secret)
+        .unwrap()
+        .sign(&c.bytes())
+        .to_base64();
+    between.await;
+    tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+    let request = match method {
+        "GET" => s.http.get(format!("{}{path}", s.url)),
+        _ => s
+            .http
+            .post(format!("{}{path}", s.url))
+            .header("content-type", "application/json")
+            .body(body.to_owned()),
+    };
+    let r = request
+        .header("authorization", format!("ParanoidV2 {}.{sig}", c.id))
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    (asked, Some((status, r.json().await.unwrap_or(Value::Null))))
+}
+
+/// ADR-0027: what a device may do outside of a session, and a session itself,
+/// are authorized only while the registry is followed. The decision is made
+/// when the request is authorized: a challenge given while the registry was
+/// followed is no pass once it is not.
+#[tokio::test]
+async fn nothing_is_authorized_once_the_registry_is_no_longer_followed() {
+    let s = following_server(false).await;
+    let (alice, bob) = (user("alice_cut"), user("bob_cut"));
+    s.registry.register(&alice);
+    s.registry.register(&bob);
+    let (da, db_) = (device(), device());
+    for (u, d) in [(&alice, &da), (&bob, &db_)] {
+        let (status, v) = call(&s, u, d, Purpose::Enroll, "0", &op()).await;
+        assert_eq!(status, 200, "{v}");
+    }
+    let letter = || {
+        json!({"id": uuid::Uuid::new_v4().to_string(), "recipient": db_.credential.account,
+            "ciphertext": "AQID"})
+        .to_string()
+    };
+    let read = "/v2/messages?after=0&limit=20";
+    let unavailable = |answer: &(u16, Value)| {
+        assert_eq!(
+            (answer.0, answer.1["error"].as_str()),
+            (503, Some("registry_unavailable")),
+            "{answer:?}"
+        );
+    };
+    // The first pass runs when the server starts. The pauses keep the test
+    // under the server's limit of authorizations per second.
+    let pause = || tokio::time::sleep(std::time::Duration::from_millis(1100));
+    for _ in 0..20 {
+        if session_challenge(&s, &da).await.0 == 200 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    pause().await;
+    // While the registry is followed everything works.
+    let now = async {};
+    let sent = challenged(&s, &da, "message", "POST", "/v2/messages", &letter(), now).await;
+    assert_eq!(sent.1.as_ref().map(|a| a.0), Some(200), "{sent:?}");
+    let got = challenged(&s, &db_, "message", "GET", read, "", async {}).await;
+    assert_eq!(got.1.as_ref().map(|a| a.0), Some(200), "{got:?}");
+
+    // The history can no longer be read, and the last complete pass grows
+    // old: two minutes and a second on the registry's clock. Challenges were
+    // given just before.
+    let cut = || async {
+        s.registry.history_outage.store(true, Ordering::SeqCst);
+        // A pass that was under way may still complete.
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        s.registry.ahead.fetch_add(121, Ordering::SeqCst);
+    };
+    pause().await;
+    let late = challenged(&s, &da, "message", "POST", "/v2/messages", &letter(), cut()).await;
+    assert_eq!(late.0 .0, 200);
+    unavailable(late.1.as_ref().unwrap());
+    // From here on the registry stays unfollowed; challenges given earlier
+    // are prepared by going back in time for a moment.
+    let mut held = Vec::new();
+    for (d, purpose, method, path, body) in [
+        (&db_, "message", "GET", read, String::new()),
+        (&da, "session", "POST", "/v2/session", "{}".to_owned()),
+    ] {
+        s.registry.ahead.fetch_sub(121, Ordering::SeqCst);
+        let answer = challenged(&s, d, purpose, method, path, &body, async {
+            s.registry.ahead.fetch_add(121, Ordering::SeqCst);
+        })
+        .await;
+        assert_eq!(answer.0 .0, 200, "{purpose} {method}");
+        unavailable(answer.1.as_ref().unwrap());
+        held.push(answer);
+    }
+    pause().await;
+    // New challenges are refused at once, for messages and for a session.
+    unavailable(
+        &challenged(
+            &s,
+            &da,
+            "message",
+            "POST",
+            "/v2/messages",
+            &letter(),
+            async {},
+        )
+        .await
+        .0,
+    );
+    unavailable(
+        &challenged(&s, &db_, "message", "GET", read, "", async {})
+            .await
+            .0,
+    );
+    unavailable(&session_challenge(&s, &da).await);
+    // The message that was refused was not stored.
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM ss_messages")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(stored, 1);
+    // The proof that the device is still the server's is always answered.
+    assert_eq!(v2_status(&s, &da).await, 200);
+
+    // The history can be read again: after the next complete pass everything
+    // resumes.
+    s.registry.history_outage.store(false, Ordering::SeqCst);
+    pause().await;
+    let mut resumed = 0;
+    for _ in 0..20 {
+        resumed = session_challenge(&s, &da).await.0;
+        if resumed == 200 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    assert_eq!(resumed, 200);
+    pause().await;
+    let sent = challenged(
+        &s,
+        &da,
+        "message",
+        "POST",
+        "/v2/messages",
+        &letter(),
+        async {},
+    )
+    .await;
+    assert_eq!(sent.1.as_ref().map(|a| a.0), Some(200), "{sent:?}");
+    let got = challenged(&s, &db_, "message", "GET", read, "", async {}).await;
+    assert_eq!(got.1.as_ref().map(|a| a.0), Some(200), "{got:?}");
+    open_session(&s, &da).await;
+}
+
+/// The session a device opened before the words replaced it stops working as
+/// soon as the pass over the registry has seen the change, before any new
+/// device has logged in.
+#[tokio::test]
+async fn an_open_session_of_a_replaced_device_ends_with_the_pass_that_sees_the_change() {
+    let s = server().await;
+    let alice = member(&s, "alice_live").await;
+    let (status, _) = search(&s, &alice.device, &alice.session, "", None).await;
+    assert_eq!(status, 200);
+    paranoid_server::registry_feed::pass(&s.db, &*history_of(&s))
+        .await
+        .unwrap();
+    // The words name another device; the transaction touches alice's record.
+    let moved = recovered(&alice.user);
+    s.registry.record(&moved, 2);
+    s.registry
+        .history
+        .lock()
+        .unwrap()
+        .push(("recover-1".into(), vec![record_of("alice_live")]));
+    let done = paranoid_server::registry_feed::pass(&s.db, &*history_of(&s))
+        .await
+        .unwrap();
+    assert_eq!(done.revoked, vec![alice.device.credential.account.clone()]);
+    let (status, _) = search(&s, &alice.device, &alice.session, "", None).await;
+    assert_eq!(status, 401, "the open session is refused");
+    assert_ne!(v2_status(&s, &alice.device).await, 200);
+    assert_ne!(session_challenge(&s, &alice.device).await.0, 200);
+    // The new device then takes the membership over as usual.
+    let (status, v) = call_at(&s, &moved, &device(), Purpose::Enroll, "0", 2).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["generation"], "2");
+}
+
+/// The history of the test registry, whether or not the server follows it.
+fn history_of(s: &Server) -> Arc<FakeRegistry> {
+    s.registry.clone()
+}
+
+/// A closed server whose host has the root helper of ADR-0028 behind `socket`.
+async fn serve_with_helper(admin: &User, key: String, socket: std::path::PathBuf) -> Server {
+    let (db, _) = database().await;
+    paranoid_server::identity_v3::initialize(
+        &db,
+        REALM,
+        &"a".repeat(64),
+        &paranoid_key_protocol::network::DEVNET,
+    )
+    .await
+    .unwrap();
+    let registry = Arc::new(FakeRegistry::default());
+    let state = socket.parent().unwrap().join("state");
+    let router = paranoid_server::identity_v3::app_with_helper(
+        db.clone(),
+        None,
+        None,
+        registry.clone(),
+        paranoid_server::identity_v3::Timing::default(),
+        Some(record_of(&admin.name)),
+        Some(paranoid_server::helper::Helper::new(key, socket, state)),
+    )
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Server {
+        url,
+        http: reqwest::Client::new(),
+        db,
+        registry,
+        task,
+    }
+}
+
+#[tokio::test]
+async fn the_administrator_commands_the_host_through_its_helper() {
+    use paranoid_key_protocol::admin_command::AdminKey;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    };
+    let dir = std::env::temp_dir().join(format!("paranoid-helper-it-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+    let socket = dir.join("socket");
+    let key = AdminKey::derive(&[3u8; 16]).unwrap();
+    // The helper's side of the socket: it checks every request itself, as the
+    // unit on a host does, and here writes down what it accepted.
+    let accepted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (helper_key, helper_state, seen) = (key.public(), dir.join("state"), accepted.clone());
+    let helper = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = String::new();
+            stream.read_to_string(&mut request).await.unwrap();
+            let config = paranoid_server::helper::Config {
+                key: helper_key.clone(),
+                realm: REALM.into(),
+                state: helper_state.clone(),
+                tools: None,
+                root: "/".into(),
+                install_state: "/nonexistent".into(),
+                volatile: "/nonexistent".into(),
+                bin: "/nonexistent".into(),
+            };
+            let result = paranoid_server::helper::accept_held(&request, &config, now())
+                .map(|(command, _held)| command);
+            if let Ok(command) = &result {
+                seen.lock().unwrap().push(command.command.clone());
+            }
+            stream
+                .write_all(format!("{}\n", paranoid_server::helper::answer(&result)).as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+
+    let admin_user = user("admin_cmd");
+    let s = serve_with_helper(&admin_user, key.public(), socket).await;
+    let admin = administrator_of(&s, admin_user).await;
+    let send = |command: paranoid_key_protocol::admin_command::Command| {
+        let (s, admin) = (&s, &admin);
+        async move {
+            session_json(
+                s,
+                &admin.device,
+                &admin.session,
+                "/v3/admin/server/command",
+                &serde_json::to_value(&command).unwrap(),
+            )
+            .await
+        }
+    };
+    let (_, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/server/status",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(
+        (&v["helper"], &v["action"]),
+        (&json!(true), &Value::Null),
+        "{v}"
+    );
+
+    let nonce = "1".repeat(32);
+    let restart = key.sign(REALM, "restart", now(), &nonce).unwrap();
+    let (status, v) = send(restart.clone()).await;
+    assert_eq!((status, &v["state"]), (200, &json!("accepted")), "{v}");
+    assert_eq!(*accepted.lock().unwrap(), ["restart"]);
+    // The same command again is a replay: the helper says so, nothing runs.
+    let (status, v) = send(restart).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("command_replayed"))
+    );
+    // A command signed by another key, or for another server, stops at the server.
+    let other = AdminKey::derive(&[4u8; 16]).unwrap();
+    for forged in [
+        other.sign(REALM, "reboot", now(), &"2".repeat(32)).unwrap(),
+        key.sign(
+            "https://203.0.113.9:38444",
+            "reboot",
+            now(),
+            &"3".repeat(32),
+        )
+        .unwrap(),
+        key.sign(REALM, "reboot", now() - 3600, &"4".repeat(32))
+            .unwrap(),
+    ] {
+        let (status, v) = send(forged).await;
+        assert_eq!(status, 403, "{v}");
+    }
+    let (status, _) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/server/command",
+        &json!({"command":"restart","issued":now(),"nonce":"5".repeat(32),"signature":"x","extra":1}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(*accepted.lock().unwrap(), ["restart"]);
+
+    // The helper's last result reaches the administrator with the status.
+    std::fs::write(
+        dir.join("state").join("last.json"),
+        json!({"command":"cleanup","at":now(),"state":"done","freed":4096}).to_string(),
+    )
+    .unwrap();
+    let (_, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/server/status",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(
+        (
+            &v["action"]["command"],
+            &v["action"]["state"],
+            &v["action"]["freed"]
+        ),
+        (&json!("cleanup"), &json!("done"), &json!(4096)),
+        "{v}"
+    );
+
+    // A member who is not the administrator commands nothing, with a valid
+    // signature or without.
+    let (_, code) = invite(&s, &admin).await;
+    let bob = user("bob_cmd");
+    s.registry.register(&bob);
+    let bob_device = device();
+    let (status, v) = enroll_invited(&s, &bob, &bob_device, &code).await;
+    assert_eq!(status, 200, "{v}");
+    let bob_session = open_session(&s, &bob_device).await;
+    let (status, v) = session_json(
+        &s,
+        &bob_device,
+        &bob_session,
+        "/v3/admin/server/command",
+        &serde_json::to_value(key.sign(REALM, "reboot", now(), &"6".repeat(32)).unwrap()).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (403, Some("not_administrator"))
+    );
+    assert_eq!(*accepted.lock().unwrap(), ["restart"]);
+    helper.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// ADR-0028: the report for support the helper left is the administrator's
+/// to read, and nobody else's.
+#[tokio::test]
+async fn the_administrator_reads_the_report_the_helper_left() {
+    use paranoid_key_protocol::admin_command::AdminKey;
+    let dir = std::env::temp_dir().join(format!("paranoid-support-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+    let key = AdminKey::derive(&[5u8; 16]).unwrap();
+    let admin_user = user("admin_support");
+    let s = serve_with_helper(&admin_user, key.public(), dir.join("socket")).await;
+    let admin = administrator_of(&s, admin_user).await;
+    let ask = |body: Value| {
+        let (s, admin) = (&s, &admin);
+        async move { admin_ask(s, admin, "/v3/admin/server/support", body).await }
+    };
+    // Nothing was asked for yet.
+    let (status, v) = ask(json!({})).await;
+    assert_eq!((status, v["error"].as_str()), (404, Some("report_missing")));
+    let report = json!({"command":"report","for":"b".repeat(32),"at":7,"release":15,
+        "log":{"server":["one line"],"helper":[],"update":[]}});
+    std::fs::write(dir.join("state/report.json"), report.to_string()).unwrap();
+    let (status, v) = ask(json!({})).await;
+    assert_eq!((status, &v["report"]), (200, &report), "{v}");
+    // The request carries nothing.
+    assert_eq!(ask(json!({"path": "/etc/shadow"})).await.0, 400);
+    // A member is not the administrator.
+    let (_, code) = invite(&s, &admin).await;
+    let member = user("bob_support");
+    s.registry.register(&member);
+    let phone = device();
+    assert_eq!(enroll_invited(&s, &member, &phone, &code).await.0, 200);
+    let bob_session = open_session(&s, &phone).await;
+    let (status, v) = session_json(
+        &s,
+        &phone,
+        &bob_session,
+        "/v3/admin/server/support",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (403, Some("not_administrator"))
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_host_without_the_helper_says_so() {
+    use paranoid_key_protocol::admin_command::AdminKey;
+    let admin_user = user("admin_nohelper");
+    let s = closed_server(&admin_user).await;
+    let admin = administrator_of(&s, admin_user).await;
+    let (_, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/server/status",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(
+        (&v["helper"], &v["action"]),
+        (&json!(false), &Value::Null),
+        "{v}"
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let command = AdminKey::derive(&[3u8; 16])
+        .unwrap()
+        .sign(REALM, "restart", now, &"7".repeat(32))
+        .unwrap();
+    let (status, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/server/command",
+        &serde_json::to_value(&command).unwrap(),
+    )
+    .await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("helper_missing")));
+}
+
+#[tokio::test]
+async fn a_helper_whose_socket_is_gone_is_a_missing_helper() {
+    use paranoid_key_protocol::admin_command::AdminKey;
+    let dir = std::env::temp_dir().join(format!("paranoid-helper-gone-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = AdminKey::derive(&[5u8; 16]).unwrap();
+    let admin_user = user("admin_gone");
+    // The configuration still names the socket; its unit was stopped or removed.
+    let s = serve_with_helper(&admin_user, key.public(), dir.join("socket")).await;
+    let admin = administrator_of(&s, admin_user).await;
+    let (_, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/server/status",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(v["helper"], false, "{v}");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let command = key.sign(REALM, "restart", now, &"8".repeat(32)).unwrap();
+    let (status, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/server/command",
+        &serde_json::to_value(&command).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("helper_missing")),
+        "{v}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn the_administrator_updates_the_server_through_its_helper() {
+    use paranoid_key_protocol::admin_command::{AdminKey, Update};
+    use paranoid_server::helper;
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    };
+    let dir = std::env::temp_dir().join(format!("paranoid-update-it-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+    let socket = dir.join("socket");
+    let key = AdminKey::derive(&[6u8; 16]).unwrap();
+    // The helper's side of the socket: the order's line, then the payload,
+    // each checked by the helper's own code; here it writes down what it took.
+    struct End;
+    impl helper::RequestSource for End {
+        fn read(&mut self, _: std::time::Duration, _: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+    let received = Arc::new(std::sync::Mutex::new(Vec::<(u32, Vec<u8>)>::new()));
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (helper_key, helper_state, seen) = (key.public(), dir.join("state"), received.clone());
+    let helper_task = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).await.unwrap();
+            let config = helper::Config {
+                key: helper_key.clone(),
+                realm: REALM.into(),
+                state: helper_state.clone(),
+                tools: None,
+                root: "/".into(),
+                install_state: "/nonexistent".into(),
+                volatile: "/nonexistent".into(),
+                bin: "/nonexistent".into(),
+            };
+            let end = request.iter().position(|byte| *byte == b'\n').unwrap();
+            let line = String::from_utf8(request[..end].to_vec()).unwrap();
+            let result = helper::accept_update(&line, &config, now()).and_then(|update| {
+                let path = helper::receive_payload(
+                    &mut End,
+                    request[end + 1..].to_vec(),
+                    &update,
+                    &config,
+                    &|| std::time::Duration::ZERO,
+                    helper::PAYLOAD_TIME,
+                )?;
+                seen.lock()
+                    .unwrap()
+                    .push((update.release, std::fs::read(path).unwrap()));
+                Ok(update)
+            });
+            stream
+                .write_all(format!("{}\n", helper::answer(&result)).as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+
+    let admin_user = user("admin_upd");
+    let s = serve_with_helper(&admin_user, key.public(), socket).await;
+    let admin = administrator_of(&s, admin_user).await;
+    // A payload of three pieces, the last one short.
+    let payload: Vec<u8> = (0..2_600_000u32).map(|n| (n % 253) as u8).collect();
+    let digest: String = Sha256::digest(&payload)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let piece = |digest: &str, index: usize, bytes: &[u8]| {
+        let (s, admin) = (&s, &admin);
+        let path = format!("/v3/admin/server/update/{digest}/{index}");
+        let bytes = bytes.to_vec();
+        async move { session_put(s, &admin.device, &admin.session, &path, &bytes).await }
+    };
+    let order = |update: Update| {
+        let (s, admin) = (&s, &admin);
+        async move {
+            session_json(
+                s,
+                &admin.device,
+                &admin.session,
+                "/v3/admin/server/update",
+                &serde_json::to_value(&update).unwrap(),
+            )
+            .await
+        }
+    };
+    let sign = |key: &AdminKey, release: u32, nonce: char| {
+        key.sign_update(
+            REALM,
+            release,
+            &digest,
+            payload.len() as u64,
+            now(),
+            &nonce.to_string().repeat(32),
+        )
+        .unwrap()
+    };
+    let release = paranoid_server::RELEASE;
+    let upload = || async {
+        let mut staged = 0;
+        for (index, bytes) in payload.chunks(1 << 20).enumerate() {
+            let (status, v) = piece(&digest, index, bytes).await;
+            assert_eq!(status, 200, "{v}");
+            staged = v["staged"].as_u64().unwrap();
+        }
+        staged
+    };
+
+    // An order without its payload, or with a part of it, installs nothing.
+    let (status, v) = order(sign(&key, release, '1')).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("payload_invalid"))
+    );
+    let (status, _) = piece(&digest, 0, &payload[..1 << 20]).await;
+    assert_eq!(status, 200);
+    let (status, v) = order(sign(&key, release, '2')).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("payload_invalid"))
+    );
+
+    // The whole payload and its order: the helper receives exactly those bytes.
+    assert_eq!(upload().await, payload.len() as u64);
+    let (status, v) = order(sign(&key, release + 1, '3')).await;
+    assert_eq!(
+        (status, &v["state"], &v["release"]),
+        (200, &json!("accepted"), &json!(release + 1)),
+        "{v}"
+    );
+    assert_eq!(*received.lock().unwrap(), [(release + 1, payload.clone())]);
+    // The payload was handed over once: the same order again finds none.
+    let (status, v) = order(sign(&key, release + 1, '3')).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("payload_invalid"))
+    );
+
+    // An order of another key stops at the server and leaves the upload.
+    upload().await;
+    let other = AdminKey::derive(&[7u8; 16]).unwrap();
+    let (status, v) = order(sign(&other, release + 1, '4')).await;
+    assert_eq!(status, 403, "{v}");
+    // An older build is refused by the helper.
+    if release > 1 {
+        let (status, v) = order(sign(&key, release - 1, '5')).await;
+        assert_eq!((status, v["error"].as_str()), (409, Some("update_older")));
+    }
+    assert_eq!(received.lock().unwrap().len(), 1);
+
+    // What is no piece is refused: no such route, or nothing in it.
+    let (status, _) = piece("short", 0, b"x").await;
+    assert_eq!(status, 401);
+    let (status, v) = piece(&digest, 0, b"").await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("payload_invalid"))
+    );
+
+    // The helper's record of an update reaches the administrator with the status.
+    std::fs::write(
+        dir.join("state").join("last.json"),
+        json!({"command":"update","at":now(),"state":"done","freed":null,"release":release + 1})
+            .to_string(),
+    )
+    .unwrap();
+    let (_, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/server/status",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(
+        (&v["action"], &v["update"]["release"], &v["update"]["state"]),
+        (&Value::Null, &json!(release + 1), &json!("done")),
+        "{v}"
+    );
+
+    // A member who is not the administrator uploads and orders nothing.
+    let (_, code) = invite(&s, &admin).await;
+    let bob = user("bob_upd");
+    s.registry.register(&bob);
+    let bob_device = device();
+    let (status, v) = enroll_invited(&s, &bob, &bob_device, &code).await;
+    assert_eq!(status, 200, "{v}");
+    let bob_session = open_session(&s, &bob_device).await;
+    let answers = [
+        session_put(
+            &s,
+            &bob_device,
+            &bob_session,
+            &format!("/v3/admin/server/update/{digest}/0"),
+            b"x",
+        )
+        .await,
+        session_json(
+            &s,
+            &bob_device,
+            &bob_session,
+            "/v3/admin/server/update",
+            &serde_json::to_value(sign(&key, release + 1, '6')).unwrap(),
+        )
+        .await,
+    ];
+    for (status, v) in answers {
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (403, Some("not_administrator")),
+            "{v}"
+        );
+    }
+    assert_eq!(received.lock().unwrap().len(), 1);
+    helper_task.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_host_without_the_helper_takes_no_update() {
+    use paranoid_key_protocol::admin_command::AdminKey;
+    let admin_user = user("admin_noupd");
+    let s = closed_server(&admin_user).await;
+    let admin = administrator_of(&s, admin_user).await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let update = AdminKey::derive(&[3u8; 16])
+        .unwrap()
+        .sign_update(REALM, 9, &"ab".repeat(32), 1, now, &"7".repeat(32))
+        .unwrap();
+    let answers = [
+        session_put(
+            &s,
+            &admin.device,
+            &admin.session,
+            &format!("/v3/admin/server/update/{}/0", "ab".repeat(32)),
+            b"x",
+        )
+        .await,
+        session_json(
+            &s,
+            &admin.device,
+            &admin.session,
+            "/v3/admin/server/update",
+            &serde_json::to_value(&update).unwrap(),
+        )
+        .await,
+    ];
+    for (status, v) in answers {
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (409, Some("helper_missing")),
+            "{v}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Group chats (ADR-0029)
+// ---------------------------------------------------------------------------
+use paranoid_key_protocol::group_v1::{
+    frame_bytes, Change, GroupState, History, Member as GroupMember, Op,
+};
+
+fn identity_of(m: &Member) -> String {
+    record_of(&m.user.name)
+}
+
+fn group_state(members: &[&Member], admin: &Member, history: History) -> GroupState {
+    let mut members: Vec<GroupMember> = members
+        .iter()
+        .map(|m| GroupMember {
+            identity: identity_of(m),
+            realm: REALM.into(),
+        })
+        .collect();
+    members.sort();
+    GroupState {
+        members,
+        admin: identity_of(admin),
+        history,
+        call: false,
+    }
+}
+
+fn group_create(admin: &Member, state: GroupState) -> Change {
+    Change::sign(
+        Op::Create,
+        "",
+        "",
+        &"5".repeat(64),
+        state,
+        &identity_of(admin),
+        &admin.device.auth_secret,
+        Some(json!({})),
+    )
+    .unwrap()
+}
+
+fn group_next(prev: &Change, op: Op, state: GroupState, by: &Member) -> Change {
+    Change::sign(
+        op,
+        &prev.group_id().unwrap(),
+        &prev.hash().unwrap(),
+        "",
+        state,
+        &identity_of(by),
+        &by.device.auth_secret,
+        op.is_authority().then(|| json!({})),
+    )
+    .unwrap()
+}
+
+async fn groups(s: &Server, m: &Member, body: Value) -> (u16, Value) {
+    session_json(s, &m.device, &m.session, "/v2/groups", &body).await
+}
+
+/// A group frame as the server reads it; the Megolm message is opaque to it.
+fn group_frame(
+    group: &str,
+    head: &str,
+    roster: &str,
+    by: &Member,
+    text: &[u8],
+) -> (String, String) {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let id = uuid::Uuid::new_v4().to_string();
+    let sender = identity_of(by);
+    let signature = Ed25519SecretKey::from_base64(&by.device.auth_secret)
+        .unwrap()
+        .sign(&frame_bytes(
+            group, head, roster, &sender, &id, "session", text,
+        ))
+        .to_base64();
+    let mut bytes = vec![3];
+    bytes.extend(
+        json!({"type":"paranoid-group-message-v1","group":group,"head":head,"roster":roster,"sender":sender,
+            "id":id,"session":"session","ciphertext":STANDARD.encode(text),"signature":signature})
+        .to_string()
+        .into_bytes(),
+    );
+    (id, STANDARD.encode(bytes))
+}
+
+/// The roster the server reports to `m` now.
+async fn roster_now(s: &Server, m: &Member, group: &str) -> String {
+    let (status, v) = groups(s, m, json!({"op":"list"})).await;
+    assert_eq!(status, 200, "{v}");
+    v["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["group"] == json!(group))
+        // Not a member: any roster will do, the group answers `unknown`.
+        .map_or_else(
+            || "0".repeat(64),
+            |g| g["roster"].as_str().unwrap().to_owned(),
+        )
+}
+
+/// A frame encrypted for `roster`, uploaded for the first time.
+async fn group_send_for(
+    s: &Server,
+    group: &str,
+    head: &str,
+    roster: &str,
+    by: &Member,
+    text: &[u8],
+) -> (u16, Value) {
+    let (id, ciphertext) = group_frame(group, head, roster, by, text);
+    groups(
+        s,
+        by,
+        json!({"op":"send","group":group,"id":id,"ciphertext":ciphertext}),
+    )
+    .await
+}
+
+/// A frame encrypted for the roster of this moment.
+async fn group_send(s: &Server, group: &str, head: &str, by: &Member, text: &[u8]) -> (u16, Value) {
+    let roster = roster_now(s, by, group).await;
+    group_send_for(s, group, head, &roster, by, text).await
+}
+
+/// The inbox page after `after`, read inside the session.
+async fn inbox(s: &Server, m: &Member, after: i64) -> Value {
+    let path = format!("/v2/messages?after={after}");
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let bytes = m
+        .session
+        .bytes(&nonce, "GET", &path, &paranoid_key_protocol::digest(b""));
+    let sig = Ed25519SecretKey::from_base64(&m.device.auth_secret)
+        .unwrap()
+        .sign(&bytes)
+        .to_base64();
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let r = s
+        .http
+        .get(format!("{}{path}", s.url))
+        .header(
+            "authorization",
+            format!("ParanoidSessionV2 {}.{nonce}.{sig}", m.session.id),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    r.json().await.unwrap()
+}
+
+async fn capable(s: &Server, members: &[&Member]) {
+    for m in members {
+        let (status, v) = groups(s, m, json!({"op":"capable"})).await;
+        assert_eq!((status, &v["capable"]), (200, &json!(true)), "{v}");
+    }
+}
+
+#[tokio::test]
+async fn a_group_orders_its_changes_and_fans_a_message_out_once() {
+    let s = server().await;
+    let anna = member(&s, "anna_group").await;
+    let boris = member(&s, "boris_group").await;
+    let carl = member(&s, "carl_group").await;
+    let create = group_create(&anna, group_state(&[&anna, &boris], &anna, History::Shown));
+    let id = create.hash().unwrap();
+    // Nobody is made a member before their app says it takes groups.
+    capable(&s, &[&anna]).await;
+    let (status, v) = groups(&s, &anna, json!({"op":"create","change":create})).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("member_unsupported"))
+    );
+    capable(&s, &[&boris, &carl]).await;
+    // Only the signer's own phone creates the group.
+    let (status, v) = groups(&s, &boris, json!({"op":"create","change":create})).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("group_change_refused"))
+    );
+    for _ in 0..2 {
+        let (status, v) = groups(&s, &anna, json!({"op":"create","change":create})).await;
+        assert_eq!(
+            (status, &v),
+            (200, &json!({"group": id, "head": id})),
+            "{v}"
+        );
+    }
+    // Only the exact signed retry by its signer is acknowledged: not the
+    // same change under another signature, and not from another caller.
+    let mut resigned = create.clone();
+    resigned.signature =
+        group_create(&anna, group_state(&[&anna], &anna, History::Shown)).signature;
+    let (status, v) = groups(&s, &anna, json!({"op":"create","change":resigned})).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("group_change_refused"))
+    );
+    let (status, v) = groups(&s, &boris, json!({"op":"create","change":create})).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("group_change_refused"))
+    );
+    // A member reads the chain and its co-members; a stranger learns nothing.
+    let (status, v) = groups(&s, &boris, json!({"op":"get","group":id})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(v["changes"][0], serde_json::to_value(&create).unwrap());
+    let members = v["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    for m in members {
+        assert_eq!(m["entry"]["identity"], m["identity"]);
+        let own = m["identity"] == json!(identity_of(&anna));
+        assert_eq!(
+            m["welcomed"],
+            json!(own),
+            "only the creator needs no welcome"
+        );
+    }
+    let (status, v) = groups(&s, &carl, json!({"op":"get","group":id})).await;
+    assert_eq!((status, v["error"].as_str()), (404, Some("group_unknown")));
+    let (_, v) = groups(&s, &boris, json!({"op":"list"})).await;
+    assert_eq!(v["groups"][0]["group"], json!(id));
+    assert_eq!(v["groups"][0]["head"], json!(id));
+    // The list carries the caller's own directory entry, the very one its
+    // co-members are given: who its phone is in a group.
+    let (_, as_member) = groups(&s, &anna, json!({"op":"get","group":id})).await;
+    let listed = as_member["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["identity"] == json!(identity_of(&boris)))
+        .unwrap();
+    assert!(listed["entry"].is_object());
+    assert_eq!(v["me"], listed["entry"]);
+
+    // A phone sends nothing before it accepted its welcome.
+    let two = roster_now(&s, &boris, &id).await;
+    let (first_id, first) = group_frame(&id, &id, &two, &boris, b"hello");
+    let send = json!({"op":"send","group":id,"id":first_id,"ciphertext":first});
+    let (status, v) = groups(&s, &boris, send.clone()).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("group_unwelcomed"))
+    );
+    let (status, _) = groups(&s, &boris, json!({"op":"ack","group":id})).await;
+    assert_eq!(status, 200);
+    let (status, v) = groups(&s, &boris, send.clone()).await;
+    assert_eq!(status, 200, "{v}");
+    let sequence = v["sequence"].as_i64().unwrap();
+    // A group message never rings like a call.
+    let (ring_id, ring) = group_frame(&id, &id, &two, &boris, b"ring");
+    let (status, _) = groups(
+        &s,
+        &boris,
+        json!({"op":"send","group":id,"id":ring_id,"ciphertext":ring,"wake":"call"}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    // An exact retry gets the same acceptance; other bytes under the ID do not.
+    let (status, v) = groups(&s, &boris, send).await;
+    assert_eq!((status, v["sequence"].as_i64()), (200, Some(sequence)));
+    let (_, other) = group_frame(&id, &id, &two, &boris, b"other");
+    let (status, v) = groups(
+        &s,
+        &boris,
+        json!({"op":"send","group":id,"id":first_id,"ciphertext":other}),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("idempotency_conflict"))
+    );
+    // Stored once, referenced from the other member's inbox only.
+    let page = inbox(&s, &anna, 0).await;
+    assert_eq!(page["messages"].as_array().unwrap().len(), 1, "{page}");
+    assert_eq!(page["messages"][0]["group"], json!(id));
+    assert_eq!(page["messages"][0]["ciphertext"], json!(first));
+    assert_eq!(
+        page["messages"][0]["sender"],
+        json!(boris.device.credential.account)
+    );
+    assert_eq!(page["cursor"].as_i64(), Some(sequence));
+    assert!(inbox(&s, &boris, 0).await["messages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // Only the administrator adds; a change must follow the latest one.
+    let with_carl = group_state(&[&anna, &boris, &carl], &anna, History::Shown);
+    let by_member = group_next(&create, Op::Add, with_carl.clone(), &boris);
+    let (status, v) = groups(&s, &boris, json!({"op":"change","change":by_member})).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("group_change_refused"))
+    );
+    let add = group_next(&create, Op::Add, with_carl.clone(), &anna);
+    let head = add.hash().unwrap();
+    for _ in 0..2 {
+        let (status, v) = groups(&s, &anna, json!({"op":"change","change":add})).await;
+        assert_eq!((status, &v["head"]), (200, &json!(head)), "{v}");
+    }
+    // A late exact retry of the creation still gets the creation's answer,
+    // while the group itself reports the newer head.
+    let (status, v) = groups(&s, &anna, json!({"op":"create","change":create})).await;
+    assert_eq!(
+        (status, &v),
+        (200, &json!({"group": id, "head": id})),
+        "{v}"
+    );
+    let (_, v) = groups(&s, &anna, json!({"op":"get","group":id})).await;
+    assert_eq!(v["head"], json!(head));
+    // The accepted change under another signature, or from another member,
+    // is no retry.
+    let mut resigned = add.clone();
+    resigned.signature = create.signature.clone();
+    for (caller, change) in [(&anna, &resigned), (&boris, &add)] {
+        let (status, v) = groups(&s, caller, json!({"op":"change","change":change})).await;
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (409, Some("group_change_refused")),
+            "{v}"
+        );
+    }
+    let stale = group_next(
+        &create,
+        Op::History,
+        group_state(&[&anna, &boris], &anna, History::Hidden),
+        &anna,
+    );
+    let (status, v) = groups(&s, &anna, json!({"op":"change","change":stale})).await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("group_stale")));
+
+    // A message naming the old head is stale and not stored; after the phone
+    // fetched the chain it goes to both other members.
+    let (status, v) = group_send(&s, &id, &id, &boris, b"old head").await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("group_stale")));
+    let (status, v) = group_send_for(&s, &id, &head, &two, &boris, b"new head, old roster").await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("group_stale")));
+    let (_, v) = groups(&s, &boris, json!({"op":"get","group":id,"from":1})).await;
+    assert_eq!(v["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(v["head"], json!(head));
+    let (status, v) = group_send(&s, &id, &head, &boris, b"to three").await;
+    assert_eq!(status, 200, "{v}");
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM gr_messages")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(stored, 2, "refused uploads are not stored");
+    // carl's phone has not acknowledged its welcome: the message is held
+    // for it on the server and is not in its inbox yet.
+    assert!(inbox(&s, &carl, 0).await["messages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        inbox(&s, &anna, sequence).await["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // A removed member gets nothing more, also what it had not fetched yet.
+    let remove = group_next(
+        &add,
+        Op::Remove,
+        group_state(&[&anna, &boris], &anna, History::Shown),
+        &anna,
+    );
+    let (status, v) = groups(&s, &anna, json!({"op":"change","change":remove})).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(inbox(&s, &carl, 0).await["messages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let (status, _) = groups(&s, &carl, json!({"op":"get","group":id})).await;
+    assert_eq!(status, 404);
+    let (status, v) = group_send(&s, &id, &remove.hash().unwrap(), &carl, b"still here").await;
+    assert_eq!((status, v["error"].as_str()), (404, Some("group_unknown")));
+
+    // A member leaves; the lost answer is recovered by the exact retry,
+    // although the caller is no member any more. Nobody else learns of it.
+    let after_removal = roster_now(&s, &boris, &id).await;
+    let (last_id, last) = group_frame(
+        &id,
+        &remove.hash().unwrap(),
+        &after_removal,
+        &boris,
+        b"goodbye",
+    );
+    let goodbye = json!({"op":"send","group":id,"id":last_id,"ciphertext":last});
+    let (status, v) = groups(&s, &boris, goodbye.clone()).await;
+    assert_eq!(status, 200, "{v}");
+    let accepted = v["sequence"].as_i64();
+    let leave = group_next(
+        &remove,
+        Op::Leave,
+        group_state(&[&anna], &anna, History::Shown),
+        &boris,
+    );
+    for _ in 0..2 {
+        let (status, v) = groups(&s, &boris, json!({"op":"change","change":leave})).await;
+        assert_eq!(
+            (status, &v["head"]),
+            (200, &json!(leave.hash().unwrap())),
+            "{v}"
+        );
+    }
+    let (status, v) = groups(&s, &carl, json!({"op":"change","change":leave})).await;
+    assert_eq!((status, v["error"].as_str()), (404, Some("group_unknown")));
+    // So is the acceptance of what he sent before leaving.
+    let (status, v) = groups(&s, &boris, goodbye).await;
+    assert_eq!((status, v["sequence"].as_i64()), (200, accepted), "{v}");
+
+    // A phone reads a long chain in bounded pages: from the start, in
+    // order, without gaps, the last page partial and carrying the members.
+    let hide = group_next(
+        &leave,
+        Op::History,
+        group_state(&[&anna], &anna, History::Hidden),
+        &anna,
+    );
+    let (status, v) = groups(&s, &anna, json!({"op":"change","change":hide})).await;
+    assert_eq!(status, 200, "{v}");
+    let chain: Vec<Value> = [&create, &add, &remove, &leave, &hide]
+        .iter()
+        .map(|c| serde_json::to_value(c).unwrap())
+        .collect();
+    let (mut read, mut from, mut pages) = (Vec::new(), json!(0), Vec::new());
+    while !from.is_null() {
+        let (status, v) = groups(
+            &s,
+            &anna,
+            json!({"op":"get","group":id,"from":from,"limit":2}),
+        )
+        .await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["head"], json!(hide.hash().unwrap()));
+        assert_eq!(v["count"], json!(5));
+        let page = v["changes"].as_array().unwrap().clone();
+        pages.push(page.len());
+        assert_eq!(v["members"].is_null(), !v["next"].is_null(), "{v}");
+        read.extend(page);
+        from = v["next"].clone();
+    }
+    assert_eq!(pages, [2, 2, 1]);
+    assert_eq!(read, chain);
+    let (status, _) = groups(&s, &anna, json!({"op":"get","group":id,"limit":33})).await;
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
+async fn a_group_keeps_its_history_only_while_it_shows_it() {
+    let s = server().await;
+    let anna = member(&s, "anna_history").await;
+    let boris = member(&s, "boris_history").await;
+    capable(&s, &[&anna, &boris]).await;
+    let create = group_create(&anna, group_state(&[&anna, &boris], &anna, History::Shown));
+    let id = create.hash().unwrap();
+    let (status, v) = groups(&s, &anna, json!({"op":"create","change":create})).await;
+    assert_eq!(status, 200, "{v}");
+    groups(&s, &boris, json!({"op":"ack","group":id})).await;
+    let roster = roster_now(&s, &anna, &id).await;
+    let (first_id, first) = group_frame(&id, &id, &roster, &anna, b"kept");
+    let send = json!({"op":"send","group":id,"id":first_id,"ciphertext":first});
+    let (status, v) = groups(&s, &anna, send.clone()).await;
+    assert_eq!(status, 200, "{v}");
+    let sequence = v["sequence"].as_i64().unwrap();
+    // Fetched and confirmed by the next cursor: a shown history stays.
+    assert_eq!(
+        inbox(&s, &boris, 0).await["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(inbox(&s, &boris, sequence).await["messages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let (status, v) = groups(&s, &boris, json!({"op":"history","group":id})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["messages"][0]["ciphertext"], json!(first));
+    assert_eq!(v["cursor"].as_i64(), Some(sequence));
+
+    // Hidden applies to everything stored: what everyone fetched goes.
+    let hide = group_next(
+        &create,
+        Op::History,
+        group_state(&[&anna, &boris], &anna, History::Hidden),
+        &anna,
+    );
+    let (status, v) = groups(&s, &anna, json!({"op":"change","change":hide})).await;
+    assert_eq!(status, 200, "{v}");
+    let kept: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM gr_messages WHERE ciphertext IS NOT NULL")
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+    assert_eq!(kept, 0);
+    let (_, v) = groups(&s, &boris, json!({"op":"history","group":id})).await;
+    assert!(v["messages"].as_array().unwrap().is_empty());
+    // The acceptance outlives the content: a late exact retry is no second
+    // delivery, although the head has moved on.
+    let (status, v) = groups(&s, &anna, send).await;
+    assert_eq!(
+        (status, v["sequence"].as_i64()),
+        (200, Some(sequence)),
+        "{v}"
+    );
+    assert!(inbox(&s, &boris, sequence).await["messages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // A new message waits for the member who has not fetched it, then goes.
+    let head = hide.hash().unwrap();
+    let (status, v) = group_send(&s, &id, &head, &anna, b"once").await;
+    assert_eq!(status, 200, "{v}");
+    let second = v["sequence"].as_i64().unwrap();
+    assert_eq!(
+        inbox(&s, &boris, sequence).await["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(inbox(&s, &boris, second).await["messages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let kept: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM gr_messages WHERE ciphertext IS NOT NULL")
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+    assert_eq!(kept, 0);
+    let records: i64 = sqlx::query_scalar("SELECT count(*) FROM gr_messages")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(records, 2);
+    // A delivered message of a hidden history frees its place: the storage
+    // quota counts kept ciphertext, not the acceptance records.
+    sqlx::query("INSERT INTO gr_messages SELECT 1000000+n,$1,$2,$3,'m'||n,'d',1,NULL FROM generate_series(1,10000) n")
+        .bind(&id)
+        .bind(identity_of(&anna))
+        .bind(&anna.device.credential.account)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (status, v) = group_send(&s, &id, &head, &anna, b"still room").await;
+    assert_eq!(status, 200, "{v}");
+    sqlx::query("UPDATE gr_messages SET ciphertext='x' WHERE sequence>1000000")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (status, v) = group_send(&s, &id, &head, &anna, b"full").await;
+    assert_eq!((status, v["error"].as_str()), (507, Some("quota_exceeded")));
+}
+
+#[tokio::test]
+async fn a_group_follows_a_members_new_phone_and_a_deleted_account() {
+    let s = server().await;
+    let anna = member(&s, "anna_moves").await;
+    let boris = member(&s, "boris_moves").await;
+    capable(&s, &[&anna, &boris]).await;
+    // A member hidden from search is still found by the people in its group.
+    let (status, _) = session_json(
+        &s,
+        &boris.device,
+        &boris.session,
+        "/v3/directory/visibility",
+        &json!({"visible": false}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let create = group_create(&anna, group_state(&[&anna, &boris], &anna, History::Shown));
+    let id = create.hash().unwrap();
+    let (status, v) = groups(&s, &anna, json!({"op":"create","change":create})).await;
+    assert_eq!(status, 200, "{v}");
+    let (_, v) = groups(&s, &anna, json!({"op":"get","group":id})).await;
+    let of_boris = |v: &Value| {
+        v["members"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{v}"))
+            .iter()
+            .find(|m| m["identity"] == json!(identity_of(&boris)))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(of_boris(&v)["entry"]["name"], json!("boris_moves"));
+    assert_eq!(
+        of_boris(&v)["account"],
+        json!(boris.device.credential.account)
+    );
+
+    // What was accepted for the old phone keeps its acceptance.
+    let before_move = roster_now(&s, &anna, &id).await;
+    let (early_id, early) = group_frame(&id, &id, &before_move, &anna, b"before the move");
+    let early = json!({"op":"send","group":id,"id":early_id,"ciphertext":early});
+    let (status, v) = groups(&s, &anna, early.clone()).await;
+    assert_eq!(status, 200, "{v}");
+    let early_sequence = v["sequence"].as_i64();
+
+    // boris moves to a new phone: the nickname stays a member, the phone is
+    // new to the group.
+    let (device, prekey) = card_device();
+    let (status, v) = call(&s, &boris.user, &device, Purpose::Replace, "1", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    let session = open_session(&s, &device).await;
+    let moved = Member {
+        user: User {
+            owner: Ed25519SecretKey::from_base64(&boris.user.owner.to_base64()).unwrap(),
+            name: boris.user.name.clone(),
+        },
+        device,
+        session,
+    };
+    session_json(
+        &s,
+        &moved.device,
+        &moved.session,
+        "/v3/directory/card",
+        &card(&moved.device, &prekey),
+    )
+    .await;
+    // A frame encrypted for the old phone is stale, also when the sender's
+    // phone reads the group again before it uploads the queued frame for
+    // the first time: the frame names the roster it was encrypted for.
+    let (queued_id, queued) = group_frame(&id, &id, &before_move, &anna, b"to the old phone");
+    let queued = json!({"op":"send","group":id,"id":queued_id,"ciphertext":queued});
+    let (status, v) = groups(&s, &anna, queued.clone()).await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("group_stale")));
+    let (_, v) = groups(&s, &anna, json!({"op":"get","group":id})).await;
+    assert_ne!(v["roster"], json!(before_move));
+    capable(&s, &[&moved]).await;
+    let (status, refused) = groups(&s, &anna, queued).await;
+    assert_eq!(
+        (status, refused["error"].as_str()),
+        (409, Some("group_stale"))
+    );
+    assert!(inbox(&s, &moved, 0).await["messages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    sqlx::query("DELETE FROM gr_clients WHERE account=$1")
+        .bind(&moved.device.credential.account)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        of_boris(&v)["account"],
+        json!(moved.device.credential.account)
+    );
+    assert_eq!(of_boris(&v)["welcomed"], json!(false));
+    // A phone whose app has not said that it takes groups gets no entry
+    // with the field an older app cannot read.
+    let (status, v) = group_send(&s, &id, &id, &anna, b"to an app without groups").await;
+    assert_eq!(status, 200, "{v}");
+    assert!(inbox(&s, &moved, 0).await["messages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    capable(&s, &[&moved]).await;
+    let (status, v) = group_send(&s, &id, &id, &anna, b"to the new phone").await;
+    assert_eq!(status, 200, "{v}");
+    // An exact retry of what was accepted before the move keeps its
+    // sequence and reaches nobody again.
+    let (status, v) = groups(&s, &anna, early).await;
+    assert_eq!(
+        (status, v["sequence"].as_i64()),
+        (200, early_sequence),
+        "{v}"
+    );
+    // Held for the new phone until it acknowledges its welcome.
+    assert!(inbox(&s, &moved, 0).await["messages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    // The new phone sends nothing before its welcome.
+    let (status, v) = group_send(&s, &id, &id, &moved, b"too early").await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("group_unwelcomed"))
+    );
+    groups(&s, &moved, json!({"op":"ack","group":id})).await;
+    // What was held for it is its to ask for, and stays out of its inbox.
+    assert!(inbox(&s, &moved, 0).await["messages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let (status, v) = groups(&s, &moved, json!({"op":"held","group":id})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["messages"].as_array().unwrap().len(), 1);
+    let (status, v) = group_send(&s, &id, &id, &moved, b"from the new phone").await;
+    assert_eq!(status, 200, "{v}");
+
+    // boris deletes the account: what he sent loses its content, nothing
+    // waits for him, and senders learn that his phone is gone.
+    let with_new_phone = roster_now(&s, &anna, &id).await;
+    let (status, v) = session_json(
+        &s,
+        &moved.device,
+        &moved.session,
+        "/v3/account/delete",
+        &json!({"name": "boris_moves"}),
+    )
+    .await;
+    assert_eq!((status, v), (200, json!({"deleted": true})));
+    let (kept, waiting): (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM gr_messages WHERE sender=$1 AND ciphertext IS NOT NULL),(SELECT count(*) FROM gr_inbox WHERE account=$2)")
+        .bind(identity_of(&boris))
+        .bind(&moved.device.credential.account)
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!((kept, waiting), (0, 0));
+    let (status, v) = group_send_for(&s, &id, &id, &with_new_phone, &anna, b"to nobody yet").await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("group_stale")));
+    let (_, v) = groups(&s, &anna, json!({"op":"get","group":id})).await;
+    assert_eq!(of_boris(&v)["account"], Value::Null);
+    assert_eq!(of_boris(&v)["entry"], Value::Null);
+    let (status, v) = group_send(&s, &id, &id, &anna, b"alone").await;
+    assert_eq!(status, 200, "{v}");
+}
+
+#[tokio::test]
+async fn a_deleted_account_releases_what_waited_only_for_it() {
+    let s = server().await;
+    let anna = member(&s, "anna_alone").await;
+    let boris = member(&s, "boris_alone").await;
+    capable(&s, &[&anna, &boris]).await;
+    let create = group_create(&anna, group_state(&[&anna, &boris], &anna, History::Hidden));
+    let id = create.hash().unwrap();
+    let (status, v) = groups(&s, &anna, json!({"op":"create","change":create})).await;
+    assert_eq!(status, 200, "{v}");
+    // A hidden-history message waits only for boris, who never fetches it.
+    let (status, v) = group_send(&s, &id, &id, &anna, b"only for boris").await;
+    assert_eq!(status, 200, "{v}");
+    let kept = || async {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT count(*) FILTER(WHERE ciphertext IS NOT NULL),count(*) FROM gr_messages",
+        )
+        .fetch_one(&s.db)
+        .await
+        .unwrap()
+    };
+    assert_eq!(kept().await, (1, 1));
+    let (status, _) = session_json(
+        &s,
+        &boris.device,
+        &boris.session,
+        "/v3/account/delete",
+        &json!({"name": "boris_alone"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    // Gone in the deletion itself; the acceptance record stays.
+    assert_eq!(kept().await, (0, 1));
+    // Showing the history afterwards cannot bring it back.
+    let show = group_next(
+        &create,
+        Op::History,
+        group_state(&[&anna, &boris], &anna, History::Shown),
+        &anna,
+    );
+    let (status, v) = groups(&s, &anna, json!({"op":"change","change":show})).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = groups(&s, &anna, json!({"op":"history","group":id})).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(v["messages"].as_array().unwrap().is_empty(), "{v}");
+}
+
+#[tokio::test]
+async fn a_group_holds_messages_for_a_phone_until_it_acknowledges_its_welcome() {
+    let s = server().await;
+    let anna = member(&s, "anna_holds").await;
+    let boris = member(&s, "boris_holds").await;
+    let carl = member(&s, "carl_holds").await;
+    capable(&s, &[&anna, &boris, &carl]).await;
+    let create = group_create(&anna, group_state(&[&anna, &boris], &anna, History::Hidden));
+    let id = create.hash().unwrap();
+    let (status, v) = groups(&s, &anna, json!({"op":"create","change":create})).await;
+    assert_eq!(status, 200, "{v}");
+    groups(&s, &boris, json!({"op":"ack","group":id})).await;
+    let add = group_next(
+        &create,
+        Op::Add,
+        group_state(&[&anna, &boris, &carl], &anna, History::Hidden),
+        &anna,
+    );
+    let head = add.hash().unwrap();
+    let (status, v) = groups(&s, &anna, json!({"op":"change","change":add})).await;
+    assert_eq!(status, 200, "{v}");
+    // A direct message reaches carl first, so that his inbox cursor is
+    // ahead of nothing that is held for him.
+    let (status, v) = send_message(&s, &anna.device, &carl.device.credential.account).await;
+    assert_eq!(status, 200, "{v}");
+    let direct = v["sequence"].as_i64().unwrap();
+    // boris, no administrator, writes many texts before carl's phone has
+    // acknowledged its welcome: far more than a phone would keep unopened.
+    let mut sent = Vec::new();
+    for n in 0..40u8 {
+        let (frame_id, ciphertext) = group_frame(
+            &id,
+            &head,
+            &roster_now(&s, &boris, &id).await,
+            &boris,
+            &[n; 600],
+        );
+        let (status, v) = groups(
+            &s,
+            &boris,
+            json!({"op":"send","group":id,"id":frame_id,"ciphertext":ciphertext}),
+        )
+        .await;
+        assert_eq!(status, 200, "{v}");
+        sent.push((frame_id, ciphertext, v["sequence"].as_i64().unwrap()));
+    }
+    // anna, who acknowledged long ago, has them; carl's inbox holds only
+    // the direct message, and reading past it loses nothing.
+    assert_eq!(
+        inbox(&s, &anna, 0).await["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        40
+    );
+    let page = inbox(&s, &carl, 0).await;
+    assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(page["cursor"].as_i64(), Some(direct));
+    assert!(inbox(&s, &carl, direct).await["messages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let kept: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM gr_messages WHERE ciphertext IS NOT NULL")
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+    assert_eq!(kept, 40, "a hidden history keeps what is held for a member");
+    // Before the acknowledgement there is nothing to ask for.
+    let (status, v) = groups(&s, &carl, json!({"op":"held","group":id})).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("group_unwelcomed"))
+    );
+    // He acknowledges. Nothing enters his inbox: the group reports how
+    // much is held, and he asks for it page by page, in the order and
+    // under the sequences the messages were sent with.
+    let (status, _) = groups(&s, &carl, json!({"op":"ack","group":id})).await;
+    assert_eq!(status, 200);
+    assert!(inbox(&s, &carl, direct).await["messages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let (_, v) = groups(&s, &carl, json!({"op":"list"})).await;
+    assert_eq!(v["groups"][0]["held"].as_i64(), Some(40));
+    let (mut after, mut read) = (0, Vec::new());
+    loop {
+        let (status, page) = groups(
+            &s,
+            &carl,
+            json!({"op":"held","group":id,"after":after,"limit":15}),
+        )
+        .await;
+        assert_eq!(status, 200, "{page}");
+        // A page asked for again, its answer lost, comes again the same.
+        let (_, again) = groups(
+            &s,
+            &carl,
+            json!({"op":"held","group":id,"after":after,"limit":15}),
+        )
+        .await;
+        assert_eq!(again, page);
+        let messages = page["messages"].as_array().unwrap().clone();
+        if messages.is_empty() {
+            assert_eq!(page["cursor"].as_i64(), Some(after));
+            break;
+        }
+        for m in &messages {
+            assert_eq!(m["sequence"].as_i64(), Some(sent[read.len()].2));
+            assert_eq!(m["group"], json!(id));
+            assert_eq!(m["sender"], json!(boris.device.credential.account));
+            read.push((m["id"].clone(), m["ciphertext"].clone()));
+        }
+        after = page["cursor"].as_i64().unwrap();
+    }
+    let expected: Vec<(Value, Value)> = sent
+        .iter()
+        .map(|(id, ciphertext, _)| (json!(id), json!(ciphertext)))
+        .collect();
+    assert_eq!(read, expected);
+    // Everything he said he has is gone from what is held; what comes now
+    // comes through the inbox, and what everybody has fetched goes from a
+    // hidden history.
+    let (_, v) = groups(&s, &carl, json!({"op":"list"})).await;
+    assert_eq!(v["groups"][0]["held"].as_i64(), Some(0));
+    let (_, v) = groups(&s, &carl, json!({"op":"held","group":id})).await;
+    assert!(v["messages"].as_array().unwrap().is_empty());
+    let last = sent.last().unwrap().2;
+    while !inbox(&s, &anna, 0).await["messages"]
+        .as_array()
+        .unwrap()
+        .is_empty()
+    {
+        let page = inbox(&s, &anna, 0).await;
+        let to = page["cursor"].as_i64().unwrap();
+        inbox(&s, &anna, to).await;
+        if to >= last {
+            break;
+        }
+    }
+    let kept: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM gr_messages WHERE ciphertext IS NOT NULL")
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+    assert_eq!(kept, 0);
+}
+
+#[tokio::test]
+async fn an_updated_server_holds_what_the_earlier_build_left_for_unwelcomed_phones() {
+    let s = server().await;
+    let anna = member(&s, "anna_upgrade").await;
+    let boris = member(&s, "boris_upgrade").await;
+    let carl = member(&s, "carl_upgrade").await;
+    capable(&s, &[&anna, &boris, &carl]).await;
+    let create = group_create(
+        &anna,
+        group_state(&[&anna, &boris, &carl], &anna, History::Hidden),
+    );
+    let id = create.hash().unwrap();
+    let (status, v) = groups(&s, &anna, json!({"op":"create","change":create})).await;
+    assert_eq!(status, 200, "{v}");
+    // boris acknowledged; carl has not.
+    groups(&s, &boris, json!({"op":"ack","group":id})).await;
+    let mut sent = Vec::new();
+    for text in [b"one", b"two", b"3!!"] {
+        let (status, v) = group_send(&s, &id, &id, &anna, text).await;
+        assert_eq!(status, 200, "{v}");
+        sent.push(v["id"].clone());
+    }
+    let (status, v) = send_message(&s, &anna.device, &carl.device.credential.account).await;
+    assert_eq!(status, 200, "{v}");
+    let direct = v["sequence"].as_i64().unwrap();
+    // The database as the build before holding left it: every reference in
+    // the inbox, no column to say otherwise.
+    sqlx::raw_sql("ALTER TABLE gr_inbox DROP COLUMN held")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    // The update, and a second start that must change nothing.
+    let (boris_d, carl_d, anna_d) = (boris.device, carl.device, anna.device);
+    let s = restarted(s, None).await;
+    let first = sqlx::query_as::<_, (String, bool)>(
+        "SELECT account,held FROM gr_inbox ORDER BY account,sequence",
+    )
+    .fetch_all(&s.db)
+    .await
+    .unwrap();
+    assert_eq!(first.len(), 6);
+    for (account, held) in &first {
+        assert_eq!(*held, *account == carl_d.credential.account, "{account}");
+    }
+    let s = restarted(s, None).await;
+    let again = sqlx::query_as::<_, (String, bool)>(
+        "SELECT account,held FROM gr_inbox ORDER BY account,sequence",
+    )
+    .fetch_all(&s.db)
+    .await
+    .unwrap();
+    assert_eq!(again, first);
+    let reopen = |device: Identity| async {
+        let session = open_session(&s, &device).await;
+        Member {
+            user: user("unused"),
+            device,
+            session,
+        }
+    };
+    let (boris, carl, _anna) = (
+        reopen(boris_d).await,
+        reopen(carl_d).await,
+        reopen(anna_d).await,
+    );
+    // The acknowledged phone reads its three; the other sees only the
+    // direct message and loses nothing by reading past it.
+    assert_eq!(
+        inbox(&s, &boris, 0).await["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let page = inbox(&s, &carl, 0).await;
+    assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(page["cursor"].as_i64(), Some(direct));
+    assert!(inbox(&s, &carl, direct).await["messages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    // After the acknowledgement they are his to ask for, all three, in order.
+    let (status, _) = groups(&s, &carl, json!({"op":"ack","group":id})).await;
+    assert_eq!(status, 200);
+    let (status, page) = groups(&s, &carl, json!({"op":"held","group":id})).await;
+    assert_eq!(status, 200, "{page}");
+    let ids: Vec<Value> = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].clone())
+        .collect();
+    assert_eq!(ids, sent);
+}
+
+#[tokio::test]
+async fn a_large_backlog_is_read_in_pages_and_only_once() {
+    let s = server().await;
+    let anna = member(&s, "anna_backlog").await;
+    let boris = member(&s, "boris_backlog").await;
+    capable(&s, &[&anna, &boris]).await;
+    let create = group_create(&anna, group_state(&[&anna, &boris], &anna, History::Hidden));
+    let id = create.hash().unwrap();
+    let (status, v) = groups(&s, &anna, json!({"op":"create","change":create})).await;
+    assert_eq!(status, 200, "{v}");
+    // 10000 messages held for boris, as a sender within its quota leaves them.
+    sqlx::query("INSERT INTO gr_messages SELECT 1000+n,$1,$2,$3,'m'||n,'d',1,'x' FROM generate_series(1,10000) n")
+        .bind(&id)
+        .bind(identity_of(&anna))
+        .bind(&anna.device.credential.account)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO gr_inbox(account,sequence,held) SELECT $1,1000+n,true FROM generate_series(1,10000) n")
+        .bind(&boris.device.credential.account)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    // The acknowledgement moves nothing: no sequence is spent and the
+    // inbox stays as it was.
+    let counter: i64 = sqlx::query_scalar("SELECT sequence FROM ss_meta WHERE id=1")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    let (status, _) = groups(&s, &boris, json!({"op":"ack","group":id})).await;
+    assert_eq!(status, 200);
+    let after_ack: i64 = sqlx::query_scalar("SELECT sequence FROM ss_meta WHERE id=1")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(after_ack, counter);
+    assert!(inbox(&s, &boris, 0).await["messages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    // Read a hundred at a time: every message once, in order.
+    let (mut after, mut expected) = (0, 1001);
+    loop {
+        let (status, page) = groups(
+            &s,
+            &boris,
+            json!({"op":"held","group":id,"after":after,"limit":100}),
+        )
+        .await;
+        assert_eq!(status, 200, "{page}");
+        let messages = page["messages"].as_array().unwrap();
+        if messages.is_empty() {
+            break;
+        }
+        assert_eq!(messages.len(), 100);
+        for m in messages {
+            assert_eq!(m["sequence"].as_i64(), Some(expected));
+            assert_eq!(m["id"], json!(format!("m{}", expected - 1000)));
+            expected += 1;
+        }
+        after = page["cursor"].as_i64().unwrap();
+    }
+    assert_eq!(expected, 11001);
+    let (left, kept): (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM gr_inbox WHERE account=$1),(SELECT count(*) FROM gr_messages WHERE ciphertext IS NOT NULL)")
+        .bind(&boris.device.credential.account)
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!((left, kept), (0, 0));
+}
+
+// Group calls (ADR-0038)
+// ---------------------------------------------------------------------------
+
+/// The relay of this server, at the address of `REALM`: the forwarder listens on its address
+/// and takes only what comes from it.
+const RELAY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(127, 0, 0, 3);
+
+/// A server that holds group calls, with the waiting times of `forwarder`,
+/// that looks every `sweep` for what ends a call unasked.
+async fn calling_server(
+    forwarder: paranoid_server::call_media::Timing,
+    sweep: std::time::Duration,
+) -> Server {
+    let usual = paranoid_server::identity_v3::Timing::default();
+    calling_server_with(forwarder, sweep, (usual.session, usual.call_session)).await
+}
+
+/// `calling_server` whose sessions last `session`, and where a phone stays
+/// in a call for `without` after its last session ended.
+async fn calling_server_with(
+    forwarder: paranoid_server::call_media::Timing,
+    sweep: std::time::Duration,
+    (session, without): (std::time::Duration, std::time::Duration),
+) -> Server {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let (db, _) = database().await;
+    paranoid_server::identity_v3::initialize(
+        &db,
+        REALM,
+        &"a".repeat(64),
+        &paranoid_key_protocol::network::DEVNET,
+    )
+    .await
+    .unwrap();
+    let directory =
+        std::env::temp_dir().join(format!("paranoid-call-secret-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.join("secret");
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    let secret = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    std::io::Write::write_all(&mut file, secret.as_bytes()).unwrap();
+    drop(file);
+    let turn = paranoid_server::self_service::TurnConfig::load(&path, RELAY, true).unwrap();
+    std::fs::remove_dir_all(&directory).unwrap();
+    let timing = paranoid_server::identity_v3::Timing {
+        registry_period: std::time::Duration::from_millis(200),
+        // Any free port: the tests run side by side.
+        forwarder_port: 0,
+        forwarder,
+        call_sweep: sweep,
+        session,
+        call_session: without,
+        ..Default::default()
+    };
+    let registry = Arc::new(FakeRegistry::default());
+    let router = paranoid_server::identity_v3::app_with_admission(
+        db.clone(),
+        Some(turn),
+        None,
+        registry.clone(),
+        timing,
+        None,
+    )
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Server {
+        url,
+        http: reqwest::Client::new(),
+        db,
+        registry,
+        task,
+    }
+}
+
+const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// The upload of a message that starts call `call`, ringing for a ring's
+/// time from now.
+async fn call_start(s: &Server, group: &str, head: &str, by: &Member, call: &str) -> Value {
+    let roster = roster_now(s, by, group).await;
+    let (id, ciphertext) = group_frame(group, head, &roster, by, b"call");
+    json!({"op":"send","group":group,"id":id,"ciphertext":ciphertext,"wake":"call",
+        "call":{"id":call,"ring_end_ms":unix_ms() + 45_000}})
+}
+
+/// The media side of a phone in a group call: a WebRTC peer behind the
+/// relay's address that keeps its connection alive until it is dropped.
+struct CallPhone {
+    connected: Arc<std::sync::atomic::AtomicBool>,
+    connection: u64,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Drop for CallPhone {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl CallPhone {
+    /// Join `call` with a real offer and run the connection.
+    async fn join(s: &Server, m: &Member, group: &str, call: &str) -> Result<Self, (u16, Value)> {
+        use str0m::media::{Direction, MediaKind};
+        let socket = std::net::UdpSocket::bind((RELAY, 0)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let own = socket.local_addr().unwrap();
+        let mut rtc = str0m::Rtc::builder()
+            .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
+            .clear_codecs()
+            .enable_opus(true, false)
+            .build(std::time::Instant::now());
+        rtc.add_local_candidate(str0m::Candidate::host(own, "udp").unwrap());
+        let mut change = rtc.sdp_api();
+        change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+        for _ in 0..paranoid_server::call_media::RECEIVE_LINES {
+            change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+        }
+        let (offer, pending) = change.apply().unwrap();
+        let (status, v) = groups(
+            s,
+            m,
+            json!({"op":"call_join","group":group,"call":call,"offer":offer.to_sdp_string()}),
+        )
+        .await;
+        if status != 200 {
+            return Err((status, v));
+        }
+        assert_eq!(v["call"], json!(call));
+        assert_eq!(
+            v["lines"].as_array().unwrap().len(),
+            paranoid_server::call_media::RECEIVE_LINES
+        );
+        let answer =
+            str0m::change::SdpAnswer::from_sdp_string(v["answer"].as_str().unwrap()).unwrap();
+        rtc.sdp_api().accept_answer(pending, answer).unwrap();
+        let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = connected.clone();
+        let task = tokio::spawn(async move {
+            let mut buffer = [0u8; 65_535];
+            loop {
+                loop {
+                    match rtc.poll_output().unwrap() {
+                        str0m::Output::Transmit(packet) => {
+                            let _ = socket.send_to(&packet.contents, packet.destination);
+                        }
+                        str0m::Output::Event(str0m::Event::Connected) => {
+                            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        str0m::Output::Event(_) => {}
+                        str0m::Output::Timeout(_) => break,
+                    }
+                }
+                while let Ok((length, source)) = socket.recv_from(&mut buffer) {
+                    let Ok(contents) = buffer[..length].try_into() else {
+                        continue;
+                    };
+                    let receive = str0m::net::Receive {
+                        proto: str0m::net::Protocol::Udp,
+                        source,
+                        destination: own,
+                        contents,
+                    };
+                    let input = str0m::Input::Receive(std::time::Instant::now(), receive);
+                    if rtc.accepts(&input) {
+                        rtc.handle_input(input).unwrap();
+                    }
+                }
+                rtc.handle_input(str0m::Input::Timeout(std::time::Instant::now()))
+                    .unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        Ok(Self {
+            connected,
+            connection: v["connection"].as_u64().unwrap(),
+            task,
+        })
+    }
+}
+
+/// The open call of `group` as the server shows it to `m`; null without one.
+async fn call_view(s: &Server, m: &Member, group: &str) -> Value {
+    let (status, v) = groups(s, m, json!({"op":"call_view","group":group})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["group"], json!(group));
+    v["call"].clone()
+}
+
+/// The accounts the server shows in the call of `group`, and whether each
+/// is connected, in the order of the accounts given.
+async fn in_call(s: &Server, asks: &Member, group: &str, of: &[&Member]) -> Vec<Option<bool>> {
+    let call = call_view(s, asks, group).await;
+    let none = Vec::new();
+    let shown = call["participants"].as_array().unwrap_or(&none);
+    of.iter()
+        .map(|m| {
+            shown
+                .iter()
+                .find(|p| p["account"] == json!(m.device.credential.account))
+                .map(|p| p["connected"].as_bool().unwrap())
+        })
+        .collect()
+}
+
+/// Ask until the call of `group` shows `of` as `expected`, or fail after
+/// ten seconds.
+async fn until_in_call(
+    s: &Server,
+    asks: &Member,
+    group: &str,
+    of: &[&Member],
+    expected: &[Option<bool>],
+) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let shown = in_call(s, asks, group, of).await;
+        if shown == expected {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "the call shows {shown:?}, not {expected:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// A group of `members` created by the first of them, all of whose apps
+/// take groups and group calls and have acknowledged their welcome.
+async fn calling_group(s: &Server, members: &[&Member]) -> Change {
+    capable(s, members).await;
+    let create = group_create(members[0], group_state(members, members[0], History::Shown));
+    let id = create.hash().unwrap();
+    let (status, v) = groups(s, members[0], json!({"op":"create","change":create})).await;
+    assert_eq!(status, 200, "{v}");
+    for m in members {
+        let (status, v) = groups(s, m, json!({"op":"call_capable"})).await;
+        assert_eq!((status, &v["call_capable"]), (200, &json!(true)), "{v}");
+        let (status, _) = groups(s, m, json!({"op":"ack","group":id})).await;
+        assert_eq!(status, 200);
+    }
+    create
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_call_opens_with_its_message_and_is_over_when_nobody_is_in_it() {
+    let s = calling_server(Default::default(), HOUR).await;
+    let health: Value = s
+        .http
+        .get(format!("{}/health", s.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["group_calls"], "group-call-v1");
+    let anna = member(&s, "anna_calls").await;
+    let boris = member(&s, "boris_calls").await;
+    let carl = member(&s, "carl_calls").await;
+    let dana = member(&s, "dana_calls").await;
+    let create = calling_group(&s, &[&anna, &boris, &carl]).await;
+    let id = create.hash().unwrap();
+    // carl's app takes groups and no group calls.
+    sqlx::query("DELETE FROM gr_call_clients WHERE account=$1")
+        .bind(&carl.device.credential.account)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(call_view(&s, &boris, &id).await, Value::Null);
+    let (status, v) = groups(&s, &dana, json!({"op":"call_view","group":id})).await;
+    assert_eq!((status, v["error"].as_str()), (404, Some("group_unknown")));
+
+    // What starts a call says so whole: the wake of a call and the call.
+    let call = uuid::Uuid::new_v4().to_string();
+    let start = call_start(&s, &id, &id, &anna, &call).await;
+    for (field, value) in [
+        ("wake", json!("message")),
+        ("call", json!({"id":"1","ring_end_ms":unix_ms() + 45_000})),
+        ("call", json!({"id":call})),
+    ] {
+        let mut other = start.clone();
+        other[field] = value;
+        let (status, v) = groups(&s, &anna, other).await;
+        assert_eq!(status, 400, "{field}: {v}");
+    }
+    // A ring that has ended, or ends later than a ring lasts, starts nothing.
+    for ring_end in [unix_ms() - 6_000, unix_ms() + 51_000] {
+        let mut other = call_start(&s, &id, &id, &anna, &call).await;
+        other["call"]["ring_end_ms"] = json!(ring_end);
+        let (status, v) = groups(&s, &anna, other).await;
+        assert_eq!((status, v["error"].as_str()), (409, Some("call_expired")));
+    }
+    assert_eq!(call_view(&s, &boris, &id).await, Value::Null);
+    let (status, v) = groups(&s, &anna, start.clone()).await;
+    assert_eq!(status, 200, "{v}");
+    let sequence = v["sequence"].as_i64().unwrap();
+    let shown = call_view(&s, &boris, &id).await;
+    assert_eq!(shown["id"], json!(call));
+    assert_eq!(shown["starter"], json!(identity_of(&anna)));
+    assert_eq!(shown["ring_end_ms"], start["call"]["ring_end_ms"]);
+    assert_eq!(shown["participants"], json!([]));
+    assert_eq!(
+        (&shown["connection"], &shown["lines"]),
+        (&json!(null), &json!(null))
+    );
+    // The message went to the phone that takes group calls and to no other.
+    let got = |page: Value| page["messages"].as_array().unwrap().len();
+    assert_eq!(got(inbox(&s, &boris, 0).await), 1);
+    assert_eq!(got(inbox(&s, &carl, 0).await), 0);
+    let first_page = inbox(&s, &boris, 0).await;
+    // Nor does the group's history hand it to a phone that cannot read it.
+    for (m, shown) in [(&boris, 1), (&carl, 0)] {
+        let (status, v) = groups(&s, m, json!({"op":"history","group":id})).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(got(v), shown);
+    }
+    assert_eq!(
+        first_page["messages"][0]["sequence"].as_i64(),
+        Some(sequence)
+    );
+    // An exact retry is the first acceptance; a group has one call at a time.
+    let (status, v) = groups(&s, &anna, start.clone()).await;
+    assert_eq!((status, v["sequence"].as_i64()), (200, Some(sequence)));
+    // The same message saying something else of its call is no retry.
+    let mut plain = start.clone();
+    plain.as_object_mut().unwrap().remove("call");
+    plain["wake"] = json!("message");
+    let mut renamed = start.clone();
+    renamed["call"]["id"] = json!(uuid::Uuid::new_v4().to_string());
+    let mut longer = start.clone();
+    longer["call"]["ring_end_ms"] = json!(start["call"]["ring_end_ms"].as_i64().unwrap() + 1);
+    for other in [plain, renamed, longer] {
+        let (status, v) = groups(&s, &anna, other).await;
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (409, Some("idempotency_conflict")),
+            "{v}"
+        );
+    }
+    // Nor does a message that was accepted as an ordinary one start a
+    // call when it is sent again.
+    let roster = roster_now(&s, &anna, &id).await;
+    let (text_id, text) = group_frame(&id, &id, &roster, &anna, b"text");
+    let ordinary = json!({"op":"send","group":id,"id":text_id,"ciphertext":text});
+    let (status, v) = groups(&s, &anna, ordinary.clone()).await;
+    assert_eq!(status, 200, "{v}");
+    let mut calling = ordinary.clone();
+    calling["wake"] = json!("call");
+    calling["call"] =
+        json!({"id":uuid::Uuid::new_v4().to_string(),"ring_end_ms":unix_ms() + 45_000});
+    let (status, v) = groups(&s, &anna, calling).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("idempotency_conflict"))
+    );
+    let (status, _) = groups(&s, &anna, ordinary).await;
+    assert_eq!(status, 200);
+    let second = uuid::Uuid::new_v4().to_string();
+    let other = call_start(&s, &id, &id, &boris, &second).await;
+    let (status, v) = groups(&s, &boris, other).await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("call_open")));
+    let calls: i64 = sqlx::query_scalar("SELECT count(*) FROM gr_calls")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(calls, 1);
+
+    // Only a member whose phone knows the group joins, and only this call.
+    let refused = |joined: Result<CallPhone, (u16, Value)>| {
+        let (status, v) = joined.err().unwrap();
+        (status, v["error"].as_str().unwrap().to_owned())
+    };
+    assert_eq!(
+        refused(CallPhone::join(&s, &dana, &id, &call).await),
+        (404, "group_unknown".to_owned())
+    );
+    assert_eq!(
+        refused(CallPhone::join(&s, &boris, &id, &second).await),
+        (404, "call_unknown".to_owned())
+    );
+    let (status, v) = groups(
+        &s,
+        &boris,
+        json!({"op":"call_join","group":id,"call":call,"offer":"v=0"}),
+    )
+    .await;
+    assert_eq!(status, 400, "{v}");
+    let anna_phone = CallPhone::join(&s, &anna, &id, &call).await.unwrap();
+    let boris_phone = CallPhone::join(&s, &boris, &id, &call).await.unwrap();
+    until_in_call(
+        &s,
+        &carl,
+        &id,
+        &[&anna, &boris, &carl],
+        &[Some(true), Some(true), None],
+    )
+    .await;
+    assert!(anna_phone
+        .connected
+        .load(std::sync::atomic::Ordering::SeqCst));
+    // A phone in the call is told its lines and whose sound each carries.
+    let shown = call_view(&s, &boris, &id).await;
+    assert_eq!(shown["connection"], json!(boris_phone.connection));
+    let lines = shown["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), paranoid_server::call_media::RECEIVE_LINES);
+    let carried: Vec<&Value> = lines.iter().filter(|l| !l["account"].is_null()).collect();
+    assert_eq!(carried.len(), 1);
+    assert_eq!(carried[0]["account"], json!(anna.device.credential.account));
+    // Nobody ends a call that somebody is connected to, and only its
+    // starter ends it at all.
+    let end = json!({"op":"call_end","group":id,"call":call});
+    let (status, v) = groups(&s, &anna, end.clone()).await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("call_active")));
+    let (status, v) = groups(&s, &boris, end.clone()).await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("call_refused")));
+
+    // A leave names its connection and closes no other.
+    let leave =
+        |connection: u64| json!({"op":"call_leave","group":id,"call":call,"connection":connection});
+    let (status, v) = groups(&s, &boris, leave(anna_phone.connection)).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        in_call(&s, &carl, &id, &[&anna, &boris]).await,
+        [Some(true), Some(true)]
+    );
+    let (status, v) = groups(&s, &boris, leave(boris_phone.connection)).await;
+    assert_eq!((status, &v["left"]), (200, &json!(true)), "{v}");
+    assert_eq!(
+        in_call(&s, &carl, &id, &[&anna, &boris]).await,
+        [Some(true), None]
+    );
+    // The call is over with its last participant, and stays over.
+    let (status, _) = groups(&s, &anna, leave(anna_phone.connection)).await;
+    assert_eq!(status, 200);
+    assert_eq!(call_view(&s, &carl, &id).await, Value::Null);
+    assert_eq!(
+        refused(CallPhone::join(&s, &boris, &id, &call).await),
+        (409, "call_ended".to_owned())
+    );
+    let (status, v) = groups(&s, &anna, end).await;
+    assert_eq!((status, &v["ended"]), (200, &json!(true)), "{v}");
+    let (status, v) = groups(&s, &anna, start).await;
+    assert_eq!((status, v["sequence"].as_i64()), (200, Some(sequence)));
+    assert_eq!(call_view(&s, &carl, &id).await, Value::Null);
+    // The group can hold its next call, under another ID.
+    let reused = call_start(&s, &id, &id, &boris, &call).await;
+    let (status, v) = groups(&s, &boris, reused).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("idempotency_conflict"))
+    );
+    let next = call_start(&s, &id, &id, &boris, &second).await;
+    let (status, v) = groups(&s, &boris, next).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(call_view(&s, &carl, &id).await["id"], json!(second));
+
+    // A call that lasts too long is ended for everyone in it.
+    let _again = CallPhone::join(&s, &anna, &id, &second).await.unwrap();
+    until_in_call(&s, &carl, &id, &[&anna], &[Some(true)]).await;
+    sqlx::query("UPDATE gr_calls SET opened=opened-12*3600*1000-1 WHERE call_id=$1")
+        .bind(&second)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(call_view(&s, &carl, &id).await, Value::Null);
+    assert_eq!(
+        refused(CallPhone::join(&s, &anna, &id, &second).await),
+        (409, "call_ended".to_owned())
+    );
+
+    // The ID of a call stays the call's when the server no longer keeps
+    // its row: the message that started it names it.
+    let gone = sqlx::query("DELETE FROM gr_calls WHERE call_id=$1")
+        .bind(&second)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(gone.rows_affected(), 1);
+    let (status, v) = groups(&s, &anna, call_start(&s, &id, &id, &anna, &second).await).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("idempotency_conflict"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_call_nobody_is_in_ends_with_its_ring_or_by_its_starter() {
+    // A phone that joins and never connects is dropped after half a second.
+    let short = paranoid_server::call_media::Timing {
+        connect: std::time::Duration::from_millis(500),
+        ..Default::default()
+    };
+    let s = calling_server(short, HOUR).await;
+    let anna = member(&s, "anna_rings").await;
+    let boris = member(&s, "boris_rings").await;
+    let create = calling_group(&s, &[&anna, &boris]).await;
+    let id = create.hash().unwrap();
+    let stored = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM gr_messages")
+            .fetch_one(&s.db)
+            .await
+            .unwrap()
+    };
+
+    // Nobody joined before the ring ended, by the server's clock and the
+    // tolerance of a call.
+    let first = uuid::Uuid::new_v4().to_string();
+    let (status, v) = groups(&s, &anna, call_start(&s, &id, &id, &anna, &first).await).await;
+    assert_eq!(status, 200, "{v}");
+    sqlx::query("UPDATE gr_calls SET ring_end=$1 WHERE call_id=$2")
+        .bind(unix_ms() - 4_000)
+        .bind(&first)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(call_view(&s, &boris, &id).await["id"], json!(first));
+    sqlx::query("UPDATE gr_calls SET ring_end=$1 WHERE call_id=$2")
+        .bind(unix_ms() - 5_001)
+        .bind(&first)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(call_view(&s, &boris, &id).await, Value::Null);
+
+    // The starter ends a call nobody is connected to; nobody else does.
+    let second = uuid::Uuid::new_v4().to_string();
+    let (status, v) = groups(&s, &anna, call_start(&s, &id, &id, &anna, &second).await).await;
+    assert_eq!(status, 200, "{v}");
+    let end = json!({"op":"call_end","group":id,"call":second});
+    let (status, v) = groups(&s, &boris, end.clone()).await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("call_refused")));
+    assert_eq!(call_view(&s, &boris, &id).await["id"], json!(second));
+    let (status, v) = groups(&s, &anna, end).await;
+    assert_eq!((status, &v["ended"]), (200, &json!(true)), "{v}");
+    assert_eq!(call_view(&s, &boris, &id).await, Value::Null);
+
+    // A cancel that comes before the start: the start is refused and
+    // nothing of it is stored.
+    let third = uuid::Uuid::new_v4().to_string();
+    let before = stored().await;
+    let (status, v) = groups(&s, &anna, json!({"op":"call_end","group":id,"call":third})).await;
+    assert_eq!((status, &v["ended"]), (200, &json!(true)), "{v}");
+    let (status, v) = groups(&s, &anna, call_start(&s, &id, &id, &anna, &third).await).await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("call_cancelled")));
+    assert_eq!(stored().await, before);
+    assert_eq!(call_view(&s, &boris, &id).await, Value::Null);
+
+    // A phone that joins and never connects does not make the call one
+    // that somebody was connected to: the forwarder gives the phone up,
+    // and the call rings on and takes the next phone.
+    let fourth = uuid::Uuid::new_v4().to_string();
+    let (status, v) = groups(&s, &anna, call_start(&s, &id, &id, &anna, &fourth).await).await;
+    assert_eq!(status, 200, "{v}");
+    let offer = || {
+        use str0m::media::{Direction, MediaKind};
+        let mut rtc = str0m::Rtc::builder()
+            .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
+            .clear_codecs()
+            .enable_opus(true, false)
+            .build(std::time::Instant::now());
+        let mut change = rtc.sdp_api();
+        change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+        for _ in 0..paranoid_server::call_media::RECEIVE_LINES {
+            change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+        }
+        change.apply().unwrap().0.to_sdp_string()
+    };
+    let join = json!({"op":"call_join","group":id,"call":fourth,"offer":offer()});
+    let (status, v) = groups(&s, &anna, join.clone()).await;
+    assert_eq!(status, 200, "{v}");
+    let wait = std::time::Instant::now();
+    while in_call(&s, &boris, &id, &[&anna]).await != [None] {
+        assert!(wait.elapsed() < std::time::Duration::from_secs(10));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(call_view(&s, &boris, &id).await["id"], json!(fourth));
+    // With the ring's end such a call is over, also while a phone is
+    // still on its way into it.
+    let (status, v) = groups(&s, &anna, join.clone()).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(in_call(&s, &boris, &id, &[&anna]).await, [Some(false)]);
+    sqlx::query("UPDATE gr_calls SET ring_end=$1 WHERE call_id=$2")
+        .bind(unix_ms() - 5_001)
+        .bind(&fourth)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(call_view(&s, &boris, &id).await, Value::Null);
+    let (status, v) = groups(&s, &anna, join).await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("call_ended")));
+
+    // What counts is when the first phone connected: in time, the call
+    // goes on long after its ring and the tolerance. (The forwarder ends
+    // a call whose first phone connects later: its own tests show it.)
+    let fifth = uuid::Uuid::new_v4().to_string();
+    let (status, v) = groups(&s, &boris, call_start(&s, &id, &id, &boris, &fifth).await).await;
+    assert_eq!(status, 200, "{v}");
+    let phone = CallPhone::join(&s, &boris, &id, &fifth).await.unwrap();
+    until_in_call(&s, &anna, &id, &[&boris], &[Some(true)]).await;
+    sqlx::query("UPDATE gr_calls SET ring_end=$1 WHERE call_id=$2")
+        .bind(unix_ms() - 600_000)
+        .bind(&fifth)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(call_view(&s, &anna, &id).await["id"], json!(fifth));
+    let leave = json!({"op":"call_leave","group":id,"call":fifth,"connection":phone.connection});
+    assert_eq!(groups(&s, &boris, leave).await.0, 200);
+    assert_eq!(call_view(&s, &anna, &id).await, Value::Null);
+
+    // A member starts only so many calls in an hour, cancelled ones
+    // counted.
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM gr_calls WHERE starter=$1")
+        .bind(identity_of(&anna))
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(rows, 4);
+    for _ in rows..20 {
+        let call = uuid::Uuid::new_v4().to_string();
+        let (status, v) = groups(&s, &anna, call_start(&s, &id, &id, &anna, &call).await).await;
+        assert_eq!(status, 200, "{v}");
+        let (status, _) = groups(&s, &anna, json!({"op":"call_end","group":id,"call":call})).await;
+        assert_eq!(status, 200);
+    }
+    let call = uuid::Uuid::new_v4().to_string();
+    let before = stored().await;
+    let (status, v) = groups(&s, &anna, call_start(&s, &id, &id, &anna, &call).await).await;
+    assert_eq!((status, v["error"].as_str()), (429, Some("call_rate")));
+    let (status, v) = groups(&s, &anna, json!({"op":"call_end","group":id,"call":call})).await;
+    assert_eq!((status, v["error"].as_str()), (429, Some("call_rate")));
+    assert_eq!(stored().await, before);
+    // The limit is the member's, not the group's.
+    let (status, v) = groups(&s, &boris, call_start(&s, &id, &id, &boris, &call).await).await;
+    assert_eq!(status, 200, "{v}");
+    // A leave that ends the call says so before it is answered: nothing
+    // waits for the next look, also not a restart.
+    let phone = CallPhone::join(&s, &boris, &id, &call).await.unwrap();
+    until_in_call(&s, &anna, &id, &[&boris], &[Some(true)]).await;
+    let leave = json!({"op":"call_leave","group":id,"call":call,"connection":phone.connection});
+    let (status, v) = groups(&s, &boris, leave).await;
+    assert_eq!(status, 200, "{v}");
+    let state: String = sqlx::query_scalar("SELECT state FROM gr_calls WHERE call_id=$1")
+        .bind(&call)
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(state, "ended");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_member_is_out_of_the_call_when_the_request_was_given_up() {
+    // Nothing here waits for the server's next look at its calls.
+    let s = calling_server(Default::default(), HOUR).await;
+    let anna = member(&s, "anna_gives_up").await;
+    let boris = member(&s, "boris_gives_up").await;
+    let carl = member(&s, "carl_gives_up").await;
+    let all = [&anna, &boris, &carl];
+    let create = calling_group(&s, &all).await;
+    let id = create.hash().unwrap();
+    let call = uuid::Uuid::new_v4().to_string();
+    let (status, v) = groups(&s, &anna, call_start(&s, &id, &id, &anna, &call).await).await;
+    assert_eq!(status, 200, "{v}");
+    let mut phones = Vec::new();
+    for m in all {
+        phones.push(CallPhone::join(&s, m, &id, &call).await.unwrap());
+    }
+    until_in_call(&s, &anna, &id, &all, &[Some(true); 3]).await;
+
+    // The commit of a removal waits for a lock this test holds.
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_hold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(756); RETURN NULL; END $$; \
+         CREATE CONSTRAINT TRIGGER test_hold AFTER DELETE ON gr_members DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_hold()",
+    )
+    .execute(&s.db)
+    .await
+    .unwrap();
+    let mut holder = s.db.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock(756)")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let remove = group_next(
+        &create,
+        Op::Remove,
+        group_state(&[&anna, &boris], &anna, History::Shown),
+        &anna,
+    );
+    // The server gives the request up while its commit waits.
+    let (status, v) = groups(&s, &anna, json!({"op":"change","change":remove})).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (408, Some("request_timeout"))
+    );
+    let waits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted",
+    )
+    .fetch_one(&s.db)
+    .await
+    .unwrap();
+    assert_eq!(waits, 1, "the commit was not what waited");
+    sqlx::query("SELECT pg_advisory_unlock(756)")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    // The change is stored, and the member is out of the call with it:
+    // no retry and no periodic look does that.
+    until_in_call(&s, &anna, &id, &all, &[Some(true), Some(true), None]).await;
+    let members: i64 = sqlx::query_scalar("SELECT count(*) FROM gr_members WHERE group_id=$1")
+        .bind(&id)
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(members, 2);
+    drop(phones);
+}
+
+/// A call group (ADR-0046) of `members` that the first of them creates.
+fn call_group_create(members: &[&Member]) -> Change {
+    let state = GroupState {
+        call: true,
+        ..group_state(members, members[0], History::Hidden)
+    };
+    Change::sign(
+        Op::Create,
+        "",
+        "",
+        &format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        ),
+        state,
+        &identity_of(members[0]),
+        &members[0].device.auth_secret,
+        Some(json!({})),
+    )
+    .unwrap()
+}
+
+/// Every app of `members` takes groups, group calls and call groups.
+async fn call_group_capable(s: &Server, members: &[&Member]) {
+    capable(s, members).await;
+    for m in members {
+        let (status, v) = groups(s, m, json!({"op":"call_capable"})).await;
+        assert_eq!(status, 200, "{v}");
+        let (status, v) = groups(s, m, json!({"op":"call_group_capable"})).await;
+        assert_eq!(
+            (status, &v["call_group_capable"]),
+            (200, &json!(true)),
+            "{v}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_group_holds_one_call_and_goes_with_it() {
+    let s = calling_server(Default::default(), HOUR).await;
+    let health: Value = s
+        .http
+        .get(format!("{}/health", s.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["call_groups"], "call-group-v1");
+    let anna = member(&s, "anna_callgroup").await;
+    let boris = member(&s, "boris_callgroup").await;
+    let carl = member(&s, "carl_callgroup").await;
+    let dana = member(&s, "dana_callgroup").await;
+    let all = [&anna, &boris, &carl];
+    // Nobody is made a member of a call group before their app says it
+    // takes call groups.
+    capable(&s, &all).await;
+    for m in all {
+        let (status, _) = groups(&s, m, json!({"op":"call_capable"})).await;
+        assert_eq!(status, 200);
+    }
+    let create = call_group_create(&all);
+    let id = create.hash().unwrap();
+    let (status, v) = groups(&s, &anna, json!({"op":"create","change":create})).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("member_unsupported"))
+    );
+    call_group_capable(&s, &all).await;
+    // A state that is not a call group's is no change at all.
+    let mut shown = serde_json::to_value(&create).unwrap();
+    shown["state"]["history"] = json!("shown");
+    let (status, v) = groups(&s, &anna, json!({"op":"create","change":shown})).await;
+    assert_eq!(status, 400, "{v}");
+    let (status, v) = groups(&s, &anna, json!({"op":"create","change":create})).await;
+    assert_eq!((status, &v["group"]), (200, &json!(id)), "{v}");
+    for m in [&boris, &carl] {
+        let (status, _) = groups(&s, m, json!({"op":"ack","group":id})).await;
+        assert_eq!(status, 200);
+    }
+
+    // It takes nothing but the message that starts its call, and no change
+    // but adding, removing and leaving.
+    let (status, v) = group_send(&s, &id, &id, &anna, b"text").await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("call_group_refused"))
+    );
+    let hand = group_next(
+        &create,
+        Op::HandOver,
+        GroupState {
+            call: true,
+            ..group_state(&all, &boris, History::Hidden)
+        },
+        &anna,
+    );
+    let (status, v) = groups(&s, &anna, json!({"op":"change","change":hand})).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("group_change_refused"))
+    );
+    // Only its administrator cancels a call that has not started.
+    let early = json!({"op":"call_end","group":id,"call":uuid::Uuid::new_v4().to_string()});
+    let (status, v) = groups(&s, &boris, early).await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("call_refused")));
+    // Only its administrator, whose creation counted as the start, starts
+    // its call.
+    let call = uuid::Uuid::new_v4().to_string();
+    let (status, v) = groups(&s, &boris, call_start(&s, &id, &id, &boris, &call).await).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("call_group_refused"))
+    );
+    let (status, v) = groups(&s, &anna, call_start(&s, &id, &id, &anna, &call).await).await;
+    assert_eq!(status, 200, "{v}");
+    let records: i64 = sqlx::query_scalar("SELECT records FROM gr_meta WHERE id=1")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    call_group_capable(&s, &[&dana]).await;
+    let add = group_next(
+        &create,
+        Op::Add,
+        GroupState {
+            call: true,
+            ..group_state(&[&anna, &boris, &carl, &dana], &anna, History::Hidden)
+        },
+        &anna,
+    );
+    // Nobody is added while the administrator is not in the call.
+    let (status, v) = groups(&s, &anna, json!({"op":"change","change":add})).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("group_change_refused"))
+    );
+    let anna_phone = CallPhone::join(&s, &anna, &id, &call).await.unwrap();
+    let boris_phone = CallPhone::join(&s, &boris, &id, &call).await.unwrap();
+    until_in_call(&s, &carl, &id, &[&anna, &boris], &[Some(true), Some(true)]).await;
+    // dana is added while anna is in it; the call group still takes no
+    // second call.
+    let (status, v) = groups(&s, &anna, json!({"op":"change","change":add})).await;
+    assert_eq!(status, 200, "{v}");
+    let head = add.hash().unwrap();
+    let second = call_start(&s, &id, &head, &anna, &uuid::Uuid::new_v4().to_string()).await;
+    let (status, v) = groups(&s, &anna, second).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("call_group_refused"))
+    );
+    // Nor is another call cancelled in it.
+    let other = json!({"op":"call_end","group":id,"call":uuid::Uuid::new_v4().to_string()});
+    let (status, v) = groups(&s, &anna, other).await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("call_refused")));
+    // A phone whose app does not take call groups is not told of one.
+    let listed = |v: &Value| v["groups"].as_array().unwrap().len();
+    let (status, v) = groups(&s, &carl, json!({"op":"list"})).await;
+    assert_eq!((status, listed(&v)), (200, 1), "{v}");
+    sqlx::query("DELETE FROM gr_call_group_clients WHERE account=$1")
+        .bind(&carl.device.credential.account)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (status, v) = groups(&s, &carl, json!({"op":"list"})).await;
+    assert_eq!((status, listed(&v)), (200, 0), "{v}");
+    call_group_capable(&s, &[&carl]).await;
+
+    // When its call is over, the group is gone with everything it held.
+    for (m, phone) in [(&anna, &anna_phone), (&boris, &boris_phone)] {
+        let leave = json!({"op":"call_leave","group":id,"call":call,"connection":phone.connection});
+        let (status, v) = groups(&s, m, leave).await;
+        assert_eq!(status, 200, "{v}");
+    }
+    let (status, v) = groups(&s, &carl, json!({"op":"get","group":id})).await;
+    assert_eq!((status, v["error"].as_str()), (404, Some("group_unknown")));
+    let (status, v) = groups(&s, &carl, json!({"op":"list"})).await;
+    assert_eq!((status, &v["groups"]), (200, &json!([])), "{v}");
+    let left: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM gr_changes WHERE group_id=$1)+(SELECT count(*) FROM gr_members WHERE group_id=$1)+(SELECT count(*) FROM gr_welcomed WHERE group_id=$1)+(SELECT count(*) FROM gr_messages WHERE group_id=$1)+(SELECT count(*) FROM gr_calls WHERE group_id=$1)",
+    )
+    .bind(&id)
+    .fetch_one(&s.db)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+    let after: i64 = sqlx::query_scalar("SELECT records FROM gr_meta WHERE id=1")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(after, records - 1);
+
+    // One in which no call opened goes two minutes after it was created.
+    let waiting = call_group_create(&[&anna, &boris]);
+    let waiting_id = waiting.hash().unwrap();
+    let (status, v) = groups(&s, &anna, json!({"op":"create","change":waiting})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(call_view(&s, &boris, &waiting_id).await, Value::Null);
+    sqlx::query("UPDATE gr_groups SET created=created-121 WHERE id=$1")
+        .bind(&waiting_id)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let late = call_start(
+        &s,
+        &waiting_id,
+        &waiting_id,
+        &anna,
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .await;
+    let (status, v) = groups(&s, &anna, late).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (404, Some("group_unknown")),
+        "{v}"
+    );
+    let (status, v) = groups(&s, &boris, json!({"op":"call_view","group":waiting_id})).await;
+    assert_eq!((status, v["error"].as_str()), (404, Some("group_unknown")));
+    let (status, v) = groups(&s, &boris, json!({"op":"list"})).await;
+    assert_eq!((status, &v["groups"]), (200, &json!([])), "{v}");
+    // Neither is made again by a late retry of its creation.
+    for (change, group) in [(&create, &id), (&waiting, &waiting_id)] {
+        let (status, v) = groups(&s, &anna, json!({"op":"create","change":change})).await;
+        assert_eq!((status, v["error"].as_str()), (404, Some("group_unknown")));
+        let (status, _) = groups(&s, &anna, json!({"op":"get","group":group})).await;
+        assert_eq!(status, 404);
+    }
+
+    // An account is in at most four call groups at once, and they do not
+    // count toward its other groups.
+    for _ in 0..4 {
+        let (status, v) = groups(
+            &s,
+            &anna,
+            json!({"op":"create","change":call_group_create(&[&anna, &boris])}),
+        )
+        .await;
+        assert_eq!(status, 200, "{v}");
+    }
+    let (status, v) = groups(
+        &s,
+        &anna,
+        json!({"op":"create","change":call_group_create(&[&anna, &carl])}),
+    )
+    .await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("group_limit")));
+    let (status, v) = groups(
+        &s,
+        &carl,
+        json!({"op":"create","change":call_group_create(&[&carl, &boris])}),
+    )
+    .await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("group_limit")));
+    let plain = group_create(&anna, group_state(&[&anna, &boris], &anna, History::Hidden));
+    let (status, v) = groups(&s, &anna, json!({"op":"create","change":plain})).await;
+    assert_eq!(status, 200, "{v}");
+    // Creating one counts as starting a group call.
+    for _ in 0..20 {
+        sqlx::query("INSERT INTO gr_call_group_starts VALUES($1,$2,$3)")
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(identity_of(&dana))
+            .bind(unix_ms())
+            .execute(&s.db)
+            .await
+            .unwrap();
+    }
+    let (status, v) = groups(
+        &s,
+        &dana,
+        json!({"op":"create","change":call_group_create(&[&dana, &carl])}),
+    )
+    .await;
+    assert_eq!((status, v["error"].as_str()), (429, Some("call_rate")));
+    let ordinary = group_create(&dana, group_state(&[&dana, &carl], &dana, History::Shown));
+    let ordinary_id = ordinary.hash().unwrap();
+    let (status, v) = groups(&s, &dana, json!({"op":"create","change":ordinary})).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, _) = groups(&s, &dana, json!({"op":"call_capable"})).await;
+    assert_eq!(status, 200);
+    let (status, v) = groups(
+        &s,
+        &dana,
+        call_start(
+            &s,
+            &ordinary_id,
+            &ordinary_id,
+            &dana,
+            &uuid::Uuid::new_v4().to_string(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!((status, v["error"].as_str()), (429, Some("call_rate")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_call_closes_for_a_phone_the_server_stops_serving() {
+    // Nothing here waits for the server's next look at its calls.
+    let s = calling_server(Default::default(), HOUR).await;
+    let anna = member(&s, "anna_holds").await;
+    let boris = member(&s, "boris_holds").await;
+    let carl = member(&s, "carl_holds").await;
+    let dana = member(&s, "dana_holds").await;
+    let all = [&anna, &boris, &carl, &dana];
+    let create = calling_group(&s, &all).await;
+    let id = create.hash().unwrap();
+    let call = uuid::Uuid::new_v4().to_string();
+    let (status, v) = groups(&s, &anna, call_start(&s, &id, &id, &anna, &call).await).await;
+    assert_eq!(status, 200, "{v}");
+    let mut phones = Vec::new();
+    for m in all {
+        phones.push(CallPhone::join(&s, m, &id, &call).await.unwrap());
+    }
+    until_in_call(&s, &anna, &id, &all, &[Some(true); 4]).await;
+
+    // A member removed from the group is out of its call with the change:
+    // nothing is waited for.
+    let remove = group_next(
+        &create,
+        Op::Remove,
+        group_state(&[&anna, &boris, &dana], &anna, History::Shown),
+        &anna,
+    );
+    let (status, v) = groups(&s, &anna, json!({"op":"change","change":remove})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        in_call(&s, &anna, &id, &all).await,
+        [Some(true), Some(true), None, Some(true)]
+    );
+    let (status, v) = CallPhone::join(&s, &carl, &id, &call).await.err().unwrap();
+    assert_eq!((status, v["error"].as_str()), (404, Some("group_unknown")));
+
+    // A nickname that moves to a new phone: the connection of the old one
+    // closes before the move is answered.
+    let (device, _) = card_device();
+    let (status, v) = self::call(&s, &boris.user, &device, Purpose::Replace, "1", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        in_call(&s, &anna, &id, &all).await,
+        [Some(true), None, None, Some(true)]
+    );
+
+    assert_eq!(call_view(&s, &anna, &id).await["id"], json!(call));
+    drop(phones);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_at_the_calls_closes_what_no_request_closed() {
+    let s = calling_server(Default::default(), std::time::Duration::from_millis(200)).await;
+    let anna = member(&s, "anna_looks").await;
+    let boris = member(&s, "boris_looks").await;
+    let create = calling_group(&s, &[&anna, &boris]).await;
+    let id = create.hash().unwrap();
+    let call = uuid::Uuid::new_v4().to_string();
+    let (status, v) = groups(&s, &anna, call_start(&s, &id, &id, &anna, &call).await).await;
+    assert_eq!(status, 200, "{v}");
+    let _anna_phone = CallPhone::join(&s, &anna, &id, &call).await.unwrap();
+    let _boris_phone = CallPhone::join(&s, &boris, &id, &call).await.unwrap();
+    until_in_call(&s, &anna, &id, &[&anna, &boris], &[Some(true); 2]).await;
+    // A member banned from the command line, which reaches no running
+    // server: the next look at the calls closes its connection.
+    assert!(paranoid_server::reports::ban(&s.db, "boris_looks")
+        .await
+        .unwrap());
+    until_in_call(&s, &anna, &id, &[&anna, &boris], &[Some(true), None]).await;
+    // A call that is over by its row is over in the forwarder, whoever is
+    // in it and whether or not anybody asks.
+    sqlx::query("UPDATE gr_calls SET state='ended',ended=$2 WHERE call_id=$1")
+        .bind(&call)
+        .bind(unix_ms())
+        .execute(&s.db)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let reopened = sqlx::query("UPDATE gr_calls SET state='open',ended=NULL WHERE call_id=$1")
+        .bind(&call)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(reopened.rows_affected(), 1);
+    assert_eq!(call_view(&s, &anna, &id).await, Value::Null);
+    // The row of a call is forgotten a day after the call was over,
+    // however long ago it began.
+    let rows = || async {
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM gr_calls")
+            .fetch_one(&s.db)
+            .await
+            .unwrap()
+    };
+    sqlx::query("UPDATE gr_calls SET opened=opened-48*3600*1000,ended=$1")
+        .bind(unix_ms() - 24 * 3600 * 1000 + 60_000)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(rows().await, 1);
+    sqlx::query("UPDATE gr_calls SET ended=$1")
+        .bind(unix_ms() - 24 * 3600 * 1000 - 1)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(rows().await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_stays_in_a_group_call_only_while_it_holds_a_session() {
+    // Sessions of five seconds; a phone without one is given a moment and
+    // then closed out at the next look.
+    let second = std::time::Duration::from_secs(1);
+    let s = calling_server_with(Default::default(), second / 5, (5 * second, second / 2)).await;
+    let mut anna = member(&s, "anna_stays").await;
+    let mut boris = member(&s, "boris_stays").await;
+    let create = calling_group(&s, &[&anna, &boris]).await;
+    let id = create.hash().unwrap();
+    let opened = std::time::Instant::now();
+    anna.session = open_session(&s, &anna.device).await;
+    boris.session = open_session(&s, &boris.device).await;
+    let call = uuid::Uuid::new_v4().to_string();
+    let (status, v) = groups(&s, &anna, call_start(&s, &id, &id, &anna, &call).await).await;
+    assert_eq!(status, 200, "{v}");
+    let _anna_phone = CallPhone::join(&s, &anna, &id, &call).await.unwrap();
+    let _boris_phone = CallPhone::join(&s, &boris, &id, &call).await.unwrap();
+    until_in_call(&s, &anna, &id, &[&anna, &boris], &[Some(true); 2]).await;
+    // anna's phone opens its next session in time, as a phone in a call
+    // does; boris's opens none, as a phone would whose nickname the server
+    // can no longer check.
+    while opened.elapsed() < 4 * second {
+        let both = in_call(&s, &anna, &id, &[&anna, &boris]).await;
+        assert_eq!(both, [Some(true); 2], "both hold a session still");
+        tokio::time::sleep(second / 4).await;
+    }
+    anna.session = open_session(&s, &anna.device).await;
+    // While boris's session ends, the periodic work on the database waits
+    // for a lock somebody else holds: who is let stay does not wait with
+    // it, and boris is out when the lock is given back.
+    let mut held = s.db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM ss_meta WHERE id=1 FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    tokio::time::sleep((7 * second).saturating_sub(opened.elapsed())).await;
+    held.rollback().await.unwrap();
+    let both = in_call(&s, &anna, &id, &[&anna, &boris]).await;
+    assert_eq!(both, [Some(true), None], "a phone without a session is out");
+    // And does not come back.
+    anna.session = open_session(&s, &anna.device).await;
+    tokio::time::sleep(second).await;
+    let both = in_call(&s, &anna, &id, &[&anna, &boris]).await;
+    assert_eq!(both, [Some(true), None]);
+}
+
+#[tokio::test]
+async fn a_server_without_a_forwarder_still_forgets_its_calls() {
+    let (db, _) = database().await;
+    paranoid_server::identity_v3::initialize(
+        &db,
+        REALM,
+        &"a".repeat(64),
+        &paranoid_key_protocol::network::DEVNET,
+    )
+    .await
+    .unwrap();
+    let timing = paranoid_server::identity_v3::Timing {
+        call_sweep: std::time::Duration::from_millis(200),
+        ..Default::default()
+    };
+    let s = serve_timed(db, None, Arc::new(FakeRegistry::default()), timing).await;
+    let anna = member(&s, "anna_forgets").await;
+    let create = calling_group(&s, &[&anna]).await;
+    let id = create.hash().unwrap();
+    // No relay, no forwarder: nothing of a call is taken.
+    let (status, v) = groups(&s, &anna, json!({"op":"call_view","group":id})).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("group_calls_off"))
+    );
+    // What the server kept from the time it had a relay: a call that
+    // still rings, one whose ring has ended, and one long over.
+    // And a call the server was not there to end: its row counts as over
+    // since a call can last no longer, not since the server came back.
+    let day = 24 * 3600 * 1000;
+    for (call, opened, ring_end, ended, state) in [
+        (
+            "rings",
+            unix_ms() - 60_000,
+            unix_ms() + 30_000,
+            None,
+            "open",
+        ),
+        ("rang", unix_ms() - 60_000, unix_ms() - 5_001, None, "open"),
+        ("left", unix_ms() - 2 * day, 1, None, "open"),
+        (
+            "old",
+            unix_ms() - 60_000,
+            1,
+            Some(unix_ms() - day - 1),
+            "ended",
+        ),
+    ] {
+        sqlx::query("INSERT INTO gr_calls(group_id,call_id,starter,opened,ring_end,ended,state) VALUES($1,$2,'starter',$3,$4,$5,$6)")
+            .bind(&id)
+            .bind(call)
+            .bind(opened)
+            .bind(ring_end)
+            .bind(ended)
+            .bind(state)
+            .execute(&s.db)
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT call_id,state FROM gr_calls ORDER BY call_id")
+            .fetch_all(&s.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("rang".to_owned(), "ended".to_owned()),
+            ("rings".to_owned(), "open".to_owned())
+        ]
+    );
+    // A restart ends the call a phone had joined, connected or not: its
+    // forwarder is gone. The one nobody joined rings on.
+    sqlx::query("INSERT INTO gr_calls(group_id,call_id,starter,opened,ring_end,state,joined) VALUES($1,'joined','starter',$2,$3,'open',true)")
+        .bind(&id)
+        .bind(unix_ms() - 1_000)
+        .bind(unix_ms() + 30_000)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let s = restarted(s, None).await;
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT call_id,state FROM gr_calls ORDER BY call_id")
+            .fetch_all(&s.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("joined".to_owned(), "ended".to_owned()),
+            ("rang".to_owned(), "ended".to_owned()),
+            ("rings".to_owned(), "open".to_owned())
+        ]
+    );
+    // A table that does not say whether a phone had joined: its open
+    // calls end at the start that adds the column, and a new row says
+    // that nobody has.
+    sqlx::query("ALTER TABLE gr_calls DROP COLUMN joined")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let s = restarted(s, None).await;
+    sqlx::query("INSERT INTO gr_calls(group_id,call_id,starter,opened,ring_end,state) VALUES($1,'new','starter',$2,$3,'open')")
+        .bind(&id)
+        .bind(unix_ms() - 1_000)
+        .bind(unix_ms() + 30_000)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let rows: Vec<(String, String, bool)> =
+        sqlx::query_as("SELECT call_id,state,joined FROM gr_calls WHERE call_id IN('rings','new') ORDER BY call_id")
+            .fetch_all(&s.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("new".to_owned(), "open".to_owned(), false),
+            ("rings".to_owned(), "ended".to_owned(), true)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_administrator_is_woken_when_the_host_needs_attention() {
+    use base64::Engine as _;
+    use paranoid_key_protocol::push_handle::{seal, Environment, Kind, Platform, WakeTarget};
+    use paranoid_server::self_service::{PushConfig, RelayConfig};
+    // A push relay that writes down every handle it is asked to wake.
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let relay = {
+        use axum::{extract::State, routing::post, Json, Router};
+        let router = Router::new()
+            .route(
+                "/v1/address",
+                axum::routing::get(|| async { Json(json!({"address":"127.0.0.3"})) }),
+            )
+            .route(
+                "/v1/wake",
+                post(
+                    |State(seen): State<Arc<std::sync::Mutex<Vec<String>>>>,
+                     Json(body): Json<Value>| async move {
+                        // A wake is handles and nothing else: no word about a server.
+                        assert_eq!(body.as_object().unwrap().len(), 1, "{body}");
+                        let handles: Vec<String> = body["handles"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|h| h.as_str().unwrap().to_owned())
+                            .collect();
+                        let results: Vec<&str> = handles.iter().map(|_| "sent").collect();
+                        seen.lock().unwrap().extend(handles);
+                        Json(json!({ "results": results }))
+                    },
+                ),
+            )
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        url
+    };
+    // The host the server watches: a directory of this test, read five times a second.
+    let host = std::env::temp_dir().join(format!("paranoid-alert-it-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(host.join("run")).unwrap();
+
+    let admin_user = user("admin_alert");
+    let (db, _) = database().await;
+    paranoid_server::identity_v3::initialize(
+        &db,
+        REALM,
+        &"a".repeat(64),
+        &paranoid_key_protocol::network::DEVNET,
+    )
+    .await
+    .unwrap();
+    let registry = Arc::new(FakeRegistry::default());
+    let router = paranoid_server::identity_v3::app_with_host(
+        db.clone(),
+        None,
+        PushConfig::with_relay(None, RelayConfig::from_option(Some(&relay), true).unwrap()),
+        registry.clone(),
+        paranoid_server::identity_v3::Timing::default(),
+        Some(record_of(&admin_user.name)),
+        None,
+        Some((host.clone(), std::time::Duration::from_millis(200))),
+    )
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let s = Server {
+        url,
+        http: reqwest::Client::new(),
+        db,
+        registry,
+        task,
+    };
+    let admin = administrator_of(&s, admin_user).await;
+    // A member beside the administrator, with a wake handle of their own.
+    let (_, code) = invite(&s, &admin).await;
+    let bob = user("bob_alert");
+    s.registry.register(&bob);
+    let bob_device = device();
+    let (status, v) = enroll_invited(&s, &bob, &bob_device, &code).await;
+    assert_eq!(status, 200, "{v}");
+    let bob_session = open_session(&s, &bob_device).await;
+    let handle = |tail: &str| {
+        let sealed = seal(
+            1,
+            &paranoid_key_protocol::push_handle::public_key(&[5u8; 32]),
+            &WakeTarget {
+                platform: Platform::Apns,
+                environment: Environment::Production,
+                kind: Kind::Message,
+                token: "abcd".into(),
+                server: "127.0.0.1".into(),
+                tag: "0011223344556677".into(),
+                expires: None,
+            },
+        )
+        .unwrap();
+        let mut raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&sealed)
+            .unwrap();
+        raw.extend_from_slice(tail.as_bytes());
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+    };
+    let (admin_handle, bob_handle) = (handle("admin"), handle("bob"));
+    for (device, session, message) in [
+        (&admin.device, &admin.session, &admin_handle),
+        (&bob_device, &bob_session, &bob_handle),
+    ] {
+        let (status, v) = session_json(
+            &s,
+            device,
+            session,
+            "/v2/push",
+            &json!({"relay":{"message":message,"call":handle("call")}}),
+        )
+        .await;
+        assert_eq!(status, 200, "{v}");
+    }
+    let woken = || seen.lock().unwrap().len();
+    let status = || async {
+        session_json(
+            &s,
+            &admin.device,
+            &admin.session,
+            "/v3/admin/server/status",
+            &json!({}),
+        )
+        .await
+    };
+    // The host as it is has been judged by now. Its disk is the disk of the
+    // machine that runs this test, which may itself be nearly full: the
+    // administrator's phone reads the status, which acknowledges whatever
+    // that brought, and it is set aside.
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    let (answered, v) = status().await;
+    assert_eq!(answered, 200, "{v}");
+    assert!(
+        !v["alerts"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("restart_required")),
+        "{v}"
+    );
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    seen.lock().unwrap().clear();
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    assert_eq!(woken(), 0, "woken while nothing changed");
+    // The system asks for a restart: the administrator's phone is woken,
+    // once, with the administrator's message handle; no member's is.
+    std::fs::write(host.join("run/reboot-required"), "").unwrap();
+    // (A wake just before this one, for that disk, holds it back a little.)
+    for _ in 0..300 {
+        if seen.lock().unwrap().contains(&admin_handle) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    assert_eq!(*seen.lock().unwrap(), std::slice::from_ref(&admin_handle));
+    // The phone asks for the status and the server fails to put it together
+    // (its samples cannot be read): nothing was acknowledged, so the wake is
+    // sent again. This host is read five times a second, and an unread wake
+    // is due again after fifteen readings.
+    sqlx::query("ALTER TABLE id_status_samples RENAME TO id_status_samples_away")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (failed, _) = status().await;
+    assert!(failed >= 500, "{failed}");
+    for _ in 0..400 {
+        if woken() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(woken() >= 2, "no wake after a status that failed");
+    // A status that succeeds names the alert and ends the wakes for it.
+    sqlx::query("ALTER TABLE id_status_samples_away RENAME TO id_status_samples")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (answered, v) = status().await;
+    assert_eq!(answered, 200, "{v}");
+    assert!(
+        v["alerts"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("restart_required")),
+        "{v}"
+    );
+    // (A wake sent just before the read may still be on its way.)
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let settled = woken();
+    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+    assert_eq!(woken(), settled, "woken again after the status was read");
+    assert!(seen.lock().unwrap().iter().all(|h| *h == admin_handle));
+    std::fs::remove_dir_all(host).unwrap();
+}
+
+/// A closed server with its administrator and members `names`, each with a session.
+async fn moderated(
+    admin_name: &str,
+    names: &[&str],
+) -> (
+    Server,
+    Member,
+    Vec<(User, Identity, paranoid_key_protocol::SessionV2)>,
+) {
+    let admin_user = user(admin_name);
+    let s = closed_server(&admin_user).await;
+    let admin = administrator_of(&s, admin_user).await;
+    let mut members = Vec::new();
+    for name in names {
+        let (_, code) = invite(&s, &admin).await;
+        let member = user(name);
+        s.registry.register(&member);
+        let phone = device();
+        let (status, v) = enroll_invited(&s, &member, &phone, &code).await;
+        assert_eq!(status, 200, "{v}");
+        let session = open_session(&s, &phone).await;
+        members.push((member, phone, session));
+    }
+    (s, admin, members)
+}
+
+async fn admin_ask(s: &Server, admin: &Member, path: &str, body: Value) -> (u16, Value) {
+    session_json(s, &admin.device, &admin.session, path, &body).await
+}
+
+#[tokio::test]
+async fn the_administrator_reads_and_closes_reports_in_the_app() {
+    let (s, admin, members) = moderated("admin_reports", &["bob_reports", "carol_reports"]).await;
+    let (_, bob, bob_session) = &members[0];
+    let (_, carol, carol_session) = &members[1];
+    let first = "ffffffff-ffff-4fff-bfff-ffffffffffff".to_owned();
+    let report = json!({"id": first, "account": carol.credential.account, "reason": "harassment",
+        "comment": "every evening", "messages": [{"from": "reported", "phone_time": 7, "text": "you again"}]});
+    assert_eq!(
+        session_call(
+            &s,
+            bob,
+            bob_session,
+            "POST",
+            "/v2/report",
+            &report.to_string()
+        )
+        .await,
+        200
+    );
+    // The status counts it, and counts it as one the administrator has not seen.
+    let (_, v) = admin_ask(&s, &admin, "/v3/admin/server/status", json!({})).await;
+    assert_eq!(
+        (&v["reports"], &v["reports_unread"]),
+        (&json!(1), &json!(1)),
+        "{v}"
+    );
+
+    // The list: who about whom, why, what the reporter disclosed, and that
+    // the member it is about can be removed.
+    let (status, v) = admin_ask(&s, &admin, "/v3/admin/server/reports", json!({})).await;
+    assert_eq!(status, 200, "{v}");
+    let listed = v["reports"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    let key = format!("{}.{first}", bob.credential.account);
+    assert_eq!(
+        listed[0],
+        json!({"report": key, "created": listed[0]["created"], "reporter": "bob_reports",
+            "reported": "carol_reports", "removed": false, "removable": true,
+            "reason": "harassment", "comment": "every evening",
+            "messages": [{"from": "reported", "phone_time": 7, "text": "you again"}]})
+    );
+    assert_eq!(v["next"], Value::Null);
+    // The list was opened: nothing is unread; a report after it is, also one
+    // that arrives within the same second under an id that sorts before the
+    // report just read. Arrival counts, nothing else.
+    let (_, v) = admin_ask(&s, &admin, "/v3/admin/server/status", json!({})).await;
+    assert_eq!(
+        (&v["reports"], &v["reports_unread"]),
+        (&json!(1), &json!(0)),
+        "{v}"
+    );
+    let second = json!({"id": "00000000-0000-4000-8000-000000000000", "account": bob.credential.account, "reason": "spam"});
+    assert_eq!(
+        session_call(
+            &s,
+            carol,
+            carol_session,
+            "POST",
+            "/v2/report",
+            &second.to_string()
+        )
+        .await,
+        200
+    );
+    let (_, v) = admin_ask(&s, &admin, "/v3/admin/server/status", json!({})).await;
+    assert_eq!(
+        (&v["reports"], &v["reports_unread"]),
+        (&json!(2), &json!(1)),
+        "{v}"
+    );
+
+    // The member a report is about is removed through the report: the report
+    // stays, says so, and offers no second removal.
+    let (status, v) = admin_ask(
+        &s,
+        &admin,
+        "/v3/admin/server/report/remove",
+        json!({"report": key}),
+    )
+    .await;
+    assert_eq!(
+        (status, &v["name"], &v["state"]),
+        (200, &json!("carol_reports"), &json!("removed")),
+        "{v}"
+    );
+    assert_eq!(
+        session_call(
+            &s,
+            carol,
+            carol_session,
+            "POST",
+            "/v2/report",
+            &second.to_string()
+        )
+        .await,
+        401,
+        "a removed member's session has ended"
+    );
+    let (status, v) = admin_ask(
+        &s,
+        &admin,
+        "/v3/admin/server/report/remove",
+        json!({"report": key}),
+    )
+    .await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("member_gone")));
+    let (_, v) = admin_ask(&s, &admin, "/v3/admin/server/reports", json!({})).await;
+    let about_carol = v["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["report"] == key.as_str())
+        .unwrap();
+    assert_eq!(
+        (
+            &about_carol["reported"],
+            &about_carol["removed"],
+            &about_carol["removable"]
+        ),
+        (&json!("carol_reports"), &json!(true), &json!(false))
+    );
+
+    // A report that was dealt with is closed: once, and it is gone from the
+    // list and from the counts.
+    let (status, v) = admin_ask(
+        &s,
+        &admin,
+        "/v3/admin/server/report/dismiss",
+        json!({"report": key}),
+    )
+    .await;
+    assert_eq!((status, &v["state"]), (200, &json!("dismissed")), "{v}");
+    let (status, v) = admin_ask(
+        &s,
+        &admin,
+        "/v3/admin/server/report/dismiss",
+        json!({"report": key}),
+    )
+    .await;
+    assert_eq!((status, v["error"].as_str()), (404, Some("report_unknown")));
+    let (status, v) = admin_ask(
+        &s,
+        &admin,
+        "/v3/admin/server/report/remove",
+        json!({"report": key}),
+    )
+    .await;
+    assert_eq!((status, v["error"].as_str()), (404, Some("report_unknown")));
+    let (_, v) = admin_ask(&s, &admin, "/v3/admin/server/status", json!({})).await;
+    assert_eq!(
+        (&v["reports"], &v["reports_unread"]),
+        (&json!(1), &json!(0)),
+        "{v}"
+    );
+    // What the reporter disclosed is erased; a receipt stays.
+    let kept: (String, Option<String>) =
+        sqlx::query_as("SELECT body,digest FROM ss_reports WHERE report_id=$1")
+            .bind(&first)
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+    assert_eq!(kept.0, "{}");
+    assert_eq!(kept.1.map(|digest| digest.len()), Some(64));
+    // The reporter's phone never got the answer to its report and sends it
+    // again, also after it was started anew: the same answer, and the report
+    // stays closed. Other words under the same id are a conflict.
+    for _ in 0..2 {
+        assert_eq!(
+            session_call(
+                &s,
+                bob,
+                bob_session,
+                "POST",
+                "/v2/report",
+                &report.to_string()
+            )
+            .await,
+            200
+        );
+    }
+    let (_, v) = admin_ask(&s, &admin, "/v3/admin/server/status", json!({})).await;
+    assert_eq!(
+        (&v["reports"], &v["reports_unread"]),
+        (&json!(1), &json!(0)),
+        "{v}"
+    );
+    let (_, v) = admin_ask(&s, &admin, "/v3/admin/server/reports", json!({})).await;
+    assert!(v["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["report"] != key.as_str()));
+    let mut other = report.clone();
+    other["comment"] = json!("something else");
+    assert_eq!(
+        session_call(
+            &s,
+            bob,
+            bob_session,
+            "POST",
+            "/v2/report",
+            &other.to_string()
+        )
+        .await,
+        409
+    );
+    // The operator's listing is of open reports too.
+    assert_eq!(
+        paranoid_server::reports::list(&s.db).await.unwrap().len(),
+        1
+    );
+
+    // What names no report, or is no question, is refused.
+    for (path, body) in [
+        ("/v3/admin/server/report/dismiss", json!({"report": "x"})),
+        (
+            "/v3/admin/server/report/dismiss",
+            json!({"report": format!("{}.not-a-uuid", "ab".repeat(32))}),
+        ),
+        ("/v3/admin/server/report/dismiss", json!({})),
+        ("/v3/admin/server/report/remove", json!({"report": "x"})),
+        (
+            "/v3/admin/server/report/remove",
+            json!({"name": "bob_reports"}),
+        ),
+        ("/v3/admin/server/reports", json!({"after": "x"})),
+        ("/v3/admin/server/reports", json!({"after": "soon.1"})),
+        ("/v3/admin/server/reports", json!({"after": "01.1"})),
+        ("/v3/admin/server/reports", json!({"after": "1.-1"})),
+        ("/v3/admin/server/reports", json!({"page": 2})),
+    ] {
+        let (status, v) = admin_ask(&s, &admin, path, body.clone()).await;
+        assert_eq!(status, 400, "{path} {body} {v}");
+    }
+    // A member who is not the administrator reads, closes and removes nothing.
+    let any = json!({"report": format!("{}.{}", bob.credential.account, uuid::Uuid::new_v4())});
+    for (path, body) in [
+        ("/v3/admin/server/reports", json!({})),
+        ("/v3/admin/server/report/dismiss", any.clone()),
+        ("/v3/admin/server/report/remove", any.clone()),
+    ] {
+        let (status, v) = session_json(&s, bob, bob_session, path, &body).await;
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (403, Some("not_administrator")),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reports_of_one_second_are_listed_in_the_order_they_arrived() {
+    let (s, admin, members) = moderated("admin_order", &["bob_order", "carol_order"]).await;
+    let (_, bob, bob_session) = &members[0];
+    let (_, carol, _) = &members[1];
+    let report = json!({"id": uuid::Uuid::new_v4().to_string(), "account": carol.credential.account, "reason": "spam"});
+    assert_eq!(
+        session_call(
+            &s,
+            bob,
+            bob_session,
+            "POST",
+            "/v2/report",
+            &report.to_string()
+        )
+        .await,
+        200
+    );
+    // Twenty-four more arrive within that very second, under ids that sort
+    // the other way round than they arrived.
+    let mut arrived = vec![report["id"].as_str().unwrap().to_owned()];
+    for n in 0..24u32 {
+        let id = format!("{:08x}-0000-4000-8000-000000000000", 0xffff_0000u32 - n);
+        sqlx::query("INSERT INTO ss_reports(reporter,report_id,reported,created,body) SELECT reporter,$1,reported,created,body FROM ss_reports WHERE report_id=$2")
+            .bind(&id)
+            .bind(report["id"].as_str().unwrap())
+            .execute(&s.db)
+            .await
+            .unwrap();
+        arrived.push(id);
+    }
+    let (mut all, mut after) = (Vec::<String>::new(), None::<String>);
+    let mut pages = 0;
+    loop {
+        let body = after.as_ref().map_or(json!({}), |a| json!({"after": a}));
+        let (status, v) = admin_ask(&s, &admin, "/v3/admin/server/reports", body).await;
+        assert_eq!(status, 200, "{v}");
+        let page = v["reports"].as_array().unwrap();
+        assert!(page.len() <= 20);
+        all.extend(page.iter().map(|r| {
+            r["report"]
+                .as_str()
+                .unwrap()
+                .split_once('.')
+                .unwrap()
+                .1
+                .to_owned()
+        }));
+        pages += 1;
+        match v["next"].as_str() {
+            Some(next) => after = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    // The last to arrive is first, the page boundary inside the second loses
+    // and repeats nothing.
+    arrived.reverse();
+    assert_eq!((pages, &all), (2, &arrived));
+    // The first page was the newest twenty: the administrator has seen the
+    // list, and nothing counts as unread although five were on page two.
+    let (_, v) = admin_ask(&s, &admin, "/v3/admin/server/status", json!({})).await;
+    assert_eq!(
+        (&v["reports"], &v["reports_unread"]),
+        (&json!(25), &json!(0)),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn a_closed_report_still_counts_towards_the_reporters_day() {
+    let (s, admin, members) = moderated("admin_quota", &["bob_quota", "carol_quota"]).await;
+    let (_, bob, bob_session) = &members[0];
+    let (_, carol, _) = &members[1];
+    let server = &s;
+    let send = |id: String| {
+        let body =
+            json!({"id": id, "account": carol.credential.account, "reason": "spam"}).to_string();
+        async move { session_call(server, bob, bob_session, "POST", "/v2/report", &body).await }
+    };
+    let first = uuid::Uuid::new_v4().to_string();
+    assert_eq!(send(first.clone()).await, 200);
+    for _ in 0..19 {
+        assert_eq!(send(uuid::Uuid::new_v4().to_string()).await, 200);
+    }
+    assert_eq!(
+        send(uuid::Uuid::new_v4().to_string()).await,
+        429,
+        "twenty a day"
+    );
+    // The administrator closes one of the twenty: the day's count stays.
+    let key = format!("{}.{first}", bob.credential.account);
+    let (status, v) = admin_ask(
+        &s,
+        &admin,
+        "/v3/admin/server/report/dismiss",
+        json!({"report": key}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        send(uuid::Uuid::new_v4().to_string()).await,
+        429,
+        "still twenty"
+    );
+    // Until a slot is a day old.
+    sqlx::query("UPDATE ss_reports SET created=created-90000 WHERE report_id=$1")
+        .bind(&first)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(send(uuid::Uuid::new_v4().to_string()).await, 200);
+}
+
+#[tokio::test]
+async fn a_report_removes_the_member_it_is_about() {
+    let (s, admin, members) =
+        moderated("admin_bind", &["bob_bind", "carol_bind", "dave_bind"]).await;
+    let (_, bob, bob_session) = &members[0];
+    let (_, carol, carol_session) = &members[1];
+    let (dave_user, dave, _) = &members[2];
+    let server = &s;
+    let send = |about: &Identity| {
+        let id = uuid::Uuid::new_v4().to_string();
+        let body =
+            json!({"id": id, "account": about.credential.account, "reason": "other"}).to_string();
+        async move {
+            assert_eq!(
+                session_call(server, bob, bob_session, "POST", "/v2/report", &body).await,
+                200
+            );
+            format!("{}.{id}", bob.credential.account)
+        }
+    };
+    let about_carol = send(carol).await;
+    let about_dave = send(dave).await;
+    let about_admin = send(&admin.device).await;
+    let listed = |key: String| {
+        let (s, admin) = (&s, &admin);
+        async move {
+            let (_, v) = admin_ask(s, admin, "/v3/admin/server/reports", json!({})).await;
+            v["reports"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["report"] == key.as_str())
+                .cloned()
+                .unwrap()
+        }
+    };
+    let active = |name: &'static str| {
+        let s = &s;
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM id_memberships WHERE name=$1 AND state='active'",
+            )
+            .bind(name)
+            .fetch_one(&s.db)
+            .await
+            .unwrap()
+        }
+    };
+
+    // A report about the administrator can be read and closed; it offers no
+    // removal, and asking for one is refused.
+    assert_eq!(listed(about_admin.clone()).await["removable"], false);
+    let (status, v) = admin_ask(
+        &s,
+        &admin,
+        "/v3/admin/server/report/remove",
+        json!({"report": about_admin}),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("member_is_administrator"))
+    );
+    let (status, _) = admin_ask(
+        &s,
+        &admin,
+        "/v3/admin/server/report/dismiss",
+        json!({"report": about_admin}),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // Carol deletes her account and enrolls again. A nickname is not handed
+    // from one person to another, so whoever holds it is Carol: the report
+    // about her earlier account still names her and removes her as she is
+    // on the server now.
+    let (status, _) = session_json(
+        &s,
+        carol,
+        carol_session,
+        "/v3/account/delete",
+        &json!({"name": "carol_bind"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let gone = listed(about_carol.clone()).await;
+    assert_eq!(
+        (&gone["reported"], &gone["removed"], &gone["removable"]),
+        (&json!("carol_bind"), &json!(false), &json!(false)),
+        "nobody to remove while she is not a member"
+    );
+    let (status, v) = admin_ask(
+        &s,
+        &admin,
+        "/v3/admin/server/report/remove",
+        json!({"report": about_carol}),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("member_gone")),
+        "{v}"
+    );
+    let (_, code) = invite(&s, &admin).await;
+    let back = user("carol_bind");
+    s.registry.register(&back);
+    let (status, v) = enroll_invited(&s, &back, &device(), &code).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(active("carol_bind").await, 1);
+    assert_eq!(listed(about_carol.clone()).await["removable"], true);
+    let (status, v) = admin_ask(
+        &s,
+        &admin,
+        "/v3/admin/server/report/remove",
+        json!({"report": about_carol}),
+    )
+    .await;
+    assert_eq!((status, &v["name"]), (200, &json!("carol_bind")), "{v}");
+    assert_eq!(active("carol_bind").await, 0);
+    let after = listed(about_carol.clone()).await;
+    assert_eq!(
+        (&after["removed"], &after["removable"]),
+        (&json!(true), &json!(false))
+    );
+    // The report can be closed as any other.
+    let (status, _) = admin_ask(
+        &s,
+        &admin,
+        "/v3/admin/server/report/dismiss",
+        json!({"report": about_carol}),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // A report whose 90 days have ended is gone for the administrator, also
+    // while its row waits for the cleanup: the id the app still holds
+    // neither removes anybody nor closes anything.
+    let (reporter, id) = about_dave.split_once('.').unwrap();
+    let received: i64 =
+        sqlx::query_scalar("SELECT created FROM ss_reports WHERE reporter=$1 AND report_id=$2")
+            .bind(reporter)
+            .bind(id)
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE ss_reports SET created=floor(extract(epoch FROM clock_timestamp()))::bigint-7776000-5 WHERE reporter=$1 AND report_id=$2")
+        .bind(reporter)
+        .bind(id)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (_, v) = admin_ask(&s, &admin, "/v3/admin/server/reports", json!({})).await;
+    assert!(v["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["report"] != about_dave.as_str()));
+    for path in [
+        "/v3/admin/server/report/remove",
+        "/v3/admin/server/report/dismiss",
+    ] {
+        let (status, v) = admin_ask(&s, &admin, path, json!({"report": about_dave})).await;
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (404, Some("report_unknown")),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        active("dave_bind").await,
+        1,
+        "an expired report removes nobody"
+    );
+    sqlx::query("UPDATE ss_reports SET created=$3 WHERE reporter=$1 AND report_id=$2")
+        .bind(reporter)
+        .bind(id)
+        .bind(received)
+        .execute(&s.db)
+        .await
+        .unwrap();
+
+    // Dave replaces his phone: he is the same member, and the report about
+    // his earlier phone still removes him.
+    let new_phone = device();
+    assert_eq!(
+        call(&s, dave_user, &new_phone, Purpose::Replace, "1", &op())
+            .await
+            .0,
+        200
+    );
+    assert_eq!(listed(about_dave.clone()).await["removable"], true);
+    let (status, v) = admin_ask(
+        &s,
+        &admin,
+        "/v3/admin/server/report/remove",
+        json!({"report": about_dave}),
+    )
+    .await;
+    assert_eq!((status, &v["name"]), (200, &json!("dave_bind")), "{v}");
+    assert_eq!(active("dave_bind").await, 0);
+    assert_eq!(active("bob_bind").await, 1);
+}
+
+#[tokio::test]
+async fn a_report_right_after_an_update_is_unread_and_wakes_the_administrator() {
+    use base64::Engine as _;
+    use paranoid_key_protocol::push_handle::{seal, Environment, Kind, Platform, WakeTarget};
+    use paranoid_server::self_service::{PushConfig, RelayConfig};
+    // The server as it ran before the update: a member reported another one.
+    let (s, admin, members) = moderated("admin_upgrade", &["bob_upgrade", "carol_upgrade"]).await;
+    let (_, bob, bob_session) = &members[0];
+    let (_, carol, _) = &members[1];
+    let before = json!({"id": uuid::Uuid::new_v4().to_string(), "account": carol.credential.account, "reason": "spam"});
+    assert_eq!(
+        session_call(
+            &s,
+            bob,
+            bob_session,
+            "POST",
+            "/v2/report",
+            &before.to_string()
+        )
+        .await,
+        200
+    );
+    s.task.abort();
+    // Its reports table is the one of a build that did not number reports.
+    sqlx::raw_sql("ALTER TABLE ss_reports DROP COLUMN seq, DROP COLUMN dismissed, DROP COLUMN digest; DROP SEQUENCE ss_reports_seq")
+        .execute(&s.db)
+        .await
+        .unwrap();
+
+    // The updated server starts on that database, with a push relay that
+    // writes down every handle it is asked to wake.
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let relay = {
+        use axum::{extract::State, routing::post, Json, Router};
+        let router = Router::new()
+            .route(
+                "/v1/address",
+                axum::routing::get(|| async { Json(json!({"address":"127.0.0.3"})) }),
+            )
+            .route(
+                "/v1/wake",
+                post(
+                    |State(seen): State<Arc<std::sync::Mutex<Vec<String>>>>,
+                     Json(body): Json<Value>| async move {
+                        let handles: Vec<String> = body["handles"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|h| h.as_str().unwrap().to_owned())
+                            .collect();
+                        let results: Vec<&str> = handles.iter().map(|_| "sent").collect();
+                        seen.lock().unwrap().extend(handles);
+                        Json(json!({ "results": results }))
+                    },
+                ),
+            )
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        url
+    };
+    let host = std::env::temp_dir().join(format!("paranoid-upgrade-it-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&host).unwrap();
+    let router = paranoid_server::identity_v3::app_with_host(
+        s.db.clone(),
+        None,
+        PushConfig::with_relay(None, RelayConfig::from_option(Some(&relay), true).unwrap()),
+        s.registry.clone(),
+        paranoid_server::identity_v3::Timing::default(),
+        Some(record_of(&admin.user.name)),
+        None,
+        Some((host.clone(), std::time::Duration::from_millis(200))),
+    )
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let updated = Server {
+        url,
+        http: reqwest::Client::new(),
+        db: s.db.clone(),
+        registry: s.registry.clone(),
+        task,
+    };
+    // As soon as it takes requests, another report arrives.
+    let session = open_session(&updated, bob).await;
+    let after = json!({"id": uuid::Uuid::new_v4().to_string(), "account": carol.credential.account, "reason": "threat"});
+    assert_eq!(
+        session_call(
+            &updated,
+            bob,
+            &session,
+            "POST",
+            "/v2/report",
+            &after.to_string()
+        )
+        .await,
+        200
+    );
+    // Exactly that one is unread: the report from before the update is not news.
+    let admin_session = open_session(&updated, &admin.device).await;
+    let handle = {
+        let sealed = seal(
+            1,
+            &paranoid_key_protocol::push_handle::public_key(&[5u8; 32]),
+            &WakeTarget {
+                platform: Platform::Apns,
+                environment: Environment::Production,
+                kind: Kind::Message,
+                token: "abcd".into(),
+                server: "127.0.0.1".into(),
+                tag: "0011223344556677".into(),
+                expires: None,
+            },
+        )
+        .unwrap();
+        let mut raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&sealed)
+            .unwrap();
+        raw.extend_from_slice(b"admin");
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+    };
+    let (status, v) = session_json(
+        &updated,
+        &admin.device,
+        &admin_session,
+        "/v2/push",
+        &json!({"relay":{"message":handle,"call":handle}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    // And the administrator's phone is woken for it (the wake is sent again
+    // until the phone asks, so the handle registered just now receives it).
+    for _ in 0..400 {
+        if seen.lock().unwrap().contains(&handle) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        seen.lock().unwrap().contains(&handle),
+        "no wake for the report after the update"
+    );
+    let (_, v) = session_json(
+        &updated,
+        &admin.device,
+        &admin_session,
+        "/v3/admin/server/status",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(
+        (&v["reports"], &v["reports_unread"]),
+        (&json!(2), &json!(1)),
+        "{v}"
+    );
+    assert!(
+        v["alerts"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("new_report")),
+        "{v}"
+    );
+    std::fs::remove_dir_all(host).unwrap();
+}
+
+#[tokio::test]
+async fn opening_the_list_acknowledges_a_report_that_was_deleted_meanwhile() {
+    let (s, admin, members) = moderated("admin_mark", &["bob_mark", "carol_mark"]).await;
+    let (_, bob, bob_session) = &members[0];
+    let (_, carol, carol_session) = &members[1];
+    let status = || async {
+        let (_, v) = admin_ask(&s, &admin, "/v3/admin/server/status", json!({})).await;
+        (
+            v["reports_unread"].as_i64().unwrap(),
+            v["reports_seen"].as_i64().unwrap(),
+        )
+    };
+    let (_, start) = status().await;
+    // A report arrives; the administrator's phone would be told at this mark.
+    let report = json!({"id": uuid::Uuid::new_v4().to_string(), "account": carol.credential.account, "reason": "spam"});
+    assert_eq!(
+        session_call(
+            &s,
+            bob,
+            bob_session,
+            "POST",
+            "/v2/report",
+            &report.to_string()
+        )
+        .await,
+        200
+    );
+    assert_eq!(status().await, (1, start));
+    // Its reporter deletes the account, and the report goes with it.
+    let (deleted, _) = session_json(
+        &s,
+        bob,
+        bob_session,
+        "/v3/account/delete",
+        &json!({"name": "bob_mark"}),
+    )
+    .await;
+    assert_eq!(deleted, 200);
+    // The administrator opens the list, now empty: the mark still moves past
+    // the report that had arrived, so the next one is news to the phone.
+    let (_, v) = admin_ask(&s, &admin, "/v3/admin/server/reports", json!({})).await;
+    assert_eq!(v["reports"], json!([]));
+    let (unread, seen) = status().await;
+    assert_eq!(unread, 0);
+    assert!(seen > start, "{seen} {start}");
+    let again = json!({"id": uuid::Uuid::new_v4().to_string(), "account": admin.device.credential.account, "reason": "other"});
+    assert_eq!(
+        session_call(
+            &s,
+            carol,
+            carol_session,
+            "POST",
+            "/v2/report",
+            &again.to_string()
+        )
+        .await,
+        200
+    );
+    assert_eq!(status().await, (1, seen));
+}
+
+/// ADR-0027: new recovery words take effect. The record names the same device
+/// key at its next generation; the phone stays the member's device and renews
+/// the proof that contacts check, with a `replace` of itself.
+#[tokio::test]
+async fn new_words_keep_the_device_and_renew_its_proof() {
+    let s = server().await;
+    let alice = user("alice_words");
+    s.registry.register(&alice);
+    let phone = device();
+    let (status, v) = call(&s, &alice, &phone, Purpose::Enroll, "0", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    let (_, st) = call(&s, &alice, &phone, Purpose::Status, "0", &op()).await;
+    assert_eq!(
+        (st["mode"].as_str(), st["record_generation"].as_str()),
+        (Some("active"), Some("1"))
+    );
+    // At the generation its proof is of, the bound device replaces nothing.
+    let (status, v) = call_at(&s, &alice, &phone, Purpose::Replace, "1", 1).await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("binding_used")));
+
+    // The registry: the same key, generation 2.
+    s.registry.record(&alice, 2);
+    // A generation the registry does not show renews nothing.
+    let (status, v) = call_at(&s, &alice, &phone, Purpose::Replace, "1", 3).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (403, Some("identity_invalid"))
+    );
+    // Nor does a wrong generation of the membership.
+    let (status, v) = call_at(&s, &alice, &phone, Purpose::Replace, "2", 2).await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("binding_used")));
+    let renewal = request_at(&alice, &phone, Purpose::Replace, "1", &op(), 2);
+    let (status, ch) = challenge(&s, &renewal).await;
+    assert_eq!(status, 200, "{ch}");
+    let (status, v) = post(&s, Purpose::Replace.path(), &proofs(&alice, &phone, &ch)).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        (
+            v["mode"].as_str(),
+            v["generation"].as_str(),
+            v["renewed"].as_bool()
+        ),
+        (Some("active"), Some("1"), Some(true))
+    );
+    // The answer was lost: the same operation again gets the same answer.
+    let (status, ch) = challenge(&s, &renewal).await;
+    assert_eq!(status, 200, "{ch}");
+    let (status, again) = post(&s, Purpose::Replace.path(), &proofs(&alice, &phone, &ch)).await;
+    assert_eq!((status, &again), (200, &v));
+    assert_eq!(v["account"], phone.credential.account);
+    // The phone was never out: one binding, not retired, the same account.
+    assert_eq!(v2_status(&s, &phone).await, 200);
+    let bindings: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT b.account,b.retired FROM id_bindings b JOIN id_memberships m USING(membership) WHERE m.name='alice_words'",
+    )
+    .fetch_all(&s.db)
+    .await
+    .unwrap();
+    assert_eq!(bindings, [(phone.credential.account.clone(), false)]);
+    let (generation, record, proof): (i64, i64, String) = sqlx::query_as(
+        "SELECT generation,record_generation,proof FROM id_memberships WHERE name='alice_words'",
+    )
+    .fetch_one(&s.db)
+    .await
+    .unwrap();
+    assert_eq!((generation, record), (1, 2));
+    let proof: Value = serde_json::from_str(&proof).unwrap();
+    assert_eq!(proof["challenge"]["record_generation"], "2");
+    assert_eq!(
+        proof["challenge"]["credential_fingerprint"],
+        phone.credential.fingerprint()
+    );
+    let (_, st) = call(&s, &alice, &phone, Purpose::Status, "0", &op()).await;
+    assert_eq!(st["record_generation"], "2");
+    // Its operation is used for good, also once another one has taken its
+    // place in the membership.
+    let used: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM public.id_operations WHERE operation=$1")
+            .bind(renewal.operation.as_str())
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+    assert_eq!(used, 1);
+    // Renewed once; a repeat is a repeat.
+    let (status, v) = call_at(&s, &alice, &phone, Purpose::Replace, "1", 2).await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("binding_used")));
+    // A new phone of the same key still replaces this one as before.
+    let (status, v) = call_at(&s, &alice, &device(), Purpose::Replace, "1", 2).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["generation"], "2");
+    assert_ne!(v2_status(&s, &phone).await, 200);
+    // The renewal's operation is not the membership's current one any more,
+    // and still cannot be used again, by this membership or another.
+    let other = device();
+    let again = request_at(&alice, &other, Purpose::Replace, "2", &renewal.operation, 2);
+    let (status, ch) = challenge(&s, &again).await;
+    assert_eq!(status, 200, "{ch}");
+    let (status, v) = post(&s, Purpose::Replace.path(), &proofs(&alice, &other, &ch)).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("operation_conflict"))
+    );
+}
+
+// Profile photos (ADR-0034).
+
+use paranoid_key_protocol::avatar_v1::Manifest;
+
+/// A file with the structure of a JPEG of `side` pixels and `fill` bytes of
+/// scan data, as the photo checks walk it. No decoder is involved.
+fn photo_jpeg(side: u16, fill: usize) -> Vec<u8> {
+    fn segment(marker: u8, body: &[u8]) -> Vec<u8> {
+        let mut s = vec![0xff, marker];
+        s.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+        s.extend_from_slice(body);
+        s
+    }
+    let mut frame = vec![8];
+    frame.extend_from_slice(&side.to_be_bytes());
+    frame.extend_from_slice(&side.to_be_bytes());
+    frame.extend_from_slice(&[3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
+    let mut j = vec![0xff, 0xd8];
+    j.extend(segment(0xdb, &[0u8; 65]));
+    j.extend(segment(0xc0, &frame));
+    j.extend(segment(0xc4, &[0u8; 20]));
+    j.extend(segment(0xda, &[3, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0]));
+    j.extend(std::iter::repeat_n(0x55, fill.max(1)));
+    j.extend_from_slice(&[0xff, 0xd9]);
+    j
+}
+
+/// A photo: its two files, its manifest and the body of its upload.
+struct Photo {
+    small: Vec<u8>,
+    large: Vec<u8>,
+    manifest: Manifest,
+    body: Vec<u8>,
+}
+
+fn photo_of_sizes(salt: u8, small_fill: usize, large_fill: usize) -> Photo {
+    let (small, large) = (photo_jpeg(192, small_fill), photo_jpeg(640, large_fill));
+    let manifest = Manifest::with_salt([salt; 32], &small, &large).unwrap();
+    let mut body = manifest.encode().to_vec();
+    body.extend_from_slice(&small);
+    body.extend_from_slice(&large);
+    Photo {
+        small,
+        large,
+        manifest,
+        body,
+    }
+}
+
+fn photo(salt: u8) -> Photo {
+    photo_of_sizes(salt, 100 + usize::from(salt), 3000)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn base64(bytes: &[u8]) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    STANDARD.encode(bytes)
+}
+
+async fn photo_upload(s: &Server, m: &Member, serial: i64, body: &[u8]) -> (u16, Value) {
+    session_put(
+        s,
+        &m.device,
+        &m.session,
+        &format!("/v3/avatar/{serial}"),
+        body,
+    )
+    .await
+}
+
+async fn photo_drop(s: &Server, m: &Member, serial: i64) -> (u16, Value) {
+    session_json(
+        s,
+        &m.device,
+        &m.session,
+        "/v3/avatar",
+        &json!({"op": "drop", "serial": serial}),
+    )
+    .await
+}
+
+/// The photo request of `m` about the member of `account`.
+async fn photo_ask(s: &Server, m: &Member, account: &str, have: Option<&str>) -> (u16, Value) {
+    session_json(
+        s,
+        &m.device,
+        &m.session,
+        "/v3/avatar",
+        &json!({"op": "photo", "account": account, "have": have}),
+    )
+    .await
+}
+
+/// A signed `GET` inside the session: the status and the raw body.
+async fn session_get(s: &Server, m: &Member, path: &str) -> (u16, Vec<u8>) {
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let bytes = m
+        .session
+        .bytes(&nonce, "GET", path, &paranoid_key_protocol::digest(b""));
+    let sig = Ed25519SecretKey::from_base64(&m.device.auth_secret)
+        .unwrap()
+        .sign(&bytes)
+        .to_base64();
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let r = s
+        .http
+        .get(format!("{}{path}", s.url))
+        .header(
+            "authorization",
+            format!("ParanoidSessionV2 {}.{nonce}.{sig}", m.session.id),
+        )
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.bytes().await.unwrap().to_vec())
+}
+
+async fn photo_file(s: &Server, m: &Member, account: &str, kind: &str) -> (u16, Vec<u8>) {
+    session_get(s, m, &format!("/v3/avatar/{account}/{kind}")).await
+}
+
+fn account(m: &Member) -> &str {
+    &m.device.credential.account
+}
+
+/// What a caller gets for a photo it may not have, or that is not there:
+/// the same answer to the request and to both files.
+async fn assert_no_photo(s: &Server, viewer: &Member, of: &str, why: &str) {
+    assert_eq!(
+        photo_ask(s, viewer, of, None).await,
+        (200, json!({"photo": null})),
+        "{why}"
+    );
+    for kind in ["small", "large"] {
+        let (status, body) = photo_file(s, viewer, of, kind).await;
+        assert_eq!(status, 404, "{why}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"error": "avatar_unknown"}),
+            "{why}"
+        );
+    }
+}
+
+async fn assert_photo(s: &Server, viewer: &Member, of: &str, p: &Photo, why: &str) {
+    assert_eq!(
+        photo_ask(s, viewer, of, None).await,
+        (
+            200,
+            json!({"photo": {"manifest": base64(&p.manifest.encode())}})
+        ),
+        "{why}"
+    );
+    assert_eq!(
+        photo_file(s, viewer, of, "small").await,
+        (200, p.small.clone())
+    );
+    assert_eq!(
+        photo_file(s, viewer, of, "large").await,
+        (200, p.large.clone())
+    );
+}
+
+async fn set_visible(s: &Server, m: &Member, visible: bool) {
+    let (status, v) = session_json(
+        s,
+        &m.device,
+        &m.session,
+        "/v3/directory/visibility",
+        &json!({"visible": visible}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+}
+
+#[tokio::test]
+async fn a_photo_is_served_to_members_only_while_its_owner_is_listed_in_search() {
+    let s = server().await;
+    let alice = member(&s, "alice_photo").await;
+    let bob = member(&s, "bob_photo").await;
+    let carol = member(&s, "carol_photo").await;
+    let health: Value = s
+        .http
+        .get(format!("{}/health", s.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["avatars"], "avatar-v1");
+    assert_no_photo(&s, &bob, account(&alice), "before any upload").await;
+
+    let p = photo(1);
+    let (status, v) = photo_upload(&s, &alice, 1, &p.body).await;
+    assert_eq!(
+        (status, v),
+        (
+            200,
+            json!({"serial": 1, "manifest": hex(&p.manifest.digest())})
+        )
+    );
+    assert_photo(
+        &s,
+        &bob,
+        account(&alice),
+        &p,
+        "a member sees a listed member",
+    )
+    .await;
+    assert_photo(&s, &alice, account(&alice), &p, "the owner").await;
+    // The caller already has that manifest.
+    let digest = hex(&p.manifest.digest());
+    assert_eq!(
+        photo_ask(&s, &bob, account(&alice), Some(&digest)).await,
+        (200, json!({"photo": {"same": true}}))
+    );
+    let other = hex(&photo(2).manifest.digest());
+    assert_eq!(
+        photo_ask(&s, &bob, account(&alice), Some(&other)).await.1,
+        json!({"photo": {"manifest": base64(&p.manifest.encode())}})
+    );
+
+    // A member hidden from search shows no photo to others and keeps its
+    // own; a member without one and an account nobody has look the same.
+    let q = photo(3);
+    set_visible(&s, &carol, false).await;
+    assert_eq!(photo_upload(&s, &carol, 1, &q.body).await.0, 200);
+    assert_no_photo(&s, &bob, account(&carol), "hidden").await;
+    assert_no_photo(&s, &alice, account(&bob), "no photo").await;
+    assert_no_photo(&s, &alice, &"ab".repeat(32), "nobody").await;
+    assert_photo(&s, &carol, account(&carol), &q, "hidden, the owner").await;
+    assert_eq!(
+        photo_ask(&s, &bob, account(&carol), Some(&hex(&q.manifest.digest()))).await,
+        (200, json!({"photo": null})),
+        "the right digest does not open a hidden photo"
+    );
+    set_visible(&s, &carol, true).await;
+    assert_photo(&s, &bob, account(&carol), &q, "listed again").await;
+
+    // A member the operator removed: no photo for anybody at once.
+    sqlx::query("UPDATE id_memberships SET state='banned' WHERE name='alice_photo'")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_no_photo(&s, &bob, account(&alice), "banned").await;
+    assert_eq!(photo_ask(&s, &alice, account(&bob), None).await.0, 401);
+    assert_eq!(photo_upload(&s, &alice, 2, &p.body).await.0, 401);
+    assert_eq!(photo_upload(&s, &alice, 2, b"not a photo").await.0, 401);
+    assert_eq!(
+        photo_file(&s, &alice, account(&alice), "small").await.0,
+        401
+    );
+
+    // Strict requests.
+    for bad in [
+        json!({}),
+        json!({"op": "photo"}),
+        json!({"op": "photo", "account": "short", "have": null}),
+        json!({"op": "photo", "account": account(&carol), "have": "zz"}),
+        json!({"op": "photo", "account": account(&carol), "have": null, "x": 1}),
+        json!({"op": "drop"}),
+        json!({"op": "drop", "serial": 0}),
+        json!({"op": "drop", "serial": -1}),
+        json!({"op": "drop", "serial": "1"}),
+        json!({"op": "other"}),
+    ] {
+        let (status, _) = session_json(&s, &bob.device, &bob.session, "/v3/avatar", &bad).await;
+        assert_eq!(status, 400, "{bad}");
+    }
+    // Paths that are neither an upload nor a file, and a query, are not
+    // session routes at all.
+    for path in [
+        format!("/v3/avatar/{}/medium", account(&carol)),
+        format!("/v3/avatar/{}/small?x=1", account(&carol)),
+        format!("/v3/avatar/{}/small", account(&carol).to_uppercase()),
+    ] {
+        assert_eq!(session_get(&s, &bob, &path).await.0, 401, "{path}");
+    }
+    for path in ["/v3/avatar/0", "/v3/avatar/01", "/v3/avatar/1?x=1"] {
+        let (status, _) = session_put(&s, &bob.device, &bob.session, path, &q.body).await;
+        assert_eq!(status, 401, "{path}");
+    }
+    // Without a session.
+    let plain = s
+        .http
+        .get(format!("{}/v3/avatar/{}/small", s.url, account(&carol)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plain.status().as_u16(), 401);
+}
+
+#[tokio::test]
+async fn a_photo_follows_the_serial_of_the_profile() {
+    let s = server().await;
+    let alice = member(&s, "alice_serial").await;
+    let bob = member(&s, "bob_serial").await;
+    let (a, b, c) = (photo(1), photo(2), photo(3));
+    assert_eq!(photo_upload(&s, &alice, 3, &a.body).await.0, 200);
+    // An older serial, and another photo at the same serial, are stale; the
+    // same photo again is a retry.
+    let stale = (409, json!({"error": "avatar_stale"}));
+    assert_eq!(photo_upload(&s, &alice, 2, &b.body).await, stale);
+    assert_eq!(photo_upload(&s, &alice, 3, &b.body).await, stale);
+    assert_eq!(photo_upload(&s, &alice, 3, &a.body).await.0, 200);
+    assert_photo(&s, &bob, account(&alice), &a, "still the first").await;
+    assert_eq!(photo_upload(&s, &alice, 4, &b.body).await.0, 200);
+    assert_photo(&s, &bob, account(&alice), &b, "replaced").await;
+
+    // A drop: older is stale, the current or a later serial removes the
+    // files, and again is a retry.
+    assert_eq!(photo_drop(&s, &alice, 3).await, stale);
+    assert_eq!(
+        photo_drop(&s, &alice, 5).await,
+        (200, json!({"serial": 5, "dropped": true}))
+    );
+    assert_no_photo(&s, &bob, account(&alice), "dropped").await;
+    assert_no_photo(&s, &alice, account(&alice), "dropped, the owner").await;
+    assert_eq!(photo_drop(&s, &alice, 5).await.0, 200);
+    // An upload that was sent before the drop arrives late: refused at the
+    // dropped serial and below it.
+    assert_eq!(photo_upload(&s, &alice, 5, &b.body).await, stale);
+    assert_eq!(photo_upload(&s, &alice, 4, &b.body).await, stale);
+    assert_no_photo(&s, &bob, account(&alice), "a late upload").await;
+    assert_eq!(photo_upload(&s, &alice, 6, &c.body).await.0, 200);
+    assert_photo(&s, &bob, account(&alice), &c, "a later photo").await;
+
+    // Leaving drops at the current serial. The same person back on the
+    // server with a new phone brings the photo of that serial again.
+    assert_eq!(photo_drop(&s, &alice, 6).await.0, 200);
+    assert_eq!(photo_upload(&s, &alice, 6, &c.body).await, stale);
+    let (phone, prekey) = card_device();
+    let (status, v) = call(&s, &alice.user, &phone, Purpose::Replace, "1", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    let session = open_session(&s, &phone).await;
+    let (status, v) = session_json(
+        &s,
+        &phone,
+        &session,
+        "/v3/directory/card",
+        &card(&phone, &prekey),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let back = Member {
+        user: user("alice_serial"),
+        device: phone,
+        session,
+    };
+    assert_eq!(
+        photo_upload(&s, &alice, 7, &c.body).await.0,
+        401,
+        "the old phone"
+    );
+    assert_eq!(photo_upload(&s, &back, 6, &c.body).await.0, 200);
+    // From now on the new phone is held to the serials it told itself.
+    assert_eq!(photo_upload(&s, &back, 5, &b.body).await, stale);
+    assert_eq!(photo_upload(&s, &back, 6, &b.body).await, stale);
+    assert_eq!(photo_drop(&s, &back, 7).await.0, 200);
+    // A phone that tells a serial far above the profile's does not bind
+    // the person's next phone: that one brings the true serial, and its
+    // own late upload after its own drop is refused as any is.
+    assert_eq!(photo_upload(&s, &back, 900, &b.body).await.0, 200);
+    let (third, prekey) = card_device();
+    let (status, v) = call(&s, &alice.user, &third, Purpose::Replace, "2", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    let session = open_session(&s, &third).await;
+    let (status, v) = session_json(
+        &s,
+        &third,
+        &session,
+        "/v3/directory/card",
+        &card(&third, &prekey),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let back = Member {
+        user: user("alice_serial"),
+        device: third,
+        session,
+    };
+    assert_eq!(photo_drop(&s, &back, 7).await.0, 200);
+    assert_no_photo(&s, &bob, account(&back), "dropped by the third phone").await;
+    assert_eq!(photo_upload(&s, &back, 7, &c.body).await, stale);
+    assert_eq!(photo_upload(&s, &back, 8, &c.body).await.0, 200);
+    assert_eq!(photo_drop(&s, &back, 7).await, stale);
+    assert_photo(&s, &bob, account(&back), &c, "the new phone's upload").await;
+    assert_photo(&s, &back, account(&back), &c, "the new phone's own").await;
+    assert_no_photo(&s, &bob, account(&alice), "the retired account").await;
+}
+
+#[tokio::test]
+async fn a_new_phone_finds_the_photo_the_old_one_brought() {
+    let s = server().await;
+    let alice = member(&s, "alice_restore").await;
+    let p = photo(4);
+    assert_eq!(photo_upload(&s, &alice, 2, &p.body).await.0, 200);
+    let (phone, _) = card_device();
+    let (status, v) = call(&s, &alice.user, &phone, Purpose::Replace, "1", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    let session = open_session(&s, &phone).await;
+    let new = Member {
+        user: user("alice_restore"),
+        device: phone,
+        session,
+    };
+    // Before it has published a card, so before anybody else sees it.
+    assert_photo(&s, &new, account(&new), &p, "its own photo").await;
+    // It brings the same photo at the same serial: nothing is written
+    // again, and the serial now binds this phone, so an older request of
+    // its own is stale.
+    assert_eq!(photo_upload(&s, &new, 2, &p.body).await.0, 200);
+    let stale = (409, json!({"error": "avatar_stale"}));
+    assert_eq!(photo_upload(&s, &new, 1, &photo(5).body).await, stale);
+    assert_eq!(photo_drop(&s, &new, 1).await, stale);
+    assert_photo(&s, &new, account(&new), &p, "still its photo").await;
+    let writes: i64 = sqlx::query_scalar("SELECT write_count FROM id_avatar_budget")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(writes, 1, "the repeat is not a write");
+}
+
+#[tokio::test]
+async fn a_damaged_photo_upload_is_refused_and_stores_nothing() {
+    let s = server().await;
+    let alice = member(&s, "alice_damaged").await;
+    let p = photo(5);
+    let stored = |s: &Server| {
+        let db = s.db.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM id_avatars")
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+    let manifest = p.manifest.encode();
+    // A manifest written by hand for files the library would not take.
+    let forged = |small: &[u8], large: &[u8]| {
+        use sha2::{Digest, Sha256};
+        let mut body = b"paranoid-avatar-v1".to_vec();
+        body.extend_from_slice(&[5u8; 32]);
+        for file in [small, large] {
+            body.extend_from_slice(&Sha256::digest(file));
+            body.extend_from_slice(&(file.len() as u32).to_be_bytes());
+        }
+        body.extend_from_slice(small);
+        body.extend_from_slice(large);
+        body
+    };
+    let mut exif = p.small.clone();
+    exif.splice(2..2, [0xff, 0xe1, 0, 8, b'E', b'x', b'i', b'f', 0, 0]);
+    let mut cases: Vec<(&str, Vec<u8>, &str)> = vec![
+        ("empty", vec![], "invalid_envelope"),
+        ("the manifest alone", manifest.to_vec(), "invalid_envelope"),
+        (
+            "a short manifest",
+            manifest[..100].to_vec(),
+            "invalid_envelope",
+        ),
+        (
+            "one byte short",
+            p.body[..p.body.len() - 1].to_vec(),
+            "invalid_envelope",
+        ),
+        (
+            "one byte long",
+            [&p.body[..], &[0]].concat(),
+            "invalid_envelope",
+        ),
+        (
+            "a small file of 640 pixels",
+            forged(&p.large, &p.large),
+            "picture_side",
+        ),
+        (
+            "a large file of 2000 pixels",
+            forged(&p.small, &photo_jpeg(2000, 9)),
+            "picture_side",
+        ),
+        (
+            "metadata in a file",
+            forged(&exif, &p.large),
+            "picture_metadata",
+        ),
+        (
+            "not a picture",
+            forged(b"not a picture", &p.large),
+            "invalid_jpeg",
+        ),
+        (
+            "a small file above its limit",
+            forged(&photo_jpeg(192, 40_000), &p.large),
+            "invalid_envelope",
+        ),
+    ];
+    let mut label = p.body.clone();
+    label[0] = b'q';
+    cases.push(("another label", label, "invalid_envelope"));
+    let mut swapped = p.body.clone();
+    let last = swapped.len() - 3;
+    swapped[last] ^= 1;
+    cases.push(("a changed byte of a file", swapped, "file_mismatch"));
+    for (why, body, code) in cases {
+        let (status, v) = photo_upload(&s, &alice, 1, &body).await;
+        assert_eq!((status, v), (400, json!({"error": code})), "{why}");
+        assert_eq!(stored(&s).await, 0, "{why}");
+    }
+    // A body above the route's limit is turned away before it is read.
+    let huge = vec![0u8; 122 + 32 * 1024 + 512 * 1024 + 1];
+    assert_eq!(photo_upload(&s, &alice, 1, &huge).await.0, 413);
+    // None of them used the member's budget: the photo itself is accepted
+    // and every upload of the day is still there.
+    assert_eq!(photo_upload(&s, &alice, 1, &p.body).await.0, 200);
+    let used: i64 = sqlx::query_scalar("SELECT write_count FROM id_avatar_budget")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(used, 1);
+}
+
+#[tokio::test]
+async fn photo_requests_have_a_budget_of_their_own() {
+    let s = server().await;
+    let alice = member(&s, "alice_budget").await;
+    let bob = member(&s, "bob_budget").await;
+    // Twenty uploads and drops a day.
+    for serial in 1..=20 {
+        let p = photo(serial as u8);
+        assert_eq!(
+            photo_upload(&s, &alice, serial, &p.body).await.0,
+            200,
+            "{serial}"
+        );
+    }
+    let busy = (429, json!({"error": "avatar_rate"}));
+    assert_eq!(photo_upload(&s, &alice, 21, &photo(21).body).await, busy);
+    assert_eq!(photo_drop(&s, &alice, 21).await, busy);
+    // A retry of what is already there is not a write.
+    assert_eq!(photo_upload(&s, &alice, 20, &photo(20).body).await.0, 200);
+    assert_photo(&s, &bob, account(&alice), &photo(20), "the twentieth").await;
+    // Reads: the window is filled directly; the next request is refused
+    // and takes nothing, another member is not affected, and the directory
+    // budget is untouched by any of it.
+    let directory = |name: &'static str| {
+        let db = s.db.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT directory_count FROM id_memberships WHERE name=$1")
+                .bind(name)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(directory("bob_budget").await, 1, "the card alone");
+    sqlx::query("UPDATE id_avatar_budget SET read_count=600, read_window=floor(extract(epoch FROM clock_timestamp()))::bigint WHERE membership=(SELECT membership FROM id_memberships WHERE name='bob_budget')")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(photo_ask(&s, &bob, account(&alice), None).await, busy);
+    let (status, body) = photo_file(&s, &bob, account(&alice), "small").await;
+    assert_eq!(
+        (status, serde_json::from_slice::<Value>(&body).unwrap()),
+        busy
+    );
+    let reads: i64 = sqlx::query_scalar("SELECT read_count FROM id_avatar_budget WHERE membership=(SELECT membership FROM id_memberships WHERE name='bob_budget')")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(reads, 600, "a refused request takes nothing");
+    // A file that is not there is a read like any other: asking for it
+    // again and again runs into the same limit.
+    let before: i64 = sqlx::query_scalar("SELECT read_count FROM id_avatar_budget WHERE membership=(SELECT membership FROM id_memberships WHERE name='alice_budget')")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(photo_file(&s, &alice, account(&bob), "small").await.0, 404);
+    assert_eq!(
+        photo_file(&s, &alice, &"cd".repeat(32), "large").await.0,
+        404
+    );
+    let after: i64 = sqlx::query_scalar("SELECT read_count FROM id_avatar_budget WHERE membership=(SELECT membership FROM id_memberships WHERE name='alice_budget')")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(after, before + 2);
+    assert_eq!(photo_ask(&s, &alice, account(&alice), None).await.0, 200);
+    // An hour later the window is new.
+    sqlx::query("UPDATE id_avatar_budget SET read_window=read_window-3600")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(photo_ask(&s, &bob, account(&alice), None).await.0, 200);
+    // A clock that went back refuses.
+    sqlx::query("UPDATE id_avatar_budget SET read_window=read_window+100000")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(photo_ask(&s, &bob, account(&alice), None).await, busy);
+}
+
+async fn server_with_photo_bytes(bytes: i64) -> Server {
+    let (db, _) = database().await;
+    paranoid_server::identity_v3::initialize(
+        &db,
+        REALM,
+        &"a".repeat(64),
+        &paranoid_key_protocol::network::DEVNET,
+    )
+    .await
+    .unwrap();
+    let timing = paranoid_server::identity_v3::Timing {
+        registry_period: std::time::Duration::from_millis(200),
+        avatar_bytes: bytes,
+        ..Default::default()
+    };
+    serve_timed(db, None, Arc::new(FakeRegistry::default()), timing).await
+}
+
+#[tokio::test]
+async fn the_photos_of_a_server_have_a_total_limit() {
+    let (a, b) = (photo_of_sizes(1, 500, 9000), photo_of_sizes(2, 400, 8000));
+    let size = |p: &Photo| (p.small.len() + p.large.len()) as i64;
+    // Room for both but for one byte.
+    let s = server_with_photo_bytes(size(&a) + size(&b) - 1).await;
+    let alice = member(&s, "alice_quota").await;
+    let bob = member(&s, "bob_quota").await;
+    assert_eq!(photo_upload(&s, &alice, 1, &a.body).await.0, 200);
+    assert_eq!(
+        photo_upload(&s, &bob, 1, &b.body).await,
+        (507, json!({"error": "quota_exceeded"}))
+    );
+    assert_no_photo(&s, &alice, account(&bob), "refused for the limit").await;
+    // A member's own photo is replaced within the limit: what it had does
+    // not count against what it brings.
+    assert_eq!(photo_upload(&s, &alice, 2, &a.body).await.0, 200);
+    // One byte less fits; so does the first after a drop made room.
+    let smaller = photo_of_sizes(2, 399, 8000);
+    assert_eq!(photo_upload(&s, &bob, 1, &smaller.body).await.0, 200);
+    assert_eq!(photo_drop(&s, &alice, 3).await.0, 200);
+    assert_eq!(photo_upload(&s, &bob, 2, &b.body).await.0, 200);
+    assert_photo(&s, &alice, account(&bob), &b, "after room was made").await;
+
+    // The total the server keeps is what the table holds, after uploads,
+    // a replacement, a drop and a refusal.
+    let (kept, held): (i64, i64) = sqlx::query_as("SELECT (SELECT bytes FROM id_avatar_total),coalesce(sum(octet_length(small)+octet_length(large)),0)::bigint FROM id_avatars")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!((kept, held), (size(&b), size(&b)));
+
+    // A limit of zero turns photos off, for photos the server already has
+    // too: nothing is accepted and nothing is served, the server says so,
+    // and a member can still have its files dropped.
+    let (db, registry) = (s.db.clone(), s.registry.clone());
+    drop(s);
+    let timing = paranoid_server::identity_v3::Timing {
+        registry_period: std::time::Duration::from_millis(200),
+        avatar_bytes: 0,
+        ..Default::default()
+    };
+    let off = serve_timed(db, None, registry, timing).await;
+    let (alice, bob) = (
+        Member {
+            session: open_session(&off, &alice.device).await,
+            ..alice
+        },
+        Member {
+            session: open_session(&off, &bob.device).await,
+            ..bob
+        },
+    );
+    assert_no_photo(&off, &alice, account(&bob), "photos are off").await;
+    assert_no_photo(&off, &bob, account(&bob), "photos are off, the owner").await;
+    assert_eq!(
+        photo_upload(&off, &alice, 4, &a.body).await,
+        (404, json!({"error": "avatars_disabled"}))
+    );
+    assert_eq!(photo_drop(&off, &bob, 3).await.0, 200);
+    let kept: i64 = sqlx::query_scalar("SELECT bytes FROM id_avatar_total")
+        .fetch_one(&off.db)
+        .await
+        .unwrap();
+    assert_eq!(kept, 0);
+    let health: Value = off
+        .http
+        .get(format!("{}/health", off.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["avatars"], "off");
+}
+
+#[tokio::test]
+async fn deleting_the_account_deletes_its_photo() {
+    let s = server().await;
+    let alice = member(&s, "alice_gone").await;
+    let bob = member(&s, "bob_gone").await;
+    assert_eq!(photo_upload(&s, &alice, 1, &photo(1).body).await.0, 200);
+    assert_eq!(photo_upload(&s, &bob, 1, &photo(2).body).await.0, 200);
+    let (status, v) = session_json(
+        &s,
+        &alice.device,
+        &alice.session,
+        "/v3/account/delete",
+        &json!({"name": "alice_gone"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT m.name FROM id_avatars v JOIN id_memberships m USING(membership) ORDER BY 1",
+    )
+    .fetch_all(&s.db)
+    .await
+    .unwrap();
+    assert_eq!(left, ["bob_gone"]);
+    let budgets: i64 = sqlx::query_scalar("SELECT count(*) FROM id_avatar_budget")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(budgets, 1);
+    assert_no_photo(&s, &bob, account(&alice), "deleted").await;
+    let total = |s: &Server| {
+        let db = s.db.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT bytes FROM id_avatar_total")
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+    let bobs = photo(2);
+    assert_eq!(
+        total(&s).await,
+        (bobs.small.len() + bobs.large.len()) as i64
+    );
+
+    // A member the operator removed keeps a row without files after the
+    // next start: its serial stays, its picture does not.
+    sqlx::query("UPDATE id_memberships SET state='banned' WHERE name='bob_gone'")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let s = restarted(s, None).await;
+    let kept: Vec<(i64, bool, bool, bool)> = sqlx::query_as(
+        "SELECT serial,manifest IS NULL,small IS NULL,large IS NULL FROM id_avatars",
+    )
+    .fetch_all(&s.db)
+    .await
+    .unwrap();
+    assert_eq!(kept, [(1, true, true, true)]);
+    assert_eq!(total(&s).await, 0);
+}
+
+/// A signed `GET` inside the session, with its JSON answer.
+async fn session_read(
+    s: &Server,
+    d: &Identity,
+    session: &paranoid_key_protocol::SessionV2,
+    path: &str,
+) -> (u16, Value) {
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let bytes = session.bytes(&nonce, "GET", path, &paranoid_key_protocol::digest(b""));
+    let sig = Ed25519SecretKey::from_base64(&d.auth_secret)
+        .unwrap()
+        .sign(&bytes)
+        .to_base64();
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let r = s
+        .http
+        .get(format!("{}{path}", s.url))
+        .header(
+            "authorization",
+            format!("ParanoidSessionV2 {}.{nonce}.{sig}", session.id),
+        )
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or(Value::Null))
+}
+
+async fn signals(s: &Server, from: &Member, body: Value) -> (u16, Value) {
+    session_json(s, &from.device, &from.session, "/v2/signals", &body).await
+}
+
+fn live_to(to: &Member, bytes: &[u8]) -> Value {
+    use base64::Engine;
+    json!({"recipient": to.device.credential.account, "kept": false,
+        "ciphertext": base64::engine::general_purpose::STANDARD.encode(bytes)})
+}
+
+fn note_to(to: &Member, version: i64, bytes: &[u8]) -> Value {
+    use base64::Engine;
+    json!({"recipient": to.device.credential.account, "kept": true, "version": version,
+        "ciphertext": base64::engine::general_purpose::STANDARD.encode(bytes)})
+}
+
+/// The signals of `m`'s next answer to `GET /v2/messages?signals=1`.
+async fn signals_of(s: &Server, m: &Member) -> Vec<Value> {
+    let (status, v) =
+        session_read(s, &m.device, &m.session, "/v2/messages?after=0&signals=1").await;
+    assert_eq!(status, 200, "{v}");
+    v["signals"].as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn signals_are_forwarded_live_once_and_kept_notes_until_acknowledged() {
+    let s = server().await;
+    let health: Value = s
+        .http
+        .get(format!("{}/health", s.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["signals"], "signals-v1");
+    let anna = member(&s, "anna").await;
+    let boris = member(&s, "boris").await;
+    let from_anna = anna.device.credential.account.clone();
+
+    // A live signal is in one answer that asks for signals, and then gone.
+    let (status, v) = signals(&s, &anna, json!({"signals": [live_to(&boris, b"typing")]})).await;
+    assert_eq!((status, v["results"].clone()), (200, json!(["ok"])), "{v}");
+    let (status, plain) =
+        session_read(&s, &boris.device, &boris.session, "/v2/messages?after=0").await;
+    assert_eq!(status, 200);
+    assert!(plain.get("signals").is_none(), "{plain}");
+    let got = signals_of(&s, &boris).await;
+    assert_eq!(
+        got,
+        vec![json!({"sender": from_anna, "ciphertext": "dHlwaW5n", "kept": false})]
+    );
+    assert!(signals_of(&s, &boris).await.is_empty());
+
+    // A kept note is served until its version is acknowledged; a version
+    // not above the one held is stale.
+    let (_, v) = signals(&s, &anna, json!({"signals": [note_to(&boris, 5, b"seen")]})).await;
+    assert_eq!(v["results"], json!(["ok"]));
+    let (_, v) = signals(
+        &s,
+        &anna,
+        json!({"signals": [note_to(&boris, 5, b"seen"), note_to(&boris, 4, b"old")]}),
+    )
+    .await;
+    assert_eq!(v["results"], json!(["stale", "stale"]));
+    let note = json!({"sender": from_anna, "ciphertext": "c2Vlbg==", "kept": true, "version": 5});
+    assert_eq!(signals_of(&s, &boris).await, vec![note.clone()]);
+    assert_eq!(signals_of(&s, &boris).await, vec![note]);
+    // Acknowledging another version, or as the sender, changes nothing.
+    let (_, v) = signals(
+        &s,
+        &boris,
+        json!({"ack": [{"sender": from_anna, "version": 4}]}),
+    )
+    .await;
+    assert_eq!(v["results"], json!([]));
+    let (_, v) = signals(
+        &s,
+        &anna,
+        json!({"ack": [{"sender": boris.device.credential.account, "version": 5}]}),
+    )
+    .await;
+    assert_eq!(v["results"], json!([]));
+    assert_eq!(signals_of(&s, &boris).await.len(), 1);
+    let (status, _) = signals(
+        &s,
+        &boris,
+        json!({"ack": [{"sender": from_anna, "version": 5}]}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(signals_of(&s, &boris).await.is_empty());
+    // Acknowledged, the version still holds an older note back.
+    let (_, v) = signals(&s, &anna, json!({"signals": [note_to(&boris, 5, b"seen")]})).await;
+    assert_eq!(v["results"], json!(["stale"]));
+    let (_, v) = signals(
+        &s,
+        &anna,
+        json!({"signals": [note_to(&boris, 6, b"later")]}),
+    )
+    .await;
+    assert_eq!(v["results"], json!(["ok"]));
+    assert_eq!(signals_of(&s, &boris).await[0]["version"], 6);
+
+    // Someone who is not a member is gone, for that signal only.
+    let stranger = json!({"recipient": "c".repeat(64), "kept": false, "ciphertext": "AQ=="});
+    let (_, v) = signals(
+        &s,
+        &anna,
+        json!({"signals": [stranger, live_to(&boris, b"x")]}),
+    )
+    .await;
+    assert_eq!(v["results"], json!(["gone", "ok"]));
+
+    // Signals are not messages: no record, no sequence.
+    let records: i64 = sqlx::query_scalar("SELECT count(*) FROM ss_messages")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(records, 0);
+
+    // What is not a signal is refused whole.
+    let big = vec![0u8; 257];
+    let mut many = Vec::new();
+    for _ in 0..65 {
+        many.push(live_to(&boris, b"x"));
+    }
+    let own = json!({"recipient": from_anna, "kept": false, "ciphertext": "AQ=="});
+    for body in [
+        json!({"signals": [{"recipient": boris.device.credential.account, "kept": true, "ciphertext": "AQ=="}]}),
+        json!({"signals": [{"recipient": boris.device.credential.account, "kept": false, "version": 1, "ciphertext": "AQ=="}]}),
+        json!({"signals": [note_to(&boris, 0, b"x")]}),
+        json!({"signals": [note_to(&boris, 1 << 53, b"x")]}),
+        json!({"signals": [live_to(&boris, &big)]}),
+        json!({"signals": [live_to(&boris, b"")]}),
+        json!({"signals": [own]}),
+        json!({"signals": many}),
+        json!({"ack": [{"sender": "x", "version": 1}]}),
+        json!({"ack": [[from_anna, 6]]}),
+        json!({"signals": [{"recipient": boris.device.credential.account, "kept": false, "version": null, "ciphertext": "AQ=="}]}),
+        json!({"other": []}),
+    ] {
+        let (status, v) = signals(&s, &anna, body.clone()).await;
+        assert_eq!(status, 400, "{body}: {v}");
+    }
+    let (status, _) = session_read(
+        &s,
+        &boris.device,
+        &boris.session,
+        "/v2/messages?after=0&signals=2",
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // A pair has 20 signals a minute.
+    let mut results = Vec::new();
+    for _ in 0..2 {
+        let batch: Vec<Value> = (0..15).map(|_| live_to(&boris, b"t")).collect();
+        let (_, v) = signals(&s, &anna, json!({"signals": batch})).await;
+        results.extend(v["results"].as_array().unwrap().clone());
+    }
+    let ok = results.iter().filter(|r| *r == "ok").count();
+    // Seven went before this minute: refused requests and the one to a
+    // stranger take nothing from it.
+    assert_eq!(ok, 20 - 7, "{results:?}");
+    assert!(results[ok..].iter().all(|r| r == "limit"), "{results:?}");
+    let (_, v) = signals(&s, &boris, json!({"signals": [live_to(&anna, b"t")]})).await;
+    assert_eq!(v["results"], json!(["ok"]));
+
+    // A row past its 30 days holds no version back, and its place is freed.
+    // (Anna's minute toward Boris is spent above.)
+    let (_, v) = signals(&s, &boris, json!({"signals": [note_to(&anna, 5, b"b")]})).await;
+    assert_eq!(v["results"], json!(["ok"]));
+    sqlx::query("UPDATE ss_signal_notes SET updated=updated-2678400")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (_, v) = signals(&s, &boris, json!({"signals": [note_to(&anna, 1, b"b")]})).await;
+    assert_eq!(v["results"], json!(["ok"]));
+    let rows = |who: String| {
+        sqlx::query_scalar::<_, i64>("SELECT rows FROM ss_signal_totals WHERE sender=$1")
+            .bind(who)
+            .fetch_one(&s.db)
+    };
+    assert_eq!(
+        rows(boris.device.credential.account.clone()).await.unwrap(),
+        1
+    );
+    // Anna's expired row still counts for the server until a sweep.
+    assert_eq!(rows("server".to_owned()).await.unwrap(), 2);
+    // The hourly sweep takes it off the totals of its sender and of the
+    // server, and leaves the live row.
+    assert_eq!(paranoid_server::sweep_signal_notes(&s.db).await.unwrap(), 1);
+    assert_eq!(rows("server".to_owned()).await.unwrap(), 1);
+    assert_eq!(
+        rows(anna.device.credential.account.clone()).await.unwrap(),
+        0
+    );
+    assert_eq!(paranoid_server::sweep_signal_notes(&s.db).await.unwrap(), 0);
+    // A note of Anna's again, so that her deletion below has rows of hers
+    // as sender and as recipient to take.
+    sqlx::query("INSERT INTO ss_signal_notes VALUES($1,$2,1,'\\x00',$3)")
+        .bind(&anna.device.credential.account)
+        .bind(&boris.device.credential.account)
+        .bind(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64,
+        )
+        .execute(&s.db)
+        .await
+        .unwrap();
+
+    // The notes of a deleted account go with it.
+    let (status, v) = session_json(
+        &s,
+        &anna.device,
+        &anna.session,
+        "/v3/account/delete",
+        &json!({"name": "anna"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM ss_signal_notes")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn a_live_signal_ends_a_wait_that_asked_for_signals_and_a_kept_note_does_not() {
+    // With the tick past the wait, only a wake ends a wait early; each step
+    // waits for the note that says the long poll waits (`Timing::looks`).
+    static NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let timing = paranoid_server::identity_v3::Timing {
+        registry_period: std::time::Duration::from_millis(200),
+        wait: std::time::Duration::from_secs(4),
+        tick: std::time::Duration::from_secs(30),
+        looks: Some(&NOTES),
+        ..Default::default()
+    };
+    let (db, _) = database().await;
+    paranoid_server::identity_v3::initialize(
+        &db,
+        REALM,
+        &"a".repeat(64),
+        &paranoid_key_protocol::network::DEVNET,
+    )
+    .await
+    .unwrap();
+    let s = Arc::new(serve_timed(db, None, Arc::new(FakeRegistry::default()), timing).await);
+    let anna = Arc::new(member(&s, "anna").await);
+    let boris = Arc::new(member(&s, "boris").await);
+    let wait = |path: &'static str| {
+        let (s, boris) = (s.clone(), boris.clone());
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let (status, v) = session_read(&s, &boris.device, &boris.session, path).await;
+            assert_eq!(status, 200, "{v}");
+            (started.elapsed(), v)
+        })
+    };
+    let waits = |boris: &Member| {
+        let note = format!("wait {}", boris.device.credential.account);
+        NOTES.lock().unwrap().iter().filter(|n| **n == note).count()
+    };
+    // Until the long poll of Boris has started to wait `times` times.
+    let waiting_for = |times: usize| {
+        let boris = boris.clone();
+        async move {
+            for _ in 0..500 {
+                if waits(&boris) >= times {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("the long poll never started to wait");
+        }
+    };
+
+    // A kept note comes with the answer, but does not end the wait.
+    let waiting = wait("/v2/events?after=0&signals=1");
+    waiting_for(1).await;
+    let (_, v) = signals(&s, &anna, json!({"signals": [note_to(&boris, 1, b"n")]})).await;
+    assert_eq!(v["results"], json!(["ok"]));
+    let (took, v) = waiting.await.unwrap();
+    assert!(took >= std::time::Duration::from_secs(3), "{took:?}");
+    assert_eq!(v["signals"].as_array().unwrap().len(), 1, "{v}");
+
+    // A live signal ends it at once.
+    let waiting = wait("/v2/events?after=0&signals=1");
+    waiting_for(2).await;
+    signals(&s, &anna, json!({"signals": [live_to(&boris, b"typing")]})).await;
+    let (took, v) = waiting.await.unwrap();
+    assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    assert!(v["signals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|signal| signal["kept"] == false));
+
+    // A wait that did not ask for signals is not ended by one.
+    let waiting = wait("/v2/events?after=0");
+    waiting_for(3).await;
+    signals(&s, &anna, json!({"signals": [live_to(&boris, b"typing")]})).await;
+    let (took, v) = waiting.await.unwrap();
+    assert!(took >= std::time::Duration::from_secs(3), "{took:?}");
+    assert!(v.get("signals").is_none(), "{v}");
+}
+
+async fn attachments(s: &Server, m: &Member, body: Value) -> (u16, Value) {
+    session_json(s, &m.device, &m.session, "/v2/attachments", &body).await
+}
+
+/// A reservation for `recipient` (a padded size of 4096).
+async fn reserve(s: &Server, m: &Member, id: &str, recipient: &str) -> (u16, Value) {
+    attachments(
+        s,
+        m,
+        json!({"op":"create","id":id,"recipient":recipient,"size":4096}),
+    )
+    .await
+}
+
+/// ADR-0042: a reservation tells whether the recipient's app reads albums,
+/// as the app said before it was made, and a retry answers the same.
+#[tokio::test]
+async fn a_reservation_tells_whether_the_recipients_app_reads_albums() {
+    let s = server().await;
+    let alice = member(&s, "alice_album").await;
+    let bob = member(&s, "bob_album").await;
+    for m in [&alice, &bob] {
+        let (status, v) = attachments(&s, m, json!({"op":"capable"})).await;
+        assert_eq!(status, 200, "{v}");
+    }
+    // Unknown fields are refused and record nothing.
+    let (status, v) = attachments(&s, &bob, json!({"op":"albums_capable","enabled":false})).await;
+    assert_eq!(status, 400, "{v}");
+    let first = uuid::Uuid::new_v4().to_string();
+    let (status, v) = reserve(&s, &alice, &first, account(&bob)).await;
+    assert_eq!((status, &v["albums"]), (200, &json!(false)), "{v}");
+
+    let (status, v) = attachments(&s, &bob, json!({"op":"albums_capable"})).await;
+    assert_eq!((status, v), (200, json!({"albums_capable": true})));
+    // Saying it again changes nothing.
+    let (status, v) = attachments(&s, &bob, json!({"op":"albums_capable"})).await;
+    assert_eq!((status, v), (200, json!({"albums_capable": true})));
+    let second = uuid::Uuid::new_v4().to_string();
+    let (status, v) = reserve(&s, &alice, &second, account(&bob)).await;
+    assert_eq!((status, &v["albums"]), (200, &json!(true)), "{v}");
+    // An exact retry answers what was stored with the reservation, also
+    // for the one made before the app said it.
+    let (status, v) = reserve(&s, &alice, &first, account(&bob)).await;
+    assert_eq!(
+        (status, v),
+        (
+            200,
+            json!({"id":first,"chunks":1,"completed":false,"albums":false})
+        )
+    );
+    let (status, v) = reserve(&s, &alice, &second, account(&bob)).await;
+    assert_eq!(
+        (status, v),
+        (
+            200,
+            json!({"id":second,"chunks":1,"completed":false,"albums":true})
+        )
+    );
+    // The flag is the caller's own: Alice's app did not say it.
+    let third = uuid::Uuid::new_v4().to_string();
+    let (status, v) = reserve(&s, &bob, &third, account(&alice)).await;
+    assert_eq!((status, &v["albums"]), (200, &json!(false)), "{v}");
+}
+
+/// ADR-0042: the flag belongs to the account's current phone and goes with
+/// the account.
+#[tokio::test]
+async fn the_album_flag_goes_with_a_replaced_phone_and_a_deleted_account() {
+    let s = server().await;
+    let alice = member(&s, "alice_albflag").await;
+    let bob = member(&s, "bob_albflag").await;
+    for m in [&alice, &bob] {
+        for op in ["capable", "albums_capable"] {
+            let (status, v) = attachments(&s, m, json!({"op":op})).await;
+            assert_eq!(status, 200, "{v}");
+        }
+    }
+    let flags = |s: &Server| {
+        let db = s.db.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT account FROM ss_album_clients ORDER BY 1")
+                .fetch_all(&db)
+                .await
+                .unwrap()
+        }
+    };
+    let mut both = vec![account(&alice).to_string(), account(&bob).to_string()];
+    both.sort();
+    assert_eq!(flags(&s).await, both);
+
+    // Bob's account moves to another phone: its app has not said it.
+    let new = device();
+    let (status, v) = call(&s, &bob.user, &new, Purpose::Replace, "1", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    let bob_new = Member {
+        session: open_session(&s, &new).await,
+        device: new,
+        user: bob.user,
+    };
+    let (status, v) = attachments(&s, &bob_new, json!({"op":"capable"})).await;
+    assert_eq!(status, 200, "{v}");
+    let id = uuid::Uuid::new_v4().to_string();
+    let (status, v) = reserve(&s, &alice, &id, account(&bob_new)).await;
+    assert_eq!((status, &v["albums"]), (200, &json!(false)), "{v}");
+    // The old phone's flag goes when the server next cleans up, as at a
+    // start.
+    let s = restarted(s, None).await;
+    assert_eq!(flags(&s).await, [account(&alice).to_string()]);
+
+    // Deleting the account deletes its flag at once.
+    let alice = Member {
+        session: open_session(&s, &alice.device).await,
+        ..alice
+    };
+    let (status, v) = session_json(
+        &s,
+        &alice.device,
+        &alice.session,
+        "/v3/account/delete",
+        &json!({"name": "alice_albflag"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert!(flags(&s).await.is_empty());
+}
+
+/// ADR-0042: `account-delete` on a database the server with albums has not
+/// started on yet: the flag table is not there, and deletion still works.
+#[tokio::test]
+async fn an_account_is_deleted_before_the_album_table_exists() {
+    let s = server().await;
+    let _alice = member(&s, "alice_noalb").await;
+    sqlx::query("DROP TABLE ss_album_clients")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert!(
+        paranoid_server::account_deletion::delete_by_name(&s.db, "alice_noalb")
+            .await
+            .unwrap()
+    );
+}

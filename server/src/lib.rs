@@ -1,0 +1,122 @@
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+pub mod account_deletion;
+mod attachments;
+mod avatars;
+mod group_calls;
+mod groups;
+pub use attachments::Limits as AttachmentLimits;
+mod admission;
+pub mod android_updates;
+pub mod call_media;
+pub mod capacity;
+pub mod helper;
+mod identity_directory;
+pub mod identity_v3;
+pub mod limited_accept;
+mod message_store;
+mod pending;
+mod protected_names;
+pub mod push_fcm;
+pub mod push_relay;
+pub mod registrar;
+pub mod registry_feed;
+pub mod reports;
+pub mod self_service;
+mod self_service_http;
+pub use self_service_http::request_seconds;
+mod self_service_messages;
+mod signals;
+mod status;
+mod trial;
+pub use status::RELEASE;
+/// The hourly sweep of last seen notes (ADR-0039), in portions; public for
+/// the tests only.
+#[doc(hidden)]
+pub async fn sweep_signal_notes(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
+    signals::sweep_portions(pool).await
+}
+mod voice_turn;
+mod waiters;
+
+#[derive(Debug)]
+struct Failure(StatusCode, &'static str);
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        (self.0, Json(serde_json::json!({"error":self.1}))).into_response()
+    }
+}
+impl From<sqlx::Error> for Failure {
+    fn from(_: sqlx::Error) -> Self {
+        Self(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable")
+    }
+}
+fn invalid() -> Failure {
+    Failure(StatusCode::BAD_REQUEST, "invalid_envelope")
+}
+/// Body of `POST /v2/messages`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Submission {
+    id: String,
+    recipient: String,
+    ciphertext: String,
+    /// Which wake the recipient gets (ADR-0023); `message` when missing.
+    #[serde(default)]
+    wake: push_relay::WakeKind,
+}
+/// Query of `GET /v2/messages` and `GET /v2/events`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cursor {
+    #[serde(default)]
+    after: i64,
+    limit: Option<i64>,
+    /// `1`: the answer carries `signals` (ADR-0039), on a server that has them.
+    signals: Option<u8>,
+}
+impl Cursor {
+    /// Whether the query is valid apart from `after` and `limit`.
+    fn valid_signals(&self) -> bool {
+        self.signals.is_none_or(|value| value == 1)
+    }
+}
+
+/// A database is acceptable only through a private Unix socket in a
+/// `paranoid-*` directory (mode 0700), or, with `ci`, the fixed disposable CI
+/// service.
+pub fn development_database_allowed(options: &sqlx::postgres::PgConnectOptions, ci: bool) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(socket) = options.get_socket() {
+        let Some(parent) = socket.parent() else {
+            return false;
+        };
+        if !socket.is_absolute()
+            || !parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("paranoid-"))
+        {
+            return false;
+        }
+        let (Ok(s), Ok(p)) = (
+            std::fs::symlink_metadata(socket),
+            std::fs::symlink_metadata(parent),
+        ) else {
+            return false;
+        };
+        return s.is_dir()
+            && p.is_dir()
+            && s.mode() & 0o777 == 0o700
+            && p.mode() & 0o777 == 0o700
+            && s.uid() == p.uid();
+    }
+    // Explicitly opted-in disposable CI service only; never arbitrary remote URLs.
+    ci && options.get_host() == "127.0.0.1"
+        && options.get_port() == 5432
+        && options.get_database() == Some("paranoid_test")
+        && options.get_username() == "paranoid_test"
+}

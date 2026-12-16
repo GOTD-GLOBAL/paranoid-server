@@ -1,0 +1,740 @@
+#!/usr/bin/env bash
+# ParanoID one-touch server installer (RFC-0027 identity-v3, private Devnet test scope).
+#
+# Run as root on a fresh Ubuntu 24.04+/Debian 13+ host whose public IPv4 is assigned to
+# a local interface. Installs PostgreSQL (private Unix socket only), the ParanoID server,
+# a coturn voice relay and a ufw firewall, all as dedicated system users.
+#
+#   install.sh --binary ./paranoid-server [--ip 203.0.113.10] [--registrar-keypair ./registrar.json]
+#
+# --registrar-keypair installs the Solana keypair of the nickname registrar (ADR-0026): the
+# server then approves and pays for nickname registrations. Only the project's own server
+# has that key. It is kept across runs like the TLS key.
+#
+# Idempotent and non-destructive: a second run upgrades the binary and restarts services,
+# but NEVER re-initializes the database, regenerates the TLS key (the app pins it) or the
+# TURN secret. It never deletes data. Prints the public connection descriptor last.
+set -euo pipefail
+umask 077
+
+# >>> arguments (crates/engine/tests/install.rs runs this block with a stand-in server binary)
+# ADMIN_MODE: empty (no administrator option), "set" (--admin) or "if-none" (--admin-if-none).
+# ADMIN_KEY: the public administration key of that administrator (--admin-key, ADR-0028).
+# TRIAL: until when a trial server admits new members, in Unix seconds (--trial-until, #439).
+BINARY="" IP="" REGISTRAR="" ADMIN="" ADMIN_MODE="" ADMIN_KEY="" TRIAL="" TRIAL_SET=""
+while [ $# -gt 0 ]; do
+  [ $# -ge 2 ] || { echo "argument without a value: $1" >&2; exit 2; }
+  case "$1" in
+    --binary) BINARY="$2"; shift 2 ;;
+    --ip) IP="$2"; shift 2 ;;
+    --registrar-keypair) REGISTRAR="$2"; shift 2 ;;
+    --admin) ADMIN="$2"; ADMIN_MODE=set; shift 2 ;;
+    --admin-if-none) ADMIN="$2"; ADMIN_MODE=if-none; shift 2 ;;
+    --admin-key) ADMIN_KEY="$2"; shift 2 ;;
+    --trial-until) TRIAL="$2"; TRIAL_SET=1; shift 2 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+[ -n "$BINARY" ] && [ -f "$BINARY" ] || { echo "--binary <paranoid-server> required" >&2; exit 2; }
+# Seconds the server reads as a positive 64-bit number: at most 18 digits, no leading zero.
+# `off` is the operator's word that the trial is over (release 25 or later).
+if [ -n "$TRIAL_SET" ] && ! [[ "$TRIAL" =~ ^([1-9][0-9]{0,17}|off)$ ]]; then
+  echo "--trial-until takes Unix seconds or off" >&2; exit 2
+fi
+# The administration key signs the administrator's commands to the root helper: 64
+# lowercase hex digits, and only together with the administrator it belongs to.
+if [ -n "$ADMIN_KEY" ]; then
+  case "$ADMIN_KEY" in *[!0-9a-f]*) echo "--admin-key takes 64 lowercase hex digits" >&2; exit 2 ;; esac
+  [ "${#ADMIN_KEY}" = 64 ] || { echo "--admin-key takes 64 lowercase hex digits" >&2; exit 2; }
+  [ -n "$ADMIN_MODE" ] || { echo "--admin-key needs --admin or --admin-if-none" >&2; exit 2; }
+fi
+# The file itself, also when it is named without a directory: never a program of the
+# same name on PATH.
+case "$BINARY" in /*) ;; *) BINARY="$PWD/$BINARY" ;; esac
+if [ -n "$ADMIN_MODE" ]; then
+  # The same check the server makes when it starts: a canonical owner address of 32 bytes.
+  # Made here, before anything on the host changes; an empty value is not an omission.
+  # A binary that is not executable (the app's payload is packed without that bit) is run
+  # from a private copy and stays as it is. The copy lies beside the binary, in the
+  # directory the payload was unpacked to, not in the temporary directory, which a host
+  # may mount noexec.
+  CHECKER="$BINARY"
+  if [ ! -x "$BINARY" ]; then
+    CHECKER=$(mktemp -p "$(dirname "$BINARY")" .paranoid-server-check.XXXXXX)
+    cp "$BINARY" "$CHECKER"
+    chmod 0700 "$CHECKER"
+  fi
+  # A binary that does not run here is another failure than a bad address.
+  ADMIN_OK=unknown
+  if "$CHECKER" voice-turn-capabilities >/dev/null 2>&1; then
+    ADMIN_OK=no
+    if [ -n "$ADMIN" ] && "$CHECKER" check-administrator "$ADMIN" >/dev/null 2>&1; then ADMIN_OK=yes; fi
+  fi
+  if [ "$CHECKER" != "$BINARY" ]; then rm -f "$CHECKER"; fi
+  [ "$ADMIN_OK" != unknown ] || { echo "the server binary does not run on this host" >&2; exit 3; }
+  [ "$ADMIN_OK" = yes ] || { echo "an administrator option takes an owner address" >&2; exit 2; }
+  # A closed server is somebody's own; the registrar is the project's open server.
+  [ -z "$REGISTRAR" ] || { echo "an administrator and --registrar-keypair exclude each other" >&2; exit 2; }
+fi
+# <<< arguments
+[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 2; }
+if [ -z "$IP" ]; then
+  ROUTE=$(ip -4 route get 1.1.1.1)
+  IP=$(awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}' <<<"$ROUTE")
+fi
+[[ "$IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "cannot determine public IPv4; pass --ip" >&2; exit 2; }
+# Capture first: `cmd | grep -q` under pipefail fails with SIGPIPE when grep exits early.
+ADDRS=$(ip -4 -o addr show)
+grep -q " $IP/" <<<"$ADDRS" || { echo "$IP is not assigned to a local interface (NAT is unsupported)" >&2; exit 2; }
+case "$IP" in 10.*|127.*|169.254.*|172.1[6-9].*|172.2?.*|172.3[01].*|192.168.*|100.6[4-9].*|100.[7-9]?.*|100.1[01]?.*|100.12[0-7].*)
+  echo "$IP is not a public address" >&2; exit 2 ;; esac
+
+PORT=38444
+BASE=/var/lib/paranoid
+RUN="$BASE/paranoid-run"      # name must start with "paranoid-" (server guard)
+SOCK="$RUN/socket"
+ETC=/etc/paranoid
+OPT=/opt/paranoid
+PGETC=/etc/postgresql
+# A trial (#439), named now or kept in the configuration from an earlier run, needs a
+# server that knows it (release 21 or later): an older one would go on admitting new
+# members after the end. A kept end that is not Unix seconds stops the run here, before
+# anything changes: a rewrite would drop it and open the server.
+if [ -z "$TRIAL" ] && grep -q '^PARANOID_TRIAL_UNTIL=' "$ETC/identity.env" 2>/dev/null; then
+  KEPT_END=$(sed -n 's/^PARANOID_TRIAL_UNTIL=//p' "$ETC/identity.env" | tail -n 1)
+  [[ "$KEPT_END" =~ ^([1-9][0-9]{0,17}|off)$ ]] \
+    || { echo "PARANOID_TRIAL_UNTIL in $ETC/identity.env is not Unix seconds; pass --trial-until" >&2; exit 2; }
+fi
+if [ -n "$TRIAL" ] || grep -q '^PARANOID_TRIAL_UNTIL=' "$ETC/identity.env" 2>/dev/null; then
+  TRIAL_CHECK="$BINARY"
+  if [ ! -x "$BINARY" ]; then
+    TRIAL_CHECK=$(mktemp -p "$(dirname "$BINARY")" .paranoid-server-check.XXXXXX)
+    cp "$BINARY" "$TRIAL_CHECK"; chmod 0700 "$TRIAL_CHECK"
+  fi
+  TRIAL_RELEASE=$("$TRIAL_CHECK" release 2>/dev/null || true)
+  if [ "$TRIAL_CHECK" != "$BINARY" ]; then rm -f "$TRIAL_CHECK"; fi
+  NEEDED=21
+  # `off` is understood from release 25 on: the end named now, else the kept one.
+  if [ "${TRIAL:-${KEPT_END:-}}" = off ]; then NEEDED=25; fi
+  [[ "$TRIAL_RELEASE" =~ ^[0-9]{1,9}$ ]] && [ "$TRIAL_RELEASE" -ge "$NEEDED" ] \
+    || { echo "a trial server needs server release $NEEDED or later" >&2; exit 2; }
+fi
+SSHD=$(sshd -T 2>/dev/null || true); SSH_PORT=$(awk '/^port /{print $2; exit}' <<<"$SSHD"); SSH_PORT=${SSH_PORT:-22}
+log(){ printf '[paranoid] %s\n' "$*" >&2; }
+
+log "packages"
+export DEBIAN_FRONTEND=noninteractive
+# >>> package setup (crates/engine/tests/install.rs runs this block with stand-in tools)
+# The distribution starts its own PostgreSQL and coturn services when their
+# packages are installed; ParanoID does not use them and switches them off.
+# That is done only for a package this installer brings in, and only until
+# its setup is finished: $PENDING names such a package from before it is
+# installed until its service is disabled and confirmed off, so a run that
+# was interrupted or could not stop or disable the service is completed by
+# the next one. Then the
+# package moves to $DONE, and this installer never stops or disables the
+# distribution's service again: one that is active later was enabled by the
+# host's owner. A PostgreSQL or coturn that was on the host before ParanoID
+# is never touched either.
+DONE="$OPT/installed-packages"
+PENDING="$OPT/packages-pending"
+pending() { grep -qx "$1" "$PENDING" 2>/dev/null; }
+# Whether a distribution service of package $1 is active. "Yes" when that
+# cannot be told, so that nothing is recorded as done unconfirmed.
+distribution_active() {
+  local units
+  units=$(systemctl list-units --type=service --all --plain --no-legend "$1*" 2>/dev/null) || return 0
+  awk '$3 == "active" || $3 == "activating" {found = 1} END {exit !found}' <<<"$units"
+}
+# The server and the relay run as `paranoid` and `paranoid-turn`. On a host
+# with no trace of a ParanoID installation those accounts must not exist yet:
+# whoever made them would be given the database, the keys and the relay.
+if [ ! -f "$ETC/identity.env" ] && [ ! -s "$DONE" ] && [ ! -s "$PENDING" ]; then
+  for account in paranoid paranoid-turn; do
+    if getent passwd "$account" >/dev/null; then
+      log "the account $account exists on a host without ParanoID; nothing was changed"
+      exit 1
+    fi
+  done
+fi
+install -d -m 0755 "$OPT"
+DPKG=$(dpkg-query -W -f='${Package} ${db:Status-Status}\n') \
+  || { log "cannot list the installed packages; nothing was changed"; exit 1; }
+# An installation older than these records brought both packages in itself
+# and finished their setup long ago.
+if [ ! -f "$DONE" ] && [ -f "$ETC/identity.env" ]; then
+  printf 'postgresql\ncoturn\n' > "$DONE.new"
+  mv -f "$DONE.new" "$DONE"
+fi
+# $PENDING exists only while it names a package.
+if ! pending postgresql && ! grep -Eq '^postgresql(-[0-9]+)? installed$' <<<"$DPKG" \
+    && ! compgen -G "$PGETC/*/*" >/dev/null; then
+  echo postgresql >> "$PENDING"
+fi
+if ! pending coturn && ! grep -q '^coturn installed$' <<<"$DPKG"; then
+  echo coturn >> "$PENDING"
+fi
+# A fresh VPS often runs unattended upgrades right after boot; wait for its dpkg lock.
+APT=(apt-get -o DPkg::Lock::Timeout=900)
+# `update` takes the lists lock, which the timeout above may not cover: retry.
+for attempt in $(seq 1 60); do
+  "${APT[@]}" update -qq && break
+  [ "$attempt" = 60 ] && { log "apt-get update keeps failing"; exit 1; }
+  sleep 10
+done
+"${APT[@]}" install -y -qq postgresql coturn ufw openssl curl iproute2 unattended-upgrades bind9-dnsutils >/dev/null
+STUCK=""
+for package in postgresql coturn; do
+  pending "$package" || continue
+  # Done only once the service is disabled at boot and seen to be off. A
+  # stopped service that could not be disabled would come back after a
+  # reboot, so a failed command keeps the package pending too.
+  if ! systemctl disable --now "$package.service" >/dev/null 2>&1 || distribution_active "$package"; then
+    STUCK="$STUCK $package"
+    continue
+  fi
+  grep -qx "$package" "$DONE" 2>/dev/null || echo "$package" >> "$DONE"
+  { grep -vx "$package" "$PENDING" || true; } > "$PENDING.new"
+  mv -f "$PENDING.new" "$PENDING"
+done
+[ -s "$PENDING" ] || rm -f "$PENDING"
+[ -z "$STUCK" ] || { log "cannot switch off the distribution's service of:$STUCK; run the installer again"; exit 1; }
+# <<< package setup
+PGBINS=$(ls -d /usr/lib/postgresql/*/bin); PGBIN=$(sort -V <<<"$PGBINS" | tail -n 1)
+
+log "users and directories"
+id paranoid >/dev/null 2>&1 || useradd --system --home-dir "$BASE" --shell /usr/sbin/nologin paranoid
+id paranoid-turn >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin paranoid-turn
+install -d -m 0700 -o paranoid -g paranoid "$BASE" "$RUN" "$SOCK"
+install -d -m 0750 -o root -g paranoid "$ETC"
+install -d -m 0755 /opt/paranoid /opt/paranoid/bin
+
+log "server binary"
+install -m 0755 -o root -g root "$BINARY" /opt/paranoid/bin/paranoid-server.new
+mv -f /opt/paranoid/bin/paranoid-server.new /opt/paranoid/bin/paranoid-server
+# The root helper (ADR-0028) runs from a copy of its own. Only this installer, run as root
+# by the host's owner, replaces it: an automatic deployment (receive.sh) replaces the
+# server binary alone, so whatever it brings never runs as root.
+install -m 0755 -o root -g root "$BINARY" /opt/paranoid/bin/paranoid-helper.new
+mv -f /opt/paranoid/bin/paranoid-helper.new /opt/paranoid/bin/paranoid-helper
+
+log "TLS identity (kept across runs; the app pins its public key)"
+if [ ! -f "$ETC/tls/server.key" ]; then
+  install -d -m 0750 -o root -g paranoid "$ETC/tls"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -sha256 -days 825 \
+    -subj "/CN=ParanoID server" -addext "subjectAltName=IP:$IP" -addext "basicConstraints=critical,CA:FALSE" \
+    -addext "keyUsage=critical,digitalSignature" -addext "extendedKeyUsage=serverAuth" \
+    -keyout "$ETC/tls/server.key" -out "$ETC/tls/server.crt" >/dev/null 2>&1
+  chown root:paranoid "$ETC/tls/server.key" "$ETC/tls/server.crt"; chmod 0640 "$ETC/tls/server.key" "$ETC/tls/server.crt"
+fi
+# >>> certificate (crates/engine/tests/install.rs runs this block with a real openssl)
+# The certificate lasts 825 days and the apps check its dates, so it is renewed before it
+# ends: a new certificate for the same key, which is what the apps pin, so nobody has to do
+# or accept anything. This run renews one that has less than 60 days left; a weekly timer
+# (below) does the same from then on and restarts the server to load it.
+RENEW="$OPT/bin/renew-certificate"
+cat > "$RENEW.new" <<'EOF'
+#!/bin/sh
+# Renew the ParanoID server certificate when it has less than 60 days left: the same key,
+# the same name and address, 825 days more. Written by install.sh.
+#   renew-certificate ETC IP [restart]
+# With `restart` the server is restarted to load a renewed certificate. Until a restart
+# has succeeded it is owed: the mark below stays, and the next run with `restart` pays it,
+# whether the restart failed or the run that renewed (the installer's) never came to it.
+set -eu
+umask 077
+ETC=$1 IP=$2
+KEY="$ETC/tls/server.key" CRT="$ETC/tls/server.crt" OWED="$ETC/tls/restart-owed"
+[ -f "$KEY" ] && [ -f "$CRT" ] || exit 0
+if ! openssl x509 -in "$CRT" -noout -checkend 5184000 >/dev/null 2>&1; then
+  openssl req -x509 -new -key "$KEY" -sha256 -days 825 \
+    -subj "/CN=ParanoID server" -addext "subjectAltName=IP:$IP" -addext "basicConstraints=critical,CA:FALSE" \
+    -addext "keyUsage=critical,digitalSignature" -addext "extendedKeyUsage=serverAuth" \
+    -out "$CRT.new" >/dev/null 2>&1 || { rm -f "$CRT.new"; exit 1; }
+  # The new certificate carries the key the apps pin, or it is not used.
+  spki() { openssl x509 -in "$1" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum; }
+  [ "$(spki "$CRT")" = "$(spki "$CRT.new")" ] || { rm -f "$CRT.new"; exit 1; }
+  chown root:paranoid "$CRT.new"
+  chmod 0640 "$CRT.new"
+  # Marked before the certificate is in place, whoever runs this: from here on the server
+  # owes a restart. The installer pays it with its own restart of the server further down;
+  # if that run stops before it gets there, the weekly run finds the mark and restarts.
+  : > "$OWED"
+  mv -f "$CRT.new" "$CRT"
+fi
+if [ "${3:-}" = restart ] && [ -e "$OWED" ]; then
+  systemctl restart paranoid-server.service
+  rm -f "$OWED"
+fi
+EOF
+chmod 0755 "$RENEW.new"
+mv -f "$RENEW.new" "$RENEW"
+"$RENEW" "$ETC" "$IP"
+# <<< certificate
+PIN=$(openssl x509 -in "$ETC/tls/server.crt" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum | cut -d' ' -f1)
+REALM="https://$IP:$PORT"
+
+log "TURN secret (kept across runs)"
+if [ ! -f "$ETC/turn.secret" ]; then
+  openssl rand -hex 32 | tr -d '\n' > "$ETC/turn.secret"
+fi
+chown paranoid:paranoid "$ETC/turn.secret"; chmod 0400 "$ETC/turn.secret"
+
+if [ -n "$REGISTRAR" ]; then
+  log "nickname registrar keypair"
+  install -m 0400 -o paranoid -g paranoid "$REGISTRAR" "$ETC/registrar.json"
+fi
+
+log "PostgreSQL (private socket, no TCP)"
+if [ ! -f "$BASE/pgdata/PG_VERSION" ]; then
+  runuser -u paranoid -- "$PGBIN/initdb" -D "$BASE/pgdata" --auth-local=peer --auth-host=reject --no-locale -E UTF8 >/dev/null
+fi
+cat > /etc/systemd/system/paranoid-postgres.service <<EOF
+[Unit]
+Description=ParanoID private PostgreSQL
+After=network.target
+[Service]
+Type=simple
+User=paranoid
+ExecStart=$PGBIN/postgres -D $BASE/pgdata -k $SOCK -c listen_addresses= -c unix_socket_permissions=0700 -c max_connections=40 -c log_statement=none -c log_min_error_statement=panic
+KillMode=mixed
+KillSignal=SIGINT
+TimeoutStopSec=60
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=$BASE
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now paranoid-postgres.service >/dev/null
+for _ in $(seq 1 100); do runuser -u paranoid -- "$PGBIN/pg_isready" -h "$SOCK" -q && break; sleep 0.1; done
+runuser -u paranoid -- "$PGBIN/pg_isready" -h "$SOCK" -q || { log "PostgreSQL did not start"; exit 1; }
+DB_URL="postgresql://paranoid@localhost/paranoid?host=$SOCK"
+if [ "$(runuser -u paranoid -- "$PGBIN/psql" -h "$SOCK" -d postgres -Atqc "SELECT 1 FROM pg_database WHERE datname='paranoid'")" != 1 ]; then
+  runuser -u paranoid -- "$PGBIN/createdb" -h "$SOCK" paranoid
+fi
+
+# >>> configuration (crates/engine/tests/install.rs runs this block)
+# The administrator of a closed server (ADR-0018). --admin names one, also in place of
+# another. --admin-if-none names one only for a server that has none, so an update from
+# the app never takes a server from its administrator. A run with neither keeps the one
+# an earlier run set: a server never opens by being updated.
+#
+# One run at a time reads the administrator and replaces the file, whoever started it
+# (the app's installer job or an operator at a shell): otherwise an update that read the
+# old administrator could write it back over a handover that finished meanwhile.
+exec 7>>"$ETC/identity.lock"
+flock 7
+KEPT="" KEPT_KEY="" ADMIN_KEY="${ADMIN_KEY:-}"
+# The administrator this run names, before the server's own is read.
+NAMED="$ADMIN"
+# The operator's push relay choice (ADR-0023) survives a reinstall too.
+PUSH_RELAY=""
+# A trial server stays one when it is updated without --trial-until (#439).
+KEPT_TRIAL=""
+# The operator's limit for profile photos (ADR-0034), 0 for none, survives too.
+AVATAR_MB=""
+if [ -f "$ETC/identity.env" ]; then
+  KEPT=$(sed -n 's/^PARANOID_ADMIN_OWNER=//p' "$ETC/identity.env" | head -n 1)
+  PUSH_RELAY=$(sed -n 's/^PARANOID_PUSH_RELAY=//p' "$ETC/identity.env" | tail -n 1)
+  KEPT_KEY=$(sed -n 's/^PARANOID_ADMIN_KEY=//p' "$ETC/identity.env" | head -n 1)
+  KEPT_TRIAL=$(sed -n 's/^PARANOID_TRIAL_UNTIL=//p' "$ETC/identity.env" | tail -n 1)
+  AVATAR_MB=$(sed -n 's/^PARANOID_AVATAR_SERVER_MB=\([0-9]\{1,8\}\)$/\1/p' "$ETC/identity.env" | tail -n 1)
+fi
+TRIAL="${TRIAL:-$KEPT_TRIAL}"
+case "$ADMIN_MODE" in
+  set) ;;
+  if-none) [ -z "$KEPT" ] || ADMIN="$KEPT" ;;
+  *) ADMIN="$KEPT" ;;
+esac
+# The administration key (ADR-0028) is its administrator's. A run that names the
+# administrator the server has, or gets, sets the key it brings; an update from another
+# person's phone changes neither. A new administrator without a key leaves none: the
+# former one's key commands nothing any more.
+if [ -n "$ADMIN_KEY" ] && [ "$NAMED" = "$ADMIN" ]; then
+  :
+elif [ "$ADMIN" = "$KEPT" ]; then
+  ADMIN_KEY="$KEPT_KEY"
+else
+  ADMIN_KEY=""
+fi
+# Written whole beside the old file and moved over it in one step: a run that stops
+# here leaves the old configuration, administrator included.
+{
+cat <<EOF
+PARANOID_MODE=identity-v3
+PARANOID_DATABASE_URL=$DB_URL
+PARANOID_KEY_REALM=$REALM
+PARANOID_KEY_PIN=$PIN
+PARANOID_BIND=$IP:$PORT
+PARANOID_REVIEWED_IDENTITY_V3_IP=$IP
+PARANOID_TLS_CERT=$ETC/tls/server.crt
+PARANOID_TLS_KEY=$ETC/tls/server.key
+PARANOID_TURN_SECRET_FILE=$ETC/turn.secret
+PARANOID_TURN_RELAY_IP=$IP
+EOF
+# A closed server is no registrar: a registrar key left by an earlier
+# installation stays on the disk unused.
+if [ -n "$ADMIN" ]; then
+  echo "PARANOID_ADMIN_OWNER=$ADMIN"
+elif [ -f "$ETC/registrar.json" ]; then
+  echo "PARANOID_REGISTRAR_KEYPAIR_FILE=$ETC/registrar.json"
+fi
+if [ -n "$PUSH_RELAY" ]; then echo "PARANOID_PUSH_RELAY=$PUSH_RELAY"; fi
+if [ -n "$TRIAL" ]; then echo "PARANOID_TRIAL_UNTIL=$TRIAL"; fi
+if [ -n "$AVATAR_MB" ]; then echo "PARANOID_AVATAR_SERVER_MB=$AVATAR_MB"; fi
+# With an administration key the server hands the administrator's signed commands to
+# the root helper below; without one it has no helper.
+if [ -n "$ADMIN" ] && [ -n "$ADMIN_KEY" ]; then
+  echo "PARANOID_ADMIN_KEY=$ADMIN_KEY"
+  echo "PARANOID_HELPER_SOCKET=/run/paranoid-helper/socket"
+fi
+} > "$ETC/identity.env.new"
+chown root:paranoid "$ETC/identity.env.new"; chmod 0640 "$ETC/identity.env.new"
+mv -f "$ETC/identity.env.new" "$ETC/identity.env"
+flock -u 7
+exec 7>&-
+# <<< configuration
+
+INITIALIZED=$(runuser -u paranoid -- "$PGBIN/psql" -h "$SOCK" -d paranoid -Atqc "SELECT to_regclass('public.id_meta') IS NOT NULL")
+if [ "$INITIALIZED" != t ]; then
+  log "database schema (first run only, empty database)"
+  runuser -u paranoid -- env "PARANOID_DATABASE_URL=$DB_URL" "PARANOID_KEY_REALM=$REALM" "PARANOID_KEY_PIN=$PIN" \
+    /opt/paranoid/bin/paranoid-server identity-v3-init
+fi
+
+log "voice relay (coturn)"
+TURNETC=/etc/paranoid-turn   # separate from $ETC: the relay user must not reach server secrets
+# Clients relay every call (about four allocations per call: two clients, UDP and TCP URLs).
+# 1000 relay ports and 800 allocations give about 200 simultaneous calls; max-bps (bytes/s,
+# each direction) lets one allocation carry 3 Mbit/s, above a 640x480 video call. There is no
+# bps-capacity: coturn reserves max-bps per allocation from it and refuses calls once it is
+# used up. `make turn-load-test` checks these values.
+install -d -m 0750 -o root -g paranoid-turn "$TURNETC"
+{
+  cat <<EOF
+listening-ip=$IP
+relay-ip=$IP
+listening-port=34781
+min-port=40000
+max-port=40999
+realm=paranoid-voice-v1
+fingerprint
+use-auth-secret
+static-auth-secret=$(cat "$ETC/turn.secret")
+user-quota=4
+total-quota=800
+max-bps=375000
+max-allocate-lifetime=60
+stale-nonce=60
+cli=0
+no-tls
+no-dtls
+no-stun
+no-tcp-relay
+no-multicast-peers
+no-software-attribute
+no-stdout-log
+simple-log
+log-file=/dev/null
+syslog=0
+pidfile=/run/paranoid-turn/turnserver.pid
+EOF
+  for range in 0.0.0.0-0.255.255.255 10.0.0.0-10.255.255.255 100.64.0.0-100.127.255.255 127.0.0.0-127.255.255.255 \
+      169.254.0.0-169.254.255.255 172.16.0.0-172.31.255.255 192.0.0.0-192.0.0.255 192.0.2.0-192.0.2.255 \
+      192.168.0.0-192.168.255.255 198.18.0.0-198.19.255.255 198.51.100.0-198.51.100.255 203.0.113.0-203.0.113.255 \
+      224.0.0.0-255.255.255.255; do echo "denied-peer-ip=$range"; done
+  echo "allowed-peer-ip=$IP"
+} > "$TURNETC/turnserver.conf"
+chown root:paranoid-turn "$TURNETC/turnserver.conf"; chmod 0640 "$TURNETC/turnserver.conf"
+rm -rf "${ETC:?}/turn"   # earlier layout (config only; the secret stays in $ETC)
+cat > /etc/systemd/system/paranoid-turn.service <<EOF
+[Unit]
+Description=ParanoID voice relay (coturn)
+After=network-online.target
+Wants=network-online.target
+[Service]
+User=paranoid-turn
+Group=paranoid-turn
+RuntimeDirectory=paranoid-turn
+ExecStart=/usr/bin/turnserver -c $TURNETC/turnserver.conf
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# ADR-0028. The server stays unprivileged. systemd listens on a socket only root and
+# the server's group can reach and starts one helper per connection, as root, with the
+# connection as its input and output. The helper checks the administrator's signature
+# itself and runs one of a fixed list of actions; it takes no arguments from the request.
+# A server without an administration key has no helper: its units are removed.
+if [ -n "$ADMIN" ] && [ -n "$ADMIN_KEY" ]; then
+  log "root helper (restart, reboot and cleanup for the administrator)"
+  cat > /etc/systemd/system/paranoid-helper.socket <<EOF
+[Unit]
+Description=ParanoID root helper socket
+[Socket]
+ListenStream=/run/paranoid-helper/socket
+SocketUser=root
+SocketGroup=paranoid
+SocketMode=0660
+DirectoryMode=0755
+Accept=yes
+MaxConnections=4
+[Install]
+WantedBy=sockets.target
+EOF
+  cat > /etc/systemd/system/paranoid-helper@.service <<EOF
+[Unit]
+Description=ParanoID root helper
+CollectMode=inactive-or-failed
+[Service]
+User=root
+EnvironmentFile=$ETC/identity.env
+ExecStart=/opt/paranoid/bin/paranoid-helper maintain
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+StateDirectory=paranoid-helper
+StateDirectoryMode=0755
+TimeoutStartSec=600
+ProtectHome=yes
+PrivateTmp=yes
+EOF
+  HELPER=on
+else
+  systemctl disable --now paranoid-helper.socket >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/paranoid-helper.socket /etc/systemd/system/paranoid-helper@.service
+  HELPER=""
+fi
+
+# ADR-0028. When the server does not answer, the administrator's phone reaches the
+# helper over SSH instead of through the server: root's authorized_keys gets one line
+# for the administration key, which lets its holder start `paranoid-helper repair`
+# and nothing else: no shell, no terminal, no forwarding. The helper still wants every
+# request signed by that key. `paranoid-helper administrator-login` makes the file
+# agree with the configuration written above: the line follows the key, a server
+# without one has none, every other line stays, and a failure leaves the file as it
+# was and stops this run. It runs as a unit of its own, not from here: an update from
+# the app runs this installer inside the helper's unit, where root's home is out of
+# reach (ProtectHome).
+cat > /etc/systemd/system/paranoid-administrator-login.service <<EOF
+[Unit]
+Description=ParanoID administrator login over SSH
+[Service]
+Type=oneshot
+ExecStart=/opt/paranoid/bin/paranoid-helper administrator-login
+EOF
+systemctl daemon-reload
+log "administrator login over SSH (the helper alone, for a server that does not answer)"
+systemctl start paranoid-administrator-login.service
+
+log "name servers"
+RESOLV_CONF=/etc/resolv.conf
+# >>> resolvers (crates/engine/tests/install.rs runs this block with a stand-in dig)
+# Some networks lose part of the questions to some public name servers (seen from hosts
+# in Russia with Google's and Cloudflare's), and every lost one cost the server a
+# request the resolver's whole wait. So each of the host's name servers is asked ten
+# times for the push relay's public name. When every one answered every time, nothing of
+# ParanoID's is written. Otherwise the server alone is given, in $ETC/resolv.conf, the
+# host's name servers first and in their order, with its search domains, followed by
+# those of a fixed public list that answered every time with an address, fastest first,
+# up to the three name servers the resolver reads. A host server "answers" with any
+# reply the resolver accepts as final (an address, or "no such name"); no reply, or
+# SERVFAIL or REFUSED, sends the resolver to the next server, and so counts as a miss.
+# The host's own configuration is never changed. Each run decides anew: a host that
+# answers again loses ParanoID's file. Left as it is:
+# - a host with a local resolver (a 127.x or ::1 name server, or `resolve` ahead of `dns`
+#   in nsswitch.conf): its cache would answer the test, and the server reads it, not
+#   a file;
+# - a server configured with its own RPC or push relay: their names may live in a
+#   private zone, which a public server would answer "no such name" after one lost
+#   question
+#   (the check sees the two files the installer knows; a URL set elsewhere, or set after
+#   this run, needs the installer run again);
+# - a host whose resolv.conf names no server: the resolver asks the host itself.
+# A resolv.conf that cannot be read leaves ParanoID's file, if any, as the last run left it.
+DNS_NAME=push.paranoid.global.
+DNS_FIXED="77.88.8.8 77.88.8.1 9.9.9.9 149.112.112.112 1.1.1.1 8.8.8.8"
+# Milliseconds that ten questions to name server $1 took, each answered; fails otherwise.
+# With $2 = address, an answer must carry an address. Losses come and go, so a few
+# questions would pass one that loses some. `-r`: no ~/.digrc (no search list).
+dns_probe() {
+  local total=0 start end reply
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    start=${EPOCHREALTIME//[!0-9]/}
+    reply=$(dig -r +tries=1 +time=1 "@$1" "$DNS_NAME" A +noall +comments +answer 2>/dev/null) || return 1
+    end=${EPOCHREALTIME//[!0-9]/}
+    if [ "${2:-}" = address ]; then
+      grep -Eq '[[:space:]]IN[[:space:]]+A[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' <<<"$reply" || return 1
+    else
+      grep -Eq 'status: (NOERROR|NXDOMAIN)' <<<"$reply" || return 1
+    fi
+    total=$(( total + (end - start) / 1000 ))
+  done
+  echo "$total"
+}
+DNS_DECIDE=yes
+if ! DNS_HOST=$(awk '$1 == "nameserver" {print $2}' "$RESOLV_CONF" 2>/dev/null); then
+  DNS_DECIDE=""
+  log "the host's resolv.conf cannot be read; ParanoID's name servers stay as they were"
+fi
+DNS_HOST=$(head -n 3 <<<"$DNS_HOST")
+# No name server at all: the resolver asks one on the host itself, a local resolver.
+if [ -z "$DNS_DECIDE" ]; then
+  DNS_ROOM=0
+elif [ -z "$DNS_HOST" ] || grep -Eq '^127\.|^::1$' <<<"$DNS_HOST" \
+    || sed -n 's/^[[:space:]]*hosts:[[:space:]]*//p' "${NSSWITCH:-/etc/nsswitch.conf}" 2>/dev/null \
+         | awk '{for (i = 1; i <= NF; i++) { if ($i == "dns") break; if ($i == "resolve") { found = 1; break } }} END {exit !found}' \
+    || grep -Eq '^PARANOID_REGISTRY_RPC=|^PARANOID_PUSH_RELAY=.*://' "$ETC/identity.env" "$ETC/rpc.env" 2>/dev/null; then
+  DNS_ROOM=0
+else
+  DNS_ROOM=$(( 3 - $(grep -c . <<<"$DNS_HOST") ))
+fi
+DNS_ADD=""
+if [ -n "$DNS_DECIDE" ] && [ "$DNS_ROOM" -gt 0 ]; then
+  DNS_MISS=""
+  for server in $DNS_HOST; do dns_probe "$server" >/dev/null || DNS_MISS=yes; done
+  if [ -n "$DNS_MISS" ]; then
+    DNS_ADD=$(for server in $DNS_FIXED; do
+      grep -qx "$server" <<<"$DNS_HOST" && continue
+      if took=$(dns_probe "$server" address); then echo "$took $server"; fi
+    done | sort -n | head -n "$DNS_ROOM" | awk '{print $2}')
+  fi
+fi
+if [ -z "$DNS_DECIDE" ]; then
+  :
+elif [ -n "$DNS_ADD" ]; then
+  { echo '# ParanoID: the host'"'"'s name servers, then public ones that answered from this host (install.sh).'
+    awk '$1 == "search" || $1 == "domain"' "$RESOLV_CONF" 2>/dev/null || true
+    for server in $DNS_HOST $DNS_ADD; do echo "nameserver $server"; done
+    echo 'options timeout:1 attempts:3 single-request-reopen'
+  } > "$ETC/resolv.conf.new"
+  chmod 0644 "$ETC/resolv.conf.new"
+  mv -f "$ETC/resolv.conf.new" "$ETC/resolv.conf"
+  log "the server also asks:" $DNS_ADD
+else
+  rm -f "$ETC/resolv.conf"
+  log "the server uses the host's name servers"
+fi
+# <<< resolvers
+
+log "ParanoID server service"
+cat > /etc/systemd/system/paranoid-server.service <<EOF
+[Unit]
+Description=ParanoID server (identity-v3, private Devnet test)
+After=paranoid-postgres.service network-online.target
+Requires=paranoid-postgres.service
+Wants=network-online.target
+[Service]
+User=paranoid
+Group=paranoid
+EnvironmentFile=$ETC/identity.env
+# Some hosters' networks drop one of the two name lookups (A and AAAA) that
+# glibc sends from one socket; every new connection then waits 5 seconds,
+# which is most of what a registry request is given. A question that gets no
+# answer is asked again after one second, not five.
+Environment="RES_OPTIONS=single-request-reopen timeout:1 attempts:3"
+# The name servers chosen above, when the host's own ones did not answer
+# every time; the server alone sees them (the "-" lets a host without the
+# file keep its own).
+BindReadOnlyPaths=-$ETC/resolv.conf:/etc/resolv.conf
+# Every connected phone holds sockets; the server sizes its limits to the
+# open files it may hold and raises its own soft limit to the hard one.
+LimitNOFILE=65536
+ExecStart=/opt/paranoid/bin/paranoid-server
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=$RUN
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable paranoid-turn.service paranoid-server.service >/dev/null
+[ -z "$HELPER" ] || systemctl enable --now paranoid-helper.socket >/dev/null
+systemctl restart paranoid-turn.service paranoid-server.service
+# This run has just restarted the server: the restart that a renewal owed, this run's or an
+# earlier one's, is paid.
+rm -f "$ETC/tls/restart-owed"
+
+log "the host's own care (certificate renewal, journal cap, security updates)"
+cat > /etc/systemd/system/paranoid-certificate.service <<EOF
+[Unit]
+Description=ParanoID server certificate renewal
+[Service]
+Type=oneshot
+ExecStart=$RENEW $ETC $IP restart
+EOF
+cat > /etc/systemd/system/paranoid-certificate.timer <<EOF
+[Unit]
+Description=ParanoID server certificate renewal, weekly
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=1h
+Persistent=true
+[Install]
+WantedBy=timers.target
+EOF
+systemctl daemon-reload
+systemctl enable --now paranoid-certificate.timer >/dev/null
+JOURNALD=/etc/systemd/journald.conf.d
+APTCONF=/etc/apt/apt.conf.d
+# >>> self-care (crates/engine/tests/install.rs runs this block)
+# The administrator is not somebody who watches a host. Two files of ParanoID's own keep
+# it from filling up and from going stale; a file of the owner's with a later name
+# overrides either. The journal keeps at most 200 MB, on disk or, on a host that keeps it
+# in memory only, there. The distribution's security updates
+# are installed by themselves; a reboot they ask for is the administrator's to give, so an
+# automatic reboot that an earlier file turned on is turned off here.
+install -d -m 0755 "$JOURNALD"
+printf '%s\n' '# ParanoID: the system journal keeps at most this much.' '[Journal]' 'SystemMaxUse=200M' 'RuntimeMaxUse=200M' \
+  > "$JOURNALD/50-paranoid.conf.new"
+chmod 0644 "$JOURNALD/50-paranoid.conf.new"
+mv -f "$JOURNALD/50-paranoid.conf.new" "$JOURNALD/50-paranoid.conf"
+printf '%s\n' '// ParanoID: security updates of the distribution install themselves.' \
+  'APT::Periodic::Update-Package-Lists "1";' 'APT::Periodic::Unattended-Upgrade "1";' \
+  '// A reboot an update asks for is left to the administrator, whatever an earlier file says.' \
+  'Unattended-Upgrade::Automatic-Reboot "false";' \
+  > "$APTCONF/52paranoid-auto-upgrades.new"
+chmod 0644 "$APTCONF/52paranoid-auto-upgrades.new"
+mv -f "$APTCONF/52paranoid-auto-upgrades.new" "$APTCONF/52paranoid-auto-upgrades"
+# <<< self-care
+systemctl restart systemd-journald.service
+
+log "firewall: SSH $SSH_PORT, server $PORT, relay 34781 + 40000-40999/udp"
+ufw allow "$SSH_PORT/tcp" comment 'ssh' >/dev/null
+ufw allow "$PORT/tcp" comment 'paranoid server' >/dev/null
+ufw allow 34781 comment 'paranoid voice relay' >/dev/null
+ufw allow 40000:40999/udp comment 'paranoid voice relay media' >/dev/null
+ufw delete allow 40000:40015/udp >/dev/null 2>&1 || true   # earlier, narrower range
+ufw --force enable >/dev/null
+
+log "health check"
+for _ in $(seq 1 60); do
+  if curl -fsS --max-time 3 --cacert "$ETC/tls/server.crt" "$REALM/health" >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+curl -fsS --max-time 5 --cacert "$ETC/tls/server.crt" "$REALM/health" >/dev/null || { log "server did not become healthy"; systemctl --no-pager status paranoid-server.service | tail -5 >&2; exit 1; }
+# coturn silently falls back to defaults (port 3478, all interfaces) if it cannot read
+# its config, so check the actual listener rather than the unit state.
+for _ in $(seq 1 30); do
+  LISTEN=$(ss -tlnH "sport = :34781")
+  grep -q "$IP:34781" <<<"$LISTEN" && break; sleep 1
+done
+grep -q "$IP:34781" <<<"$LISTEN" || { log "voice relay is not listening on $IP:34781"; exit 1; }
+DEFAULTS=$(ss -tlnH "sport = :3478")
+[ -z "$DEFAULTS" ] || { log "voice relay is using default settings; refusing"; systemctl stop paranoid-turn.service; exit 1; }
+log "installed"
+printf '{"server_url":"%s","tls_spki_sha256":"%s"}\n' "$REALM" "$PIN"
