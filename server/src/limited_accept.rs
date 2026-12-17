@@ -172,14 +172,16 @@ where
     type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
     fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
         let permit = self.permits.clone().try_acquire_owned();
-        let place = stream
-            .peer_addr()
-            .map(|peer| Place::take(&self.addresses, peer.ip().to_canonical(), self.per_address));
+        let peer = stream.peer_addr().ok().map(|peer| peer.ip().to_canonical());
+        let place = peer.map(|address| Place::take(&self.addresses, address, self.per_address));
         let inner = self.inner.clone();
         let lifetime = self.lifetime;
         Box::pin(async move {
             let permit = permit.map_err(|_| io::Error::other("connection limit"))?;
-            let place = place?.ok_or_else(|| io::Error::other("address connection limit"))?;
+            let address = peer.ok_or_else(|| io::Error::other("no peer address"))?;
+            let place = place
+                .flatten()
+                .ok_or_else(|| io::Error::other("address connection limit"))?;
             let (inner, service) =
                 tokio::time::timeout(Duration::from_secs(8), inner.accept(stream, service))
                     .await
@@ -203,6 +205,7 @@ where
                 Retiring {
                     inner: service,
                     shared,
+                    address,
                 },
             ))
         })
@@ -273,6 +276,9 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for LimitedStream<I> {
 pub struct Retiring<S> {
     inner: S,
     shared: Arc<Shared>,
+    /// Where the socket came from, told to every request on it
+    /// (`ingress::Client`).
+    address: IpAddr,
 }
 
 impl<S, Q, B> tower_service::Service<Request<Q>> for Retiring<S>
@@ -288,7 +294,10 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, request: Request<Q>) -> Self::Future {
+    fn call(&mut self, mut request: Request<Q>) -> Self::Future {
+        request
+            .extensions_mut()
+            .insert(crate::ingress::Client(self.address));
         let busy = Busy::new(&self.shared);
         let shared = self.shared.clone();
         let response = self.inner.call(request);

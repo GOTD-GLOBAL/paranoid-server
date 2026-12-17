@@ -674,7 +674,19 @@ fn v3(s: &Service) -> &V3State {
         .expect("identity-v3 route in identity-v3 mode")
 }
 
-async fn challenge(State(s): State<Arc<Service>>, bytes: Bytes) -> Result<Json<Value>, Failure> {
+/// The places for waiting challenges one address may hold: an eighth, four
+/// at least. A phone holds one or two for the seconds a login takes, so
+/// the phones of an office behind one address fit, and no address keeps
+/// the others from logging in. The host itself is not held to a share.
+fn challenge_share(places: usize) -> usize {
+    (places / 8).max(4)
+}
+
+async fn challenge(
+    State(s): State<Arc<Service>>,
+    client: Option<axum::Extension<crate::ingress::Client>>,
+    bytes: Bytes,
+) -> Result<Json<Value>, Failure> {
     let request: ChallengeRequestV3 =
         serde_json::from_slice(&bytes).map_err(|_| crate::invalid())?;
     // Cheap, membership-independent checks only: no DB, no RPC (RFC-0027 N1/B6).
@@ -689,10 +701,15 @@ async fn challenge(State(s): State<Arc<Service>>, bytes: Bytes) -> Result<Json<V
         now() + CHALLENGE_SECONDS,
     )
     .map_err(|_| fail(StatusCode::SERVICE_UNAVAILABLE, "randomness_unavailable"))?;
-    if !v3(&s).pending.lock().unwrap().insert(
+    let owner = client
+        .map(|client| client.0 .0)
+        .filter(|address| !address.is_loopback());
+    if !v3(&s).pending.lock().unwrap().insert_for(
         challenge.id.clone(),
         (challenge.clone(), checked),
         Instant::now(),
+        owner,
+        challenge_share(s.timing.identity_challenges),
     ) {
         return Err(fail(StatusCode::TOO_MANY_REQUESTS, "challenge_capacity"));
     }

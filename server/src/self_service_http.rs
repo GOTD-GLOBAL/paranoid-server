@@ -624,7 +624,7 @@ pub(crate) async fn administrator_accounts(pool: &PgPool, admin: &str) -> Vec<St
 /// (`Timing::logins_per_second`). Every request counts against the global
 /// budget (`Timing::requests_per_second`). RFC-0028: session-signed
 /// directory calls stay in the global budget but never starve login.
-fn uses_login_bucket(path: &str) -> bool {
+pub(crate) fn uses_login_bucket(path: &str) -> bool {
     path.starts_with("/v2/auth/")
         || (path.starts_with("/v3/")
             && !path.starts_with("/v3/directory/")
@@ -661,8 +661,10 @@ pub(crate) fn routes(
     health: serde_json::Value,
     extra: Router<Arc<Service>>,
 ) -> Router {
-    let budget = Arc::new(Mutex::new((Instant::now(), 0u32, 0u32)));
-    let (requests, logins) = (s.timing.requests_per_second, s.timing.logins_per_second);
+    let budget = Arc::new(crate::ingress::Ingress::new(
+        s.timing.requests_per_second,
+        s.timing.logins_per_second,
+    ));
     // Taken before the body is read and held until the request is answered;
     // other methods of the same routes may carry no body at all.
     let uploads = Arc::new(tokio::sync::Semaphore::new(s.timing.uploads));
@@ -811,18 +813,8 @@ pub(crate) fn routes(
                 let budget = budget.clone();
                 async move {
                     use axum::response::IntoResponse;
-                    let allowed = {
-                        let mut w = budget.lock().unwrap();
-                        if w.0.elapsed() >= Duration::from_secs(1) {
-                            *w = (Instant::now(), 0, 0);
-                        }
-                        w.1 = w.1.saturating_add(1);
-                        if uses_login_bucket(request.uri().path()) {
-                            w.2 = w.2.saturating_add(1);
-                        }
-                        w.1 <= requests && w.2 <= logins
-                    };
-                    if !allowed {
+                    let mut request = request;
+                    if !budget.admit_request(&mut request) {
                         return Failure(StatusCode::TOO_MANY_REQUESTS, "ingress_limit")
                             .into_response();
                     }

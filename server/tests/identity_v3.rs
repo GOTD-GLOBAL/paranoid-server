@@ -7695,19 +7695,28 @@ async fn a_group_call_opens_with_its_message_and_is_over_when_nobody_is_in_it() 
     assert_eq!(status, 200, "{v}");
     assert_eq!(call_view(&s, &carl, &id).await["id"], json!(second));
 
-    // A call that lasts too long is ended for everyone in it.
-    let _again = CallPhone::join(&s, &anna, &id, &second).await.unwrap();
+    // A call with somebody in it has no time limit.
+    let again = CallPhone::join(&s, &anna, &id, &second).await.unwrap();
     until_in_call(&s, &carl, &id, &[&anna], &[Some(true)]).await;
     sqlx::query("UPDATE gr_calls SET opened=opened-12*3600*1000-1 WHERE call_id=$1")
         .bind(&second)
         .execute(&s.db)
         .await
         .unwrap();
+    assert_eq!(call_view(&s, &carl, &id).await["id"], json!(second));
+    // Over when its last participant leaves, its row kept from then.
+    let leave_second =
+        json!({"op":"call_leave","group":id,"call":second,"connection":again.connection});
+    let (status, v) = groups(&s, &anna, leave_second).await;
+    assert_eq!(status, 200, "{v}");
     assert_eq!(call_view(&s, &carl, &id).await, Value::Null);
-    assert_eq!(
-        refused(CallPhone::join(&s, &anna, &id, &second).await),
-        (409, "call_ended".to_owned())
-    );
+    let (opened, ended): (i64, i64) =
+        sqlx::query_as("SELECT opened,ended FROM gr_calls WHERE call_id=$1")
+            .bind(&second)
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+    assert!(ended > opened + 12 * 3600 * 1000, "{opened} {ended}");
 
     // The ID of a call stays the call's when the server no longer keeps
     // its row: the message that started it names it.

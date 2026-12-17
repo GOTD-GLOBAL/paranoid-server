@@ -26,7 +26,9 @@ const RING_MS: i64 = 45_000;
 const TOLERANCE_MS: i64 = 5_000;
 /// Calls one member may start or cancel in an hour, on the whole server.
 const STARTS_PER_HOUR: i64 = 20;
-/// A call that lasts longer is ended.
+/// A call whose forwarder holds nobody in it (a row a lost answer of the
+/// forwarder left open) is ended this long after it opened. A call with
+/// somebody in it has no time limit.
 const MAX_LENGTH_MS: i64 = 12 * 3600 * 1000;
 /// The row of a call is kept this long after the call was over: a start
 /// that comes after its cancel finds it, a late join learns that the call
@@ -96,13 +98,10 @@ fn name(group: &str, call: &str) -> String {
 /// nobody joined rings on until its ring ends.
 pub(crate) async fn prepare(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(SCHEMA).execute(pool).await?;
-    sqlx::query(
-        "UPDATE gr_calls SET state='ended',ended=LEAST($1,opened+$2) WHERE state='open' AND joined",
-    )
-    .bind(now_ms())
-    .bind(MAX_LENGTH_MS)
-    .execute(pool)
-    .await?;
+    sqlx::query("UPDATE gr_calls SET state='ended',ended=$1 WHERE state='open' AND joined")
+        .bind(now_ms())
+        .execute(pool)
+        .await?;
     // What a binary without group calls left behind when it deleted an
     // account (`groups::forget`).
     for statement in [
@@ -312,11 +311,11 @@ async fn settle(
     calls: Option<&Forwarder>,
     group: Option<&str>,
 ) -> Result<(), sqlx::Error> {
-    let open: Vec<(String, String, i64, i64)> = sqlx::query_as("SELECT group_id,call_id,opened,ring_end FROM gr_calls WHERE state='open' AND ($1::text IS NULL OR group_id=$1)")
+    let open: Vec<(String, String, i64, i64, bool)> = sqlx::query_as("SELECT group_id,call_id,opened,ring_end,joined FROM gr_calls WHERE state='open' AND ($1::text IS NULL OR group_id=$1)")
         .bind(group)
         .fetch_all(&mut *conn)
         .await?;
-    for (group, call, opened, ring_end) in open {
+    for (group, call, opened, ring_end, joined) in open {
         let status = match calls {
             Some(calls) => calls.status(&name(&group, &call)).await,
             None => Status::Unknown,
@@ -326,7 +325,8 @@ async fn settle(
         // A phone connected while the call rang, which the forwarder saw
         // to (`join`), or none has and the call still rings.
         let met = matches!(&status, Status::Live(roll) if roll.met);
-        let over = status == Status::Over || now.saturating_sub(opened) > MAX_LENGTH_MS;
+        let over = status == Status::Over
+            || (!matches!(&status, Status::Live(_)) && now.saturating_sub(opened) > MAX_LENGTH_MS);
         if !over && (met || now <= limit) {
             continue;
         }
@@ -342,9 +342,17 @@ async fn settle(
             Some(calls) => calls.end(&name(&group, &call)).await,
             None => {}
         }
-        // Not later than a call can last, whenever this is found out: the
-        // row is kept for a time counted from the end.
-        let at = now.min(opened.saturating_add(MAX_LENGTH_MS));
+        // A call somebody joined has no time limit, so it ended not
+        // before it is found over (also once the forwarder has forgotten
+        // its `Over`): its row is kept from now. One nobody joined ended
+        // not later than such a call can last (an `Over` the forwarder
+        // remembers from an end whose transaction was rolled back extends
+        // no old row). The row is kept for a time counted from the end.
+        let at = if joined {
+            now
+        } else {
+            now.min(opened.saturating_add(MAX_LENGTH_MS))
+        };
         close(conn, (&group, &call), "ended", at).await?;
     }
     // Also a call group in which no call opened in time.

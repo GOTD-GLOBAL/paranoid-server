@@ -387,7 +387,9 @@ and DTLS in it (the last phone left, or the forwarder gave it up,
 [calls](calls.md#group-call-sdp)); when no phone has completed them by
 5 s after its ring's end, whoever is on the way or connects later (the
 forwarder ends the call itself when the first phone connects later than
-that, before it passes any sound on); and after 12 hours. A
+that, before it passes any sound on); and 12 hours after it opened when
+the forwarder holds nobody in it (a call with somebody in it has no time
+limit). A
 phone that joins and does not connect changes nothing of that. Nobody
 joins a call that is over. Its starter ends it earlier with `call_end`
 while no phone is connected to it, as `call_view` says it, also after
@@ -418,8 +420,9 @@ nickname moved meanwhile is out of the call a minute after its last
 session ended. This last rule needs no database and does not wait for it. A restart of the server
 ends every call a phone had joined, and a `call_leave` that ends a call
 is answered when the call's row says so. The row of a call is kept for 24
-hours after the call was over (for a call the server was not running to
-end, after the 12 hours a call can last), also on a server that has lost
+hours after the call was over (a call somebody joined, from when the
+server found it over, also at its restart; one nobody joined, at the
+latest from 12 hours after it opened), also on a server that has lost
 its relay.
 
 ## Limits
@@ -428,13 +431,13 @@ its relay.
 | --- | --- |
 | Request body | 8 KiB; 24 KiB on `POST /v2/messages`; 64 KiB on `POST /v2/groups`; 16 KiB on identity routes; 1 MiB + 1040 bytes on `PUT /v2/attachments/...` |
 | Outstanding challenges | 4 per account; per server as many as people may connect, at least 64 |
-| Ingress | per server and second, 2 requests for every person who may connect (at least 200) and half a login request (at least 40); 10 s handler deadline (60 s for attachment chunks) |
+| Ingress | per server and second, 2 requests for every person who may connect (at least 200) and half a login request (at least 40); one address has half of each, the rest stays for the others (`429 ingress_limit`; a loopback address is not counted); 10 s handler deadline (60 s for attachment chunks) |
 | Sockets | 4 for every person who may connect and at least 256, but never more than the open files the server may hold less 256 kept in reserve (128 sockets with 384 open files, see [capacity](#capacity)); half of them per address; a connection beyond either is closed before its TLS handshake |
 | Long polls | one per account (`429 waiter_busy`), as many as people may connect |
 | Megabyte bodies | one for every four people who may connect, at least 16 and at most 1024, at a time per server: `PUT` of an attachment chunk or of a piece of a server payload. Such a body is held in memory before its sender is checked; one beyond the limit is `429 ingress_limit` |
 | Member search | per server and hour, 2 searches for every person who may connect, at least 600; 60 requests per member ([identity](identity.md)) |
 | Logins that ask the registry | per server and minute, one for every 40 people who may connect, at least 8 and at most 120; at a time an eighth of it, at least 2. A verification is two requests to each of the registry's endpoints, and a public endpoint gives one address 100 requests in ten seconds and 40 of one method: counted where they are sent, logins send in any ten seconds at most a sixth of the minute's number of one method, at least 8 and at most 20 ([identity](identity.md#commit)) |
-| Identity challenges | outstanding per server, one for every 5 people who may connect, at least 64; each waits for its commit for 60 seconds (`429 challenge_capacity` beyond them) |
+| Identity challenges | outstanding per server, one for every 5 people who may connect, at least 64; an eighth of them per address, at least 4; each waits for its commit for 60 seconds (`429 challenge_capacity` beyond either) |
 | Voice relay credentials | per server and minute, one for every 10 people who may connect, at least 32; 4 per phone. The relay itself carries about 200 calls at a time, whatever the host (deploy) |
 | Members | not limited; how many may be connected at a time follows from the host, see [capacity](#capacity) |
 | Messages | 100000 waiting per server, 10000 waiting per sender |

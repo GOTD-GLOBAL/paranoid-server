@@ -3,6 +3,7 @@
 //! commit, and the requests the server has sent to the registry's RPC.
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
+    net::IpAddr,
     time::{Duration, Instant},
 };
 
@@ -12,8 +13,14 @@ use std::{
 /// Issuing one takes away the expired ones first. They are found in the
 /// order they were issued, so issuing looks at the expired entries and at
 /// one more, never at every entry that still waits.
+///
+/// A value may name the address that asked for it: one address holds at
+/// most its share of the places, so that it cannot keep everybody else from
+/// getting one.
 pub(crate) struct Pending<T> {
-    values: HashMap<String, (T, Instant)>,
+    values: HashMap<String, (T, Instant, Option<IpAddr>)>,
+    /// How many waiting values each address asked for.
+    owners: HashMap<IpAddr, usize>,
     /// Every waiting value by the time it was issued.
     issued: BTreeSet<(Instant, String)>,
     limit: usize,
@@ -27,6 +34,7 @@ impl<T> Pending<T> {
     pub(crate) fn new(limit: usize, lifetime: Duration) -> Self {
         Self {
             values: HashMap::new(),
+            owners: HashMap::new(),
             issued: BTreeSet::new(),
             limit,
             lifetime,
@@ -45,20 +53,53 @@ impl<T> Pending<T> {
                 break;
             }
             if let Some((_, id)) = self.issued.pop_first() {
-                self.values.remove(&id);
+                if let Some((_, _, owner)) = self.values.remove(&id) {
+                    self.release(owner);
+                }
+            }
+        }
+    }
+
+    fn release(&mut self, owner: Option<IpAddr>) {
+        if let Some(owner) = owner {
+            if let Some(held) = self.owners.get_mut(&owner) {
+                *held = held.saturating_sub(1);
+                if *held == 0 {
+                    self.owners.remove(&owner);
+                }
             }
         }
     }
 
     /// Keeps `value` under `id` from `now` on; `false`, and nothing kept,
     /// when as many as the limit still wait.
+    #[cfg(test)]
     pub(crate) fn insert(&mut self, id: String, value: T, now: Instant) -> bool {
+        self.insert_for(id, value, now, None, usize::MAX)
+    }
+
+    /// As `insert`, for a value that `owner` asked for: also `false`, and
+    /// nothing kept, when that address already has `share` values waiting.
+    pub(crate) fn insert_for(
+        &mut self,
+        id: String,
+        value: T,
+        now: Instant,
+        owner: Option<IpAddr>,
+        share: usize,
+    ) -> bool {
         self.expire(now);
-        if self.values.len() >= self.limit {
+        if self.values.len() >= self.limit
+            || owner.is_some_and(|owner| self.owners.get(&owner).copied().unwrap_or(0) >= share)
+        {
             return false;
         }
-        if let Some((_, earlier)) = self.values.insert(id.clone(), (value, now)) {
+        if let Some((_, earlier, before)) = self.values.insert(id.clone(), (value, now, owner)) {
             self.issued.remove(&(earlier, id.clone()));
+            self.release(before);
+        }
+        if let Some(owner) = owner {
+            *self.owners.entry(owner).or_insert(0) += 1;
         }
         self.issued.insert((now, id));
         true
@@ -66,14 +107,15 @@ impl<T> Pending<T> {
 
     /// The value under `id`, unless it has waited for `lifetime`.
     pub(crate) fn get(&self, id: &str, now: Instant) -> Option<&T> {
-        let (value, at) = self.values.get(id)?;
+        let (value, at, _) = self.values.get(id)?;
         (now.saturating_duration_since(*at) < self.lifetime).then_some(value)
     }
 
     /// Takes the value under `id` out, whatever its age.
     pub(crate) fn remove(&mut self, id: &str) -> Option<T> {
-        let (value, at) = self.values.remove(id)?;
+        let (value, at, owner) = self.values.remove(id)?;
         self.issued.remove(&(at, id.to_owned()));
+        self.release(owner);
         Some(value)
     }
 
@@ -153,6 +195,29 @@ mod tests {
     use super::*;
 
     const LIFETIME: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn one_address_holds_only_its_share_of_the_places() {
+        let flooder: IpAddr = [203, 0, 113, 1].into();
+        let other: IpAddr = [203, 0, 113, 2].into();
+        let mut pending = Pending::new(16, LIFETIME);
+        let start = Instant::now();
+        let kept = (0..100)
+            .filter(|n| pending.insert_for(format!("f{n}"), (), start, Some(flooder), 4))
+            .count();
+        assert_eq!(kept, 4);
+        // The places it could not take are there for everybody else.
+        assert!(pending.insert_for("o".into(), (), start, Some(other), 4));
+        assert!(pending.insert_for("n".into(), (), start, None, 4));
+        // A place it gives back, by use or by time, it may take again.
+        assert!(pending.remove("f0").is_some());
+        assert!(pending.insert_for("again".into(), (), start, Some(flooder), 4));
+        assert!(!pending.insert_for("more".into(), (), start, Some(flooder), 4));
+        let later = start + LIFETIME;
+        assert!(pending.insert_for("later".into(), (), later, Some(flooder), 4));
+        assert_eq!(pending.owners.get(&flooder), Some(&1));
+        assert_eq!(pending.owners.len(), 1);
+    }
 
     #[test]
     fn the_limit_holds_and_expiry_gives_the_places_back() {

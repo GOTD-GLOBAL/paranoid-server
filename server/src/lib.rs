@@ -16,6 +16,7 @@ pub mod capacity;
 pub mod helper;
 mod identity_directory;
 pub mod identity_v3;
+pub mod ingress;
 pub mod limited_accept;
 mod message_store;
 mod pending;

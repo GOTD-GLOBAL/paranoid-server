@@ -56,6 +56,8 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 | `POST /v4/registrar/profile` | the signature of the nickname's device key | The registrar's signature as fee payer of one `SetProfile`: the digest of a photo's manifest, or its removal ([profile](../protocol/profile.md#paid-by-the-registrar)); only with a registrar key and on a network whose profile program is turned on in the code (Mainnet and Devnet) |
 | `GET /v2/updates/android`, `GET /v2/updates/android/apk/{sha256}` | none | APK feed; only with `PARANOID_ANDROID_UPDATE_ROOT`. Production clients use the static feed on `paranoid.global` instead. |
 
+Any route answers `429 ingress_limit` to a request beyond the requests the server takes in a second, or beyond the share of one address in them; the phone sends it again ([limits](../protocol/transport.md#limits)).
+
 There is no registration route: accounts are created only by
 `POST /v3/identity/commit`.
 

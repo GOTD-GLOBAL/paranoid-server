@@ -483,24 +483,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
     // Global, bounded ingress state: no unbounded map of attacker-controlled IPs.
-    let budget = std::sync::Arc::new(std::sync::Mutex::new((std::time::Instant::now(), 0u32)));
+    // One address has a share of it (`ingress`).
+    // It decides for the routers inside as well: a request it has taken in
+    // is not counted there again.
+    let budget = std::sync::Arc::new(paranoid_server::ingress::Ingress::new(
+        timing.requests_per_second,
+        timing.logins_per_second,
+    ));
     let app = app.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| {
             let budget = budget.clone();
             async move {
                 use axum::response::IntoResponse;
-                let allowed = {
-                    let mut window = budget.lock().unwrap();
-                    if window.0.elapsed() >= Duration::from_secs(1) {
-                        *window = (std::time::Instant::now(), 0);
-                    }
-                    window.1 += 1;
-                    window.1 <= timing.requests_per_second
-                };
-                if !allowed {
+                let mut request = request;
+                if !budget.admit_request(&mut request) {
                     return (
                         axum::http::StatusCode::TOO_MANY_REQUESTS,
-                        axum::Json(serde_json::json!({"error":"alpha_rate_limit"})),
+                        axum::Json(serde_json::json!({"error":"ingress_limit"})),
                     )
                         .into_response();
                 }

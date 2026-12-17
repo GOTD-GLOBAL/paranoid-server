@@ -1,100 +1,99 @@
-# ParanoID: сервер
+# ParanoID: server
 
-[English](README.en.md)
+[Русский](README.ru.md)
 
-ParanoID это мессенджер, в котором любой может поднять свой собственный сервер
-одной кнопкой. Семья использует такой сервер вместо группы в публичном
-мессенджере, команда держит рабочие переписки на сервере, который принадлежит
-ей самой. Попасть на сервер можно только по приглашению его администратора.
+ParanoID is a messenger where anyone can run their own server with one
+button. A family uses such a server instead of a group in a public messenger,
+and a team keeps its work conversations on a server it owns. People join a
+server only by an invitation from its administrator.
 
-Здесь открыт исходный код **серверной части**, чтобы каждый мог посмотреть,
-что именно происходит на сервере: что он хранит, что видит и чего не видит.
-Приложения для Android и iPhone в этот репозиторий не входят.
+This repository opens the source code of the **server part**, so that anyone
+can see what happens on a server: what it stores, what it sees and what it
+does not. The Android and iPhone apps are not part of it.
 
-## Что внутри
+## What is inside
 
-| Путь | Что это |
+| Path | Contents |
 | --- | --- |
-| `server/` | Сервер ParanoID: Rust (axum, sqlx, rustls) поверх PostgreSQL 16 |
-| `crates/key-protocol/` | Общий с приложениями код протокола: ключи, подписи, форматы сообщений |
-| `deploy/one-touch/install.sh` | Установщик, который приложение запускает на новом сервере по кнопке |
-| `docs/api/server.md` | API сервера и его настройки |
-| `docs/protocol/` | Описания протоколов и тестовые векторы |
+| `server/` | The ParanoID server: Rust (axum, sqlx, rustls) over PostgreSQL 16 |
+| `crates/key-protocol/` | Protocol code shared with the apps: keys, signatures, message formats |
+| `deploy/one-touch/install.sh` | The installer the app runs on a new server at the press of a button |
+| `docs/api/server.md` | The server's API and configuration |
+| `docs/protocol/` | Protocol specifications and test vectors |
 
-Сообщения и звонки шифруются на устройствах (end-to-end): сервер хранит и
-пересылает переписку в зашифрованном виде и прочитать её не может. Он видит
-служебные данные: кто участник сервера, кто кому пишет и когда. Исключение
-составляют жалобы: если участник пожалуется на сообщения, выбранные им
-сообщения уходят администратору открытым текстом и хранятся 90 дней.
+Messages and calls are end-to-end encrypted on the devices: the server stores
+and forwards conversations encrypted and cannot read them. It does see
+metadata: who its members are, who writes to whom and when. Reports are the
+exception: when a member reports messages, the messages they chose reach the
+administrator as plain text and are kept for 90 days.
 
-## Установить приложение (Android)
+## Install the app (Android)
 
-1. Откройте раздел [Releases](https://github.com/GOTD-GLOBAL/paranoid-server/releases) и скачайте файл
-   `paranoid-<версия>.apk` из последнего релиза.
-2. Проверьте контрольную сумму SHA-256: она указана в описании релиза.
-   `sha256sum paranoid-<версия>.apk` (Linux, macOS: `shasum -a 256`).
-3. Откройте файл на телефоне. Android попросит разрешить установку из этого
-   источника: разрешите для браузера или файлового менеджера, которым вы
-   открыли APK.
-4. Запустите ParanoID и создайте аккаунт. Дальше приложение само предложит
-   обновления.
+1. Open [Releases](https://github.com/GOTD-GLOBAL/paranoid-server/releases) and download `paranoid-<version>.apk`
+   from the latest release.
+2. Check its SHA-256, given in the release notes:
+   `sha256sum paranoid-<version>.apk` (macOS: `shasum -a 256`).
+3. Open the file on the phone. Android asks to allow installs from this
+   source: allow it for the browser or file manager that opened the APK.
+4. Start ParanoID and create an account. The app offers its own updates
+   from then on.
 
-Нужен Android 8.0 или новее на 64-битном процессоре (arm64).
+Requires Android 8.0 or later on a 64-bit (arm64) phone.
 
-## Свой сервер одной кнопкой
+## Your own server with one button
 
-Понадобится чистый VPS с Ubuntu 24.04 или Debian 13 на x86-64 (не ARM) и со
-своим публичным IPv4-адресом. Домашний компьютер за роутером не подойдёт.
+You need a clean x86-64 VPS (not ARM) with Ubuntu 24.04 or Debian 13 and its
+own public IPv4 address. A home computer behind a router does not work.
 
-1. В приложении нажмите «Запустить свой сервер» и введите IP-адрес сервера,
-   логин и пароль, которые вам выдал хостинг.
-2. Приложение подключится по SSH, запустит `deploy/one-touch/install.sh` и
-   установит PostgreSQL, сервер ParanoID, голосовой ретранслятор (coturn) и
-   брандмауэр.
-3. Когда установка закончится, вы станете администратором сервера и сможете
-   приглашать людей: по одному или ссылкой на группу.
+1. In the app, tap "Start my own server" and enter the server's IP address,
+   login and password from your hosting provider.
+2. The app connects over SSH, runs `deploy/one-touch/install.sh` and installs
+   PostgreSQL, the ParanoID server, a voice relay (coturn) and a firewall.
+3. When it finishes you are the server's administrator and can invite
+   people, one by one or with a group link.
 
-Сервер, установленный из приложения, закрыт: администратор задаётся при
-установке. Установщик можно запустить и вручную, его параметры описаны в
-начале файла. Новый сервер, установленный без параметров `--admin` и
-`--admin-if-none`, получается **открытым**: на нём может зарегистрироваться
-любой, кто знает его адрес. Повторный запуск без них сохраняет администратора,
-назначенного раньше.
+A server installed from the app is closed: its administrator is set during
+the installation. The installer can also be run by hand; its options are
+described at the top of the file. A new server installed without `--admin`
+or `--admin-if-none` is **open**: anyone who knows its address can join it.
+A later run without them keeps the administrator set before.
 
-## Собрать сервер из исходников
+## Build the server from source
 
 ```sh
 cd server
 cargo build --release --locked
 ```
 
-Нужен Rust 1.98 и PostgreSQL 16 для запуска. Настройки сервера описаны в
+Requires Rust 1.98, and PostgreSQL 16 to run. Configuration is described in
 [docs/api/server.md](https://github.com/GOTD-GLOBAL/paranoid-server/blob/main/docs/api/server.md).
 
-## Помогите протестировать
+## Help us test
 
-Буду очень признателен, если поможете с тестированием.
+I would be very grateful for your help with testing.
 
-- **Android.** Сборка лежит в [Releases](https://github.com/GOTD-GLOBAL/paranoid-server/releases). В Google Play тестирование пока по приглашениям.
-- **iPhone.** Тестирование в TestFlight пока по приглашениям. Заявку можно оставить на [paranoid.global](https://paranoid.global).
-- **Сервер.** Нужен чистый VPS на x86-64 с Debian 13 или Ubuntu 24.04 и публичным IPv4-адресом (подробнее в разделе про свой сервер выше). Приложение поставит на него сервер само, одной кнопкой. Либо попросите приглашение на чей-то сервер.
+- **Android.** The build is in [Releases](https://github.com/GOTD-GLOBAL/paranoid-server/releases). Testing in Google Play is invite-only for now.
+- **iPhone.** Testing in TestFlight is invite-only for now. You can leave a request at [paranoid.global](https://paranoid.global).
+- **Server.** You need a clean x86-64 VPS with Debian 13 or Ubuntu 24.04 and a public IPv4 address (more in the section on your own server above). The app installs the server on it by itself, with one button. Or join our test server in Germany: open this [invitation](https://paranoid.global/j#1/77.216.209.62:38444/a5c9c49df82401407105815b4eb29da06ccc7c0835be1cdecd78d72cfade487a/a19475a46e475c421494e3d87789617a) on a phone with the app. You can find me there under the nickname @advixer.
 
-Если у вас есть команда человек в 20-30, попробуйте неделю обсуждать в ParanoID одну обычную рабочую задачу. Для начала возьмите что-нибудь без конфиденциальных данных. И если на второй день все вернутся в привычный мессенджер, расскажите в [Issues](https://github.com/GOTD-GLOBAL/paranoid-server/issues), что вы в этот момент пытались сделать в ParanoID. Мне это очень поможет.
+If you have a team of 20-30 people, try discussing one ordinary work task in ParanoID for a week. Start with something that has no confidential data. And if on the second day everyone goes back to their usual messenger, tell us in [Issues](https://github.com/GOTD-GLOBAL/paranoid-server/issues) what you were trying to do in ParanoID at that moment. That helps me a lot.
 
-Нашли ошибку или чего-то не хватает - пишите туда же. Про уязвимости, пожалуйста, не в Issues, а закрыто через [Security → Report a vulnerability](https://github.com/GOTD-GLOBAL/paranoid-server/security/advisories/new).
+Found a bug, or something is missing - write there too. Please do not report vulnerabilities in Issues: use [Security → Report a vulnerability](https://github.com/GOTD-GLOBAL/paranoid-server/security/advisories/new).
 
-## Статус
+## Status
 
-ParanoID в стадии поздней альфы. Независимого аудита безопасности ещё не
-было, поэтому не используйте его для по-настоящему чувствительной переписки.
+ParanoID is a late alpha. It has had no independent security audit, so do
+not use it for truly sensitive communication.
 
-Разработка идёт в основном (закрытом) репозитории: изменения сервера
-приходят сюда после каждого слияния, обычно отдельным коммитом с описанием. Pull request'ы здесь
-приветствуются: принятое изменение мы переносим к себе с указанием автора, и
-оно возвращается сюда в следующем коммите. Об ошибках пишите в [Issues](https://github.com/GOTD-GLOBAL/paranoid-server/issues). Об уязвимостях не пишите в Issues:
-сообщите о них закрыто через [Security → Report a vulnerability](https://github.com/GOTD-GLOBAL/paranoid-server/security/advisories/new).
+Development happens in the main (private) repository: changes of the
+server arrive here after every merge, normally each as a commit of its own
+with its description. Pull
+requests are welcome: we carry an accepted change over, crediting its author,
+and it comes back here in the next commit. Report bugs in
+[Issues](https://github.com/GOTD-GLOBAL/paranoid-server/issues). Do not report vulnerabilities in Issues: use
+[Security → Report a vulnerability](https://github.com/GOTD-GLOBAL/paranoid-server/security/advisories/new).
 
-## Лицензия
+## License
 
-[GNU AGPL-3.0](https://github.com/GOTD-GLOBAL/paranoid-server/blob/main/LICENSE). Кто изменит этот сервер и запустит его как сервис
-для других людей, обязан открыть свои изменения.
+[GNU AGPL-3.0](https://github.com/GOTD-GLOBAL/paranoid-server/blob/main/LICENSE). Whoever changes this server and runs it as a
+service for other people must publish their changes.
