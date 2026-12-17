@@ -1,0 +1,108 @@
+[
+  {
+    "release": 29,
+    "new": {
+      "en": [
+        "Group calls: a call in a group, up to 16 people at once, joined while it lasts."
+      ],
+      "ru": [
+        "Групповые звонки: до 16 человек сразу, войти можно, пока звонок идёт."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "Group calls do not work."
+      ],
+      "ru": [
+        "Групповые звонки не работают."
+      ]
+    }
+  },
+  {
+    "release": 30,
+    "new": {
+      "en": [
+        "Albums: several photos and videos arrive as one message."
+      ],
+      "ru": [
+        "Альбомы: несколько фото и видео приходят одним сообщением."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "Albums fall apart into separate photos."
+      ],
+      "ru": [
+        "Альбомы распадаются на отдельные фото."
+      ]
+    }
+  },
+  {
+    "release": 31,
+    "new": {
+      "en": [
+        "Online, last seen and typing in chats."
+      ],
+      "ru": [
+        "«В сети», «был(а) недавно» и «печатает» в чатах."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "Online, last seen and typing are not shown."
+      ],
+      "ru": [
+        "«В сети», «был(а) недавно» и «печатает» не показываются."
+      ]
+    }
+  },
+  {
+    "release": 32,
+    "new": {
+      "en": [
+        "The server spends less work on online and typing signals."
+      ],
+      "ru": [
+        "Сервер тратит меньше работы на сигналы «в сети» и «печатает»."
+      ]
+    },
+    "breaks": {
+      "en": [],
+      "ru": []
+    }
+  },
+  {
+    "release": 33,
+    "new": {
+      "en": [
+        "By default, nickname records are checked with several network endpoints, and two must agree."
+      ],
+      "ru": [
+        "По умолчанию записи никнеймов сверяются с несколькими узлами сети, двое должны совпасть."
+      ]
+    },
+    "breaks": {
+      "en": [],
+      "ru": []
+    }
+  },
+  {
+    "release": 34,
+    "new": {
+      "en": [
+        "A person can be added to a call in progress."
+      ],
+      "ru": [
+        "В идущий звонок можно добавить ещё человека."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "Adding a person to a call in progress does not work."
+      ],
+      "ru": [
+        "Добавить человека в идущий звонок нельзя."
+      ]
+    }
+  }
+]

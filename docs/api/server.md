@@ -74,7 +74,7 @@ administrator does not watch its host.
 
 | Field | Meaning |
 | --- | --- |
-| `release` | The number in `server/RELEASE` this server was built from |
+| `release` | The number in `server/RELEASE` this server was built from. `server/NEWS.json` has one entry per build, in English and Russian: `new`, what the build brings, and `breaks`, what does not work on a server older than it; a line has at most 120 characters. The engine is built from the same file and gives the entries of the builds after `release` up to the one the application carries (`server_news`) |
 | `now`, `started`, `boot` | The server's clock, the start of the server process and the boot of the machine (0 if unknown), seconds since 1970 |
 | `system` | `PRETTY_NAME` of the host's `/etc/os-release`, at most 64 characters; may be empty |
 | `restart_required` | The distribution asks for a reboot (`/run/reboot-required`) |

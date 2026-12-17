@@ -16,6 +16,7 @@
 | `src/voice_turn.rs`, `src/push_fcm.rs`, `src/android_updates.rs` | TURN credentials, FCM wake, APK feed |
 | `src/lib.rs`, `src/self_service.rs`, `src/limited_accept.rs` | Shared errors, database guard, worker lock, socket limits |
 | `*.sql` | Database schemas per mode |
+| `RELEASE`, `NEWS.json` | The build number, and what each build brings to an administrator: a change that raises the number adds its entry |
 | `tests/` | HTTP and PostgreSQL integration tests |
 
 ## Tests
