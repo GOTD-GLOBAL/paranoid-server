@@ -3537,6 +3537,16 @@ impl Drop for Started {
 impl Started {
     /// `curl` to the server; the HTTP status and the body.
     fn request(&self, method: &str, path: &str) -> Option<(u16, String)> {
+        self.request_at(self.address, method, path)
+    }
+
+    /// The same through another address of the server.
+    fn request_at(
+        &self,
+        address: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+    ) -> Option<(u16, String)> {
         let output = std::process::Command::new("curl")
             .args(["--silent", "--max-time", "2", "--cacert"])
             .arg(&self.certificate)
@@ -3546,7 +3556,7 @@ impl Started {
             } else {
                 &[]
             })
-            .arg(format!("https://{}{path}", self.address))
+            .arg(format!("https://{address}{path}"))
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -3564,6 +3574,12 @@ impl Started {
 static ONE_BINARY_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn start_binary(environment: &[(&str, &str)]) -> Started {
+    start_binary_after(environment, || ()).await
+}
+
+/// `start_binary`, with `ready` run once the server's own port is picked and
+/// just before the binary starts.
+async fn start_binary_after(environment: &[(&str, &str)], ready: impl FnOnce()) -> Started {
     let (db, url) = database().await;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -3596,6 +3612,7 @@ async fn start_binary(environment: &[(&str, &str)]) -> Started {
         .unwrap()
         .status
         .success());
+    ready();
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_paranoid-server"))
         .env_clear()
         .env("PARANOID_MODE", "identity-v3-local")
@@ -3614,6 +3631,54 @@ async fn start_binary(environment: &[(&str, &str)]) -> Started {
         certificate,
         directory,
     }
+}
+
+/// A server whose configuration names a second port answers on both with the
+/// same certificate (ADR-0048); one that cannot take the named port does not
+/// start.
+#[tokio::test]
+async fn a_named_second_entrance_answers_or_the_server_does_not_start() {
+    let _one = ONE_BINARY_TEST.lock().await;
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = held.local_addr().unwrap();
+    let port = second.port().to_string();
+
+    let mut refused = start_binary(&[("PARANOID_STANDARD_PORT", port.as_str())]).await;
+    let mut stopped = None;
+    for _ in 0..100 {
+        stopped = refused.child.try_wait().unwrap();
+        if stopped.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        stopped.is_some_and(|status| !status.success()),
+        "a server started without the port its configuration names"
+    );
+    drop(refused);
+
+    // The second port stays held while the first is picked, so the two
+    // differ, and is given up only when the binary is about to start.
+    let mut server =
+        start_binary_after(&[("PARANOID_STANDARD_PORT", port.as_str())], || drop(held)).await;
+    let mut first = None;
+    for _ in 0..100 {
+        assert!(server.child.try_wait().unwrap().is_none());
+        first = server.request("GET", "/health");
+        if first.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let first = first.expect("the server answers on its first entrance");
+    // `curl` trusts the server's one certificate only: an answer through the
+    // second port is an answer under the same certificate.
+    let other = server
+        .request_at(second, "GET", "/health")
+        .expect("the server answers on its second entrance");
+    assert_eq!(first.0, 200);
+    assert_eq!(other, first);
 }
 
 /// Registrar limits left empty by a configuration template do not keep a

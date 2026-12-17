@@ -138,3 +138,46 @@ async fn an_idle_socket_is_closed_when_it_retires_and_not_before() {
     let mut next = connect(server, HOME).await;
     assert!(get(&mut next, "/quick").await.is_some());
 }
+
+#[tokio::test]
+async fn two_entrances_count_against_the_same_limits() {
+    let router = axum::Router::new().route("/quick", axum::routing::get(|| async { "quick" }));
+    let accept = LimitedAccept::with_limits(
+        axum_server::accept::DefaultAcceptor::new(),
+        Duration::from_secs(60),
+        3,
+        2,
+    );
+    let mut entrances = Vec::new();
+    for _ in 0..2 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        entrances.push(listener.local_addr().unwrap());
+        let (accept, router) = (accept.clone(), router.clone());
+        tokio::spawn(async move {
+            axum_server::from_tcp(listener)
+                .unwrap()
+                .acceptor(accept)
+                .serve(router.into_make_service())
+                .await
+                .unwrap()
+        });
+    }
+    let (own, standard) = (entrances[0], entrances[1]);
+    // One address holds its two sockets, one through each entrance: a
+    // third is closed unanswered whichever entrance it comes through.
+    let mut first = connect(own, HOME).await;
+    let mut second = connect(standard, HOME).await;
+    assert!(get(&mut first, "/quick").await.is_some());
+    assert!(get(&mut second, "/quick").await.is_some());
+    let mut third = connect(standard, HOME).await;
+    assert!(get(&mut third, "/quick").await.is_none());
+    let mut third = connect(own, HOME).await;
+    assert!(get(&mut third, "/quick").await.is_none());
+    // The server's last socket goes to another address, and then it holds
+    // its three through both entrances together.
+    let mut other = connect(standard, SECOND).await;
+    assert!(get(&mut other, "/quick").await.is_some());
+    let mut beyond = connect(own, THIRD).await;
+    assert!(get(&mut beyond, "/quick").await.is_none());
+}

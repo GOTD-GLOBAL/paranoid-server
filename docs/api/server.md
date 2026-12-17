@@ -331,6 +331,7 @@ stay as it left them.
 | `PARANOID_MODE` | yes | `identity-v3` (production) or `identity-v3-local` (loopback tests) |
 | `PARANOID_DATABASE_URL` | yes | PostgreSQL URL over a private Unix socket |
 | `PARANOID_BIND` | yes | `<ipv4>:38444` |
+| `PARANOID_STANDARD_PORT` | no | `443`: the server also listens on that port of the bind address, its second entrance (ADR-0048); the unit must give the server `CAP_NET_BIND_SERVICE` and the firewall must pass the port; the installer does neither yet, an operator sets it up as [below](#second-entrance-on-port-443). A server that cannot take the port does not start |
 | `PARANOID_REVIEWED_IDENTITY_V3_IP` | yes | Must equal the bind IP; guards against binding the wrong address |
 | `PARANOID_TLS_CERT`, `PARANOID_TLS_KEY` | yes | PEM files |
 | `PARANOID_KEY_REALM`, `PARANOID_KEY_PIN` | for `identity-v3-init` | Realm URL and SHA-256 of the TLS public key |
@@ -353,6 +354,25 @@ stay as it left them.
 | `PARANOID_LOCAL_SESSION_SECONDS`, `PARANOID_LOCAL_WAIT_SECONDS`, `PARANOID_LOCAL_SOCKET_SECONDS` | no, `identity-v3-local` only | Shorter session lifetime (default 300), long-poll wait (20) and age at which a socket retires (120) for tests; rejected in production mode |
 
 Secrets are passed as file paths, never as values.
+
+### Second entrance on port 443
+
+A server answers on port 443 too when its configuration names the port (ADR-0048). The installer does not set this up. It rewrites `identity.env` and the unit `paranoid-server.service` on every run, an update from the app included, so an operator keeps the setting where the installer writes nothing, in a drop-in of the unit, on a host where nothing else holds port 443:
+
+```sh
+mkdir -p /etc/systemd/system/paranoid-server.service.d
+cat > /etc/systemd/system/paranoid-server.service.d/standard-port.conf <<'EOF'
+[Service]
+Environment=PARANOID_STANDARD_PORT=443
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+EOF
+ufw allow proto tcp to <server address> port 443 comment 'paranoid server, standard port'
+systemctl daemon-reload && systemctl restart paranoid-server.service
+```
+
+`/health` then answers on both ports with the same certificate; check both after the change and after every update, since the installer's own check asks port 38444 only. The server needs release 35 or later: an older one ignores the setting. A server that cannot take the port does not start, on either port. An [update from the app](#updating-the-server-from-the-app) and CI's delivery then put the earlier binary back; a direct run of the installer does not, it ends with an error and the operator frees port 443 or takes the entrance away, then restarts the server.
+
+To take the entrance away: delete the drop-in and the firewall rule, run `systemctl daemon-reload` (without it systemd keeps the setting it has loaded) and restart the server; `ss -ltn` then shows nothing of the server on port 443.
 
 ## Commands
 

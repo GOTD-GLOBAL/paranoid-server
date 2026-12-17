@@ -10,6 +10,11 @@ engine).
 
 - HTTPS only. A realm is `https://<ipv4>:<port>`; the client pins the SHA-256
   of the server's TLS SubjectPublicKeyInfo (the "pin", 64 lowercase hex).
+- A server whose configuration names it has a second entrance on port 443 of its realm's address
+  (ADR-0048):
+  the same key, certificate, API and limits. The realm in everything signed
+  stays the one with the server's own port. The client engine does not use
+  the entrance yet.
 - The server presents exactly one self-signed certificate. A client accepts
   it only if its key matches the pin, it is within its validity period, it
   allows server authentication and it names the realm's host. Clients use no

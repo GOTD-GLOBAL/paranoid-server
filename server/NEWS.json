@@ -104,5 +104,24 @@
         "Добавить человека в идущий звонок нельзя."
       ]
     }
+  },
+  {
+    "release": 35,
+    "new": {
+      "en": [
+        "The server can also answer on the standard HTTPS port 443, when its configuration names that port."
+      ],
+      "ru": [
+        "Сервер может отвечать и на стандартном порту HTTPS 443, если этот порт назван в его настройках."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "A server set to answer on port 443 answers on its main port only."
+      ],
+      "ru": [
+        "Сервер, настроенный отвечать на порту 443, отвечает только на основном порту."
+      ]
+    }
   }
 ]

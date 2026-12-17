@@ -10,6 +10,23 @@ fn identity_v3_bind_allowed(address: SocketAddr, reviewed_ip: Option<&str>) -> b
         && reviewed_ip == Some(address.ip().to_string().as_str())
 }
 
+/// The second entrance (ADR-0048): the same address on the standard HTTPS
+/// port, when the operator's configuration names it. A public server takes
+/// 443 and nothing else; the loopback mode takes any other port, for tests.
+fn standard_entrance(
+    address: SocketAddr,
+    port: Option<&str>,
+    local: bool,
+) -> Result<Option<SocketAddr>, &'static str> {
+    let Some(port) = port else { return Ok(None) };
+    match port.parse::<u16>() {
+        Ok(port) if port != 0 && port != address.port() && (local || port == 443) => {
+            Ok(Some(SocketAddr::new(address.ip(), port)))
+        }
+        _ => Err("invalid PARANOID_STANDARD_PORT"),
+    }
+}
+
 /// `identity-v3-local`: loopback only.
 fn local_bind_allowed(address: SocketAddr) -> bool {
     address.ip().is_loopback()
@@ -344,6 +361,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !allowed {
         return Err("bind address not allowed".into());
     }
+    let standard = match env::var("PARANOID_STANDARD_PORT") {
+        Ok(port) => standard_entrance(address, Some(&port), local)?,
+        Err(env::VarError::NotPresent) => None,
+        Err(_) => return Err("invalid PARANOID_STANDARD_PORT".into()),
+    };
+    // The standard port (ADR-0048) is served wherever the configuration
+    // names it: a server that cannot take it does not start, and learns so
+    // here, before it reads or changes anything in the database. The port
+    // answers only when the server serves, below.
+    let standard = match standard {
+        None => None,
+        Some(standard) => Some(std::net::TcpListener::bind(standard)?),
+    };
     let options: sqlx::postgres::PgConnectOptions = env::var("PARANOID_DATABASE_URL")?.parse()?;
     if options.get_socket().is_none()
         || !paranoid_server::development_database_allowed(&options, false)
@@ -518,26 +548,35 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
     ));
-    let mut server = axum_server::bind_rustls(address, tls)
-        .map(|accept| {
-            // A phone holds two or three sockets while its app is open; half
-            // of the sockets may come from one address, so that a household
-            // or an office behind one address fits and no address takes all.
-            let sockets = capacity.sockets();
-            paranoid_server::limited_accept::LimitedAccept::with_limits(
-                accept,
-                socket_lifetime,
-                sockets,
-                sockets / 2,
-            )
-        })
-        .http1_only();
-    server.http_builder().http1().keep_alive(true);
-    server
-        .http_builder()
-        .http1()
-        .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(8));
+    // A phone holds two or three sockets while its app is open; half of the
+    // sockets may come from one address, so that a household or an office
+    // behind one address fits and no address takes all. Both entrances
+    // count against the same limits.
+    let sockets = capacity.sockets();
+    let accept = paranoid_server::limited_accept::LimitedAccept::with_limits(
+        axum_server::tls_rustls::RustlsAcceptor::new(tls),
+        socket_lifetime,
+        sockets,
+        sockets / 2,
+    );
+    let entrance = |listener: std::net::TcpListener| {
+        listener.set_nonblocking(true)?;
+        let mut server = axum_server::from_tcp(listener)?
+            .acceptor(accept.clone())
+            .http1_only();
+        server.http_builder().http1().keep_alive(true);
+        server
+            .http_builder()
+            .http1()
+            .timer(hyper_util::rt::TokioTimer::new())
+            .header_read_timeout(Duration::from_secs(8));
+        Ok::<_, std::io::Error>(server)
+    };
+    let first = entrance(std::net::TcpListener::bind(address)?)?;
+    let second = match standard {
+        None => None,
+        Some(standard) => Some(entrance(standard)?),
+    };
     // Said once everything else has been checked: a start that fails says
     // nothing but that it failed.
     eprintln!(
@@ -551,7 +590,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         hardware.memory >> 20,
         hardware.descriptors
     );
-    server.serve(app.into_make_service()).await?;
+    match second {
+        None => first.serve(app.into_make_service()).await?,
+        Some(second) => {
+            tokio::try_join!(
+                first.serve(app.clone().into_make_service()),
+                second.serve(app.into_make_service())
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -583,6 +630,28 @@ mod deployment_tests {
         ] {
             assert!(!allowed(address.parse().unwrap(), reviewed), "{address}");
         }
+    }
+
+    #[test]
+    fn the_standard_entrance_is_the_same_address_on_443_and_nothing_else() {
+        use super::standard_entrance as standard;
+        let public: std::net::SocketAddr = "198.51.100.7:38444".parse().unwrap();
+        assert_eq!(standard(public, None, false), Ok(None));
+        assert_eq!(
+            standard(public, Some("443"), false),
+            Ok(Some("198.51.100.7:443".parse().unwrap()))
+        );
+        for port in ["80", "8443", "38444", "0", "", "443 ", "https", "65536"] {
+            assert!(standard(public, Some(port), false).is_err(), "{port}");
+        }
+        // The loopback mode takes any other port.
+        let local: std::net::SocketAddr = "127.0.0.1:38444".parse().unwrap();
+        assert_eq!(
+            standard(local, Some("38445"), true),
+            Ok(Some("127.0.0.1:38445".parse().unwrap()))
+        );
+        assert!(standard(local, Some("38444"), true).is_err());
+        assert!(standard(local, Some("0"), true).is_err());
     }
 
     #[test]
