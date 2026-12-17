@@ -125,7 +125,26 @@ pub fn olm_digest(curve: &str, prekey: &str) -> String {
 }
 
 fn public_key(s: &str) -> Result<Ed25519PublicKey> {
-    let key = Ed25519PublicKey::from_base64(s).map_err(|_| "invalid_key")?;
+    use base64::Engine as _;
+    // A canonical key is 32 bytes, 43 characters of unpadded base64. The
+    // text is decoded here, without padding, and only 32 bytes reach
+    // vodozemac: its own decoder (0.10) takes padding in any amount, so
+    // text of 43 characters may hold 31 bytes, and it panics on a key that
+    // is not 32 bytes long (RUSTSEC-2026-0510). Trailing bits are let
+    // through to be named below as what they are.
+    const UNPADDED: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        base64::engine::general_purpose::NO_PAD.with_decode_allow_trailing_bits(true),
+    );
+    if s.len() != 43 {
+        return Err("invalid_key");
+    }
+    let bytes: [u8; 32] = UNPADDED
+        .decode(s)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or("invalid_key")?;
+    let key = Ed25519PublicKey::from_slice(&bytes).map_err(|_| "invalid_key")?;
     if key.to_base64() != s {
         return Err("noncanonical_key");
     }
