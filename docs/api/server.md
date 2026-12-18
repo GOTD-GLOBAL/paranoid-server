@@ -408,11 +408,17 @@ It serves the four routes `/v4/registrar/*` of the table [above](#routes)
 and nothing else, with the same rules and limits as a server with a
 registrar key ([identity](../protocol/identity.md#registrar)), and keeps
 both ledger tables, `registrar_signed` and `registrar_profile_signed`, in a
-database of its own, creating them at start. It terminates TLS itself on
+database of its own. `paranoid-registrar create-ledger` lays them out once in
+a new database (`PARANOID_DATABASE_URL` only; a database with both is left as
+it is, one with only one of them or a chat server's is refused); a registrar
+never makes them at a start, and does not start on a database without both,
+so one restored without them never starts an empty history under the same
+key. It terminates TLS itself on
 each of its entrances, which count against one limit of 256 sockets, 32 of
 them from one address; it takes in 20 requests a second, half of them from
-one address, and gives each 10 seconds. It takes no arguments. No installer
-sets it up.
+one address, and gives each 10 seconds. It takes no other arguments. Its installer, with
+its own user, database, unit and certificate, is
+[`server/deploy/registrar/install.sh`](../../server/deploy/registrar/README.md).
 
 | Variable | Required | Meaning |
 | --- | --- | --- |
@@ -439,4 +445,8 @@ request is in progress, its answer included; from then on every request is
 refused at once with the same answer. A drained process stays drained
 until it is restarted. `paranoid-registrar` stops on `SIGTERM` (as
 `systemctl stop` sends it) gracefully: it takes no new connection and lets
-the answers in progress finish, for up to 15 seconds.
+the answers in progress finish, for up to 15 seconds. `SIGHUP` (`systemctl reload`) makes
+`paranoid-registrar` load its certificate and key again from the same files,
+without a restart, so that renewing the certificate loses no blockhash it
+handed out: the journal says `registrar certificate reloaded`, or `registrar
+certificate not reloaded: keeping the one in use` when the files do not load.

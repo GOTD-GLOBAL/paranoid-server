@@ -308,9 +308,14 @@ pub const LEDGER_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS public.registrar_sig
 pub struct Stored(sqlx::PgPool);
 
 impl Stored {
-    /// Creates the ledger table if the database has none yet.
-    pub async fn open(pool: sqlx::PgPool) -> Result<Self, sqlx::Error> {
-        sqlx::raw_sql(LEDGER_SCHEMA).execute(&pool).await?;
+    /// Uses the ledger in `pool`. With `lay_out` (a chat server's own
+    /// registrar) it first creates the ledger tables the database has none
+    /// of yet; `paranoid-registrar` never does, its ledger is made once by
+    /// `create-ledger`.
+    pub async fn open(pool: sqlx::PgPool, lay_out: bool) -> Result<Self, sqlx::Error> {
+        if lay_out {
+            sqlx::raw_sql(LEDGER_SCHEMA).execute(&pool).await?;
+        }
         Ok(Self(pool))
     }
 }
@@ -1784,6 +1789,7 @@ pub async fn open(
     per_hour: Option<usize>,
     per_day: Option<usize>,
     loopback_rpc: bool,
+    lay_out_ledger: bool,
 ) -> Result<Registrar, Box<dyn std::error::Error>> {
     let v2 = net
         .v2
@@ -1798,7 +1804,7 @@ pub async fn open(
     let keypair = std::fs::read_to_string(keypair)?;
     // What is signed is charged in the database: the limits hold across
     // restarts.
-    let ledger = Box::new(Stored::open(pool).await?);
+    let ledger = Box::new(Stored::open(pool, lay_out_ledger).await?);
     let registrar = if loopback_rpc && rpc.starts_with("http://") {
         Registrar::new_loopback_fixture(
             &keypair,
@@ -1885,7 +1891,7 @@ pub async fn enable(
     let Some(keypair) = keypair else {
         return Ok(app);
     };
-    let registrar = Arc::new(open(keypair, net, rpc, pool, per_hour, per_day, false).await?);
+    let registrar = Arc::new(open(keypair, net, rpc, pool, per_hour, per_day, false, true).await?);
     drain_on_signal(registrar.clone())?;
     Ok(app.merge(router(registrar)))
 }

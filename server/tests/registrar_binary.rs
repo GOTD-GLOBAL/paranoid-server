@@ -1,7 +1,8 @@
 //! `paranoid-registrar`, the registrar as a program of its own (ADR-0049):
 //! the binary serves the registrar routes and nothing else over its own TLS,
-//! keeps its ledger in its own database, lets one process use that ledger,
-//! and drains on `SIGUSR1`.
+//! keeps its ledger in its own database made once by `create-ledger`, lets
+//! one process use that ledger, drains on `SIGUSR1`, and loads a renewed
+//! certificate on `SIGHUP`.
 use axum::{routing::post, Json, Router};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use paranoid_key_protocol::identity_v3::{base58_decode32, base58_encode};
@@ -197,6 +198,42 @@ async fn the_registrar_binary_signs_from_its_own_ledger_alone_and_drains_on_a_si
         "a registrar used a chat server's database"
     );
 
+    // Without its ledger a registrar does not start: the ledger is made
+    // once, by `create-ledger`, which leaves a whole one as it is and
+    // refuses a part of one.
+    let mut bare = setup.start(free_address());
+    let mut stopped = None;
+    for _ in 0..100 {
+        stopped = bare.child.try_wait().unwrap();
+        if stopped.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        stopped.is_some_and(|status| !status.success()),
+        "a registrar started without its ledger"
+    );
+    let create = |url: &str| {
+        Command::new(env!("CARGO_BIN_EXE_paranoid-registrar"))
+            .arg("create-ledger")
+            .env_clear()
+            .env("PARANOID_DATABASE_URL", url)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(create(&setup.url));
+    assert!(create(&setup.url));
+    assert!(!create(&chat_url));
+    let (partial, partial_url) = database().await;
+    sqlx::query("CREATE TABLE registrar_signed (id INT PRIMARY KEY)")
+        .execute(&partial)
+        .await
+        .unwrap();
+    assert!(!create(&partial_url));
+
     let address = free_address();
     let mut first = setup.start(address);
     let prepare = json!({"genesis": TEST.genesis});
@@ -300,6 +337,74 @@ async fn the_registrar_binary_signs_from_its_own_ledger_alone_and_drains_on_a_si
     assert!(
         first.child.try_wait().unwrap().is_none(),
         "a drained registrar stopped by itself"
+    );
+
+    // `SIGHUP` loads a renewed certificate over the same key without a
+    // restart; a file that does not load leaves the one in use.
+    assert!(Command::new("openssl")
+        .args(["req", "-x509", "-new", "-days", "2", "-subj", "/CN=renewed"])
+        .args(["-addext", "subjectAltName=IP:127.0.0.1"])
+        .args(["-addext", "basicConstraints=critical,CA:FALSE"])
+        .arg("-key")
+        .arg(&setup.key)
+        .arg("-out")
+        .arg(&certificate)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let renewed = std::fs::read(&certificate).unwrap();
+    let trusting = |pem: &[u8]| {
+        reqwest::Client::builder()
+            .add_root_certificate(reqwest::Certificate::from_pem(pem).unwrap())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+    };
+    assert_eq!(
+        unsafe { libc::kill(first.child.id() as i32, libc::SIGHUP) },
+        0
+    );
+    let mut loaded = None;
+    for _ in 0..100 {
+        loaded = ask(
+            &trusting(&renewed),
+            address,
+            "/v4/registrar/prepare",
+            &prepare,
+        )
+        .await;
+        if loaded.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        loaded.map(|answer| answer.0),
+        Some(503),
+        "renewed certificate served"
+    );
+    std::fs::write(&certificate, "not a certificate").unwrap();
+    assert_eq!(
+        unsafe { libc::kill(first.child.id() as i32, libc::SIGHUP) },
+        0
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        first.child.try_wait().unwrap().is_none(),
+        "a bad file stopped it"
+    );
+    let kept = ask(
+        &trusting(&renewed),
+        address,
+        "/v4/registrar/prepare",
+        &prepare,
+    )
+    .await;
+    assert_eq!(
+        kept.map(|answer| answer.0),
+        Some(503),
+        "the certificate in use is kept"
     );
 
     // A stop (`SIGTERM`) is graceful: the process ends by itself, with success.

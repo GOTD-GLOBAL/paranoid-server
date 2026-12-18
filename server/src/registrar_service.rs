@@ -27,15 +27,35 @@ const ADVISORY_LOCK: i64 = 0x7061_7261_6e72_6567;
 /// Runs the registrar until it fails; the configuration is in the
 /// environment (`docs/api/server.md`, `paranoid-registrar`).
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    if env::args().len() > 1 {
-        return Err("paranoid-registrar takes no arguments".into());
+    let arguments: Vec<String> = env::args().skip(1).collect();
+    match arguments.as_slice() {
+        [] => {}
+        [command] if command == "create-ledger" => return create_ledger().await,
+        _ => return Err("paranoid-registrar takes no arguments, or create-ledger".into()),
     }
     let local = match env::var("PARANOID_MODE").as_deref() {
         Ok("registrar") => false,
         Ok("registrar-local") => true,
         _ => return Err("PARANOID_MODE must be registrar or registrar-local".into()),
     };
+    // `SIGHUP` loads a renewed certificate from the same files without a
+    // restart, so that no blockhash handed out is lost; a file that does not
+    // load leaves the one in use. Taken first, so that the signal never ends
+    // the process once it runs.
+    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let tls = entrance::tls().await?;
+    let reloading = tls.clone();
+    tokio::spawn(async move {
+        while hangup.recv().await.is_some() {
+            match entrance::tls().await {
+                Ok(fresh) => {
+                    reloading.reload_from_config(fresh.get_inner());
+                    eprintln!("registrar certificate reloaded");
+                }
+                Err(_) => eprintln!("registrar certificate not reloaded: keeping the one in use"),
+            }
+        }
+    });
     let address: SocketAddr = env::var("PARANOID_BIND")?.parse()?;
     let allowed = if local {
         entrance::local_bind_allowed(address)
@@ -77,35 +97,28 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         connection
     };
-    // Its own database, never a chat server's: a chat server with a
-    // registrar key would sign from the same ledger beside it. The ledger
-    // is laid out under the lock a chat server's schema is laid out under,
-    // so a database gets one or the other.
+    // The ledger is made once, by `create-ledger`, never at a start: a
+    // database restored without it would otherwise start an empty history
+    // under the same key.
     {
         let mut tx = pool.begin().await?;
-        // The check below must see what a transaction that held the lock
-        // before has committed.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(crate::SCHEMA_LOCK)
-            .execute(&mut *tx)
-            .await?;
-        let chat_server: bool =
-            sqlx::query_scalar("SELECT to_regclass('public.id_meta') IS NOT NULL")
-                .fetch_one(&mut *tx)
-                .await?;
-        if chat_server {
-            return Err("a chat server's database is not a registrar's".into());
+        match ledger(&mut tx).await? {
+            Ledger::Whole => {}
+            Ledger::ChatServer => {
+                return Err("a chat server's database is not a registrar's".into())
+            }
+            Ledger::Missing | Ledger::Partial => return Err(
+                "no whole ledger in this database: restore it, or run create-ledger on a new one"
+                    .into(),
+            ),
         }
-        sqlx::raw_sql(crate::registrar::LEDGER_SCHEMA)
-            .execute(&mut *tx)
-            .await?;
         tx.commit().await?;
     }
     let registrar = std::sync::Arc::new(
-        crate::registrar::open(&keypair, network, &rpc, pool, per_hour, per_day, local).await?,
+        crate::registrar::open(
+            &keypair, network, &rpc, pool, per_hour, per_day, local, false,
+        )
+        .await?,
     );
     crate::registrar::drain_on_signal(registrar.clone())?;
     let app = entrance::admitted(
@@ -131,4 +144,73 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     let first = std::net::TcpListener::bind(address)?;
     entrance::serve(app, accept, first, standard, Some(handle)).await
+}
+
+/// What a registrar's database holds.
+enum Ledger {
+    /// A chat server's schema: never a registrar's ledger.
+    ChatServer,
+    /// Neither ledger table.
+    Missing,
+    /// One of the two ledger tables.
+    Partial,
+    /// Both ledger tables.
+    Whole,
+}
+
+/// Reads what the database holds, under the lock a chat server's schema is
+/// laid out under, so that a database gets one or the other.
+async fn ledger(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<Ledger, Box<dyn std::error::Error>> {
+    // The checks below must see what a transaction that held the lock before
+    // has committed.
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(crate::SCHEMA_LOCK)
+        .execute(&mut **tx)
+        .await?;
+    let (chat_server, signed, profiles): (bool, bool, bool) = sqlx::query_as(
+        "SELECT to_regclass('public.id_meta') IS NOT NULL, \
+                to_regclass('public.registrar_signed') IS NOT NULL, \
+                to_regclass('public.registrar_profile_signed') IS NOT NULL",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(match (chat_server, signed, profiles) {
+        (true, _, _) => Ledger::ChatServer,
+        (false, true, true) => Ledger::Whole,
+        (false, false, false) => Ledger::Missing,
+        _ => Ledger::Partial,
+    })
+}
+
+/// `paranoid-registrar create-ledger`: lays out both ledger tables in a new
+/// database of its own (`PARANOID_DATABASE_URL`), once. A database that
+/// already holds the whole ledger is left as it is; one with a part of it, or
+/// a chat server's, is refused.
+async fn create_ledger() -> Result<(), Box<dyn std::error::Error>> {
+    let options: sqlx::postgres::PgConnectOptions = env::var("PARANOID_DATABASE_URL")?.parse()?;
+    if options.get_socket().is_none() || !crate::development_database_allowed(&options, false) {
+        return Err("private database required".into());
+    }
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?;
+    let mut tx = pool.begin().await?;
+    match ledger(&mut tx).await? {
+        Ledger::Whole => {}
+        Ledger::Missing => {
+            sqlx::raw_sql(crate::registrar::LEDGER_SCHEMA)
+                .execute(&mut *tx)
+                .await?;
+        }
+        Ledger::ChatServer => return Err("a chat server's database is not a registrar's".into()),
+        Ledger::Partial => return Err("a part of a ledger is there: restore it".into()),
+    }
+    tx.commit().await?;
+    Ok(())
 }

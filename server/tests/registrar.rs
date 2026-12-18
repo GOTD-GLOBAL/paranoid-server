@@ -220,7 +220,7 @@ async fn start(db: &PgPool, chain: Chain, limits: Limits) -> Service {
         "genesis",
         &node_url,
         limits,
-        Box::new(Stored::open(db.clone()).await.unwrap()),
+        Box::new(Stored::open(db.clone(), true).await.unwrap()),
     )
     .unwrap()
     // The networks that have the profile program give the registrar this
