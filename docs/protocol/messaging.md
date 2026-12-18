@@ -307,7 +307,9 @@ conversation was last read. The view gives each dialog `unread`, the
 number of the contact's messages after the mark, and `read_ms`, the mark's
 time; the apps also count a missed call after `read_ms` as unread. The
 apps move the mark with `read_v1 {account, through, now_ms, seen_ms,
-notify}` when the conversation is on the screen with its newest message:
+notify}` when the conversation is on the screen with its newest message,
+and when the person marks the chat read in the chat list («Mark as read»,
+which reads what the list shows of it):
 `through` is the contact's newest message (absent when only the time
 moves, for a missed call) and must be one of the contact's messages
 (`unknown_read_target`); `seen_ms` is the time of the newest missed call
