@@ -132,6 +132,35 @@ pub fn mirrors(network: &Network) -> &'static [&'static str] {
     }
 }
 
+/// One instance of the project's registry service (ADR-0053): its HTTPS
+/// origin and the SHA-256 of its TLS key's SubjectPublicKeyInfo, lowercase
+/// hex.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RegistryService {
+    pub url: &'static str,
+    pub pin: &'static str,
+}
+
+/// The instances of the project's registry service for `network`
+/// (ADR-0053). Together they are one voice: a reading they show is taken
+/// when one public endpoint of [`mirrors`] or `rpc` shows the same.
+pub fn services(network: &Network) -> &'static [RegistryService] {
+    if network.name == MAINNET.name {
+        &[
+            RegistryService {
+                url: "https://registry1.paranoid.global:38445",
+                pin: "2abf1bbec93e1a7ea6c9c5fa41372664b6c656179dd22301b298a80019da8499",
+            },
+            RegistryService {
+                url: "https://registry2.paranoid.global:38445",
+                pin: "9975e73204965ef9de0e666ed55d67dad5af8274a02be1bf2c3f6a945c253e6f",
+            },
+        ]
+    } else {
+        &[]
+    }
+}
+
 /// The network of this app build: Mainnet with the `mainnet` feature, which
 /// the Android and iOS builds set. Without it the library is built for the
 /// repository's own tests, against Devnet or the stand-in chain.
@@ -223,6 +252,14 @@ mod tests {
             for mirror in mirrors(n) {
                 assert!(mirror.starts_with("https://"), "{} {mirror}", n.name);
                 assert_ne!(*mirror, n.rpc, "{}", n.name);
+            }
+            for service in services(n) {
+                assert!(service.url.starts_with("https://"), "{}", n.name);
+                assert_eq!(service.pin.len(), 64, "{}", n.name);
+                assert!(service
+                    .pin
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
             }
             base58_decode32(n.genesis).unwrap();
             if let Some(v2) = &n.v2 {

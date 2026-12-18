@@ -508,8 +508,8 @@ shows another profile program turns all photos off, the person's own
 included, until a bank not older shows the pinned one, whichever profile
 that read was for. At a start and when a network returns, the profiles of
 all the people followed are read at most once a day, one such read at a
-time, 98 to a request with the program's two accounts, apart from any
-reading of the registry; a request left out because a newer bank was taken
+time, 62 to a request with the program's two accounts (the registry
+service answers 64 accounts at most), apart from any reading of the registry; a request left out because a newer bank was taken
 meanwhile is read once more from that bank, or the day's read stays due,
 as it does when the list of people cannot be read after a request. Each
 person's day counts from the request of theirs that was taken (`took` in
