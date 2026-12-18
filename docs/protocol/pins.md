@@ -66,7 +66,8 @@ not show either (`unknown_pin_target`). Targets already as asked are left out, a
 to change is `pin_unchanged`; a pin that would make the pins the phone
 shows there more than 20 is `too_many_pins`. `clear` unpins every pin in
 force, also one of a message the phone does not show (deleted here); with
-none it is `pin_unchanged`. The operation is kept apart
+none it is `pin_unchanged`. A hidden channel to a group co-member is no
+conversation to pin in (`verify_peer_first`). The operation is kept apart
 (`pending`) and shows at once on top of what the server took; the server's
 acceptance applies it as the contact's phone does, with its line and the
 time `now_ms`; a refusal for good drops it and changes nothing else, so
@@ -92,17 +93,28 @@ field twice, is `invalid_group_plaintext`.
   has it or a deletion that waits for it (`tombstones`). A line keeps the
   pin's sequence (`at`); its `after` is the message last in the chat, of
   those the server took, up to that sequence, found each time the chat is
-  shown. A pin shows, and so does its line, only for a message written
-  before it (a smaller sequence): one that comes later under the ID it
-  names, perhaps from a former administrator, is not pinned by it. A `pin`
-  frame asks for no push wake.
+  shown. Lines stand in the order of their sequences whatever order the
+  pins were read in, the smallest going first past 100, and one sequence
+  makes one line. A pin shows, and so does its line, only for a message
+  written before it (a smaller sequence): one that comes later under the
+  ID it names, perhaps from a former administrator, is not pinned by it,
+  and a later pin of it makes a line if the phone holds that message when
+  the later pin is read; a message not come yet voids no record, so a
+  later pin read before it makes no line. A sequence is taken only up to
+  2^53 − 1, as for every group frame; a stored state with one above it is
+  `invalid_state`. A `pin` frame asks for no push wake.
 - The administrator's core takes `group_pin_v1 {group, targets: [{id,
   author}], pinned, now_ms}` or `group_pin_v1 {group, clear: true}`, with
   the refusals of `pin_v1` (`invalid_pin` for a request out of bounds) and
-  `group_change_refused` for a phone that is not the administrator's. It
-  shows at once above every sequence, in the order it was made, and is
+  `group_change_refused` for a phone that is not the administrator's, but
+  one: with no pin known a `clear` still goes, since pins may be in force
+  that the phone never read (a member of a group that hides its history
+  holds none made before joining or while away); it is `pin_unchanged`
+  only while an own `clear` waits for the server with nothing pinned
+  after it. It shows at once above every sequence, in the order it was made, and is
   applied under the sequence `group_sent_v1` gives (without one it goes as
-  if refused); refused for good it goes; on leaving the group one on its
+  if refused); read back from the stored history before that answer, its
+  line takes the time it was made; refused for good it goes; on leaving the group one on its
   way shows no more. No pin while a hand-over waits for the server
   (`group_change_pending`), no hand-over while a pin is queued
   (`group_pin_pending`).
