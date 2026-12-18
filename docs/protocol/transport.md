@@ -192,7 +192,9 @@ An attachment (ADR-0019)
 is an object of encrypted chunks that the server stores for one recipient.
 The server knows its ID, sender, recipient and padded size `size`, nothing
 else. A chunk holds `min(1 MiB, size - index * 1 MiB)` bytes of plaintext plus
-the 16-byte tag; an object has `ceil(size / 1 MiB)` chunks, at most 105.
+the 16-byte tag; an object has `ceil(size / 1 MiB)` chunks, at most 1024.
+An object whose `size` is above 104857600 (the padded size of a file of
+100 MiB; a larger file pads to at least 109051904) is *large* (ADR-0050).
 `<id>` is a canonical UUIDv4 the sender picks, and `<index>` a decimal number
 without leading zeros.
 
@@ -202,7 +204,8 @@ without leading zeros.
 | --- | --- | --- | --- |
 | `capable` | any member | none | The caller's app takes attachments; recorded for the account until it is deleted; `{capable: true}` |
 | `albums_capable` | any member | none | The caller's app reads albums (ADR-0042); recorded for the account, so for its current phone; deleted with the account, and for an account no longer active (a replaced phone, a banned member) no longer used at once and deleted at the server's next cleanup (at start and hourly); `{albums_capable: true}` |
-| `create` | sender | `id`, `recipient` (an account), `size` (a multiple of 4096 from 4096 to 110100480: a padded size) | Reserves the object; `{id, chunks, completed, albums}`, where `albums` says whether the recipient's app had sent `albums_capable` when the object was reserved. An exact retry answers the same, `albums` as stored with the reservation; different fields are `409 idempotency_conflict`. A recipient that can no longer read is `409 recipient_retired` or `recipient_removed`; one whose app never sent `capable` is `409 recipient_unsupported`, before any quota is used |
+| `large_capable` | any member | none | The caller's app reads large objects (ADR-0050); recorded, kept and deleted as `albums_capable`; `{large_capable: true}` |
+| `create` | sender | `id`, `recipient` (an account), `size` (a multiple of 4096 from 4096 to 1073741824: a padded size), `large` (`true`, present exactly when `size` is large; `400` otherwise) | Reserves the object; `{id, chunks, completed, albums}`, where `albums` says whether the recipient's app had sent `albums_capable` when the object was reserved. An exact retry answers the same, `albums` as stored with the reservation; different fields are `409 idempotency_conflict`. A recipient that can no longer read is `409 recipient_retired` or `recipient_removed`; one whose app never sent `capable` is `409 recipient_unsupported`, and a large object for one whose current phone's app never sent `large_capable` is `409 recipient_large_unsupported`, both before any quota is used |
 | `complete` | sender | `id` | Every chunk is stored: the recipient may read from now on; `{id, completed: true}`, `409 attachment_incomplete` otherwise |
 | `received` | recipient | `id`, optional `sender` (an account) | The recipient needs the object no more: it has the file, or deleted the message without downloading it ([messaging](messaging.md)); for the latter the engine names the message's author as `sender`, and an object of another sender is `404` as for a stranger. The object is deleted; `{id, deleted: true}`, also when it is already gone. It proves no delivery: the end-to-end receipt does |
 | `cancel` | sender | `id` | The sender gives the object up: deleted as above |
@@ -220,7 +223,10 @@ times of upload, download and acknowledgement; nothing about the file
 itself.
 
 The server deletes an unfinished object seven days after `create`, a finished
-one 30 days after `complete`, and every object whose sender or recipient
+one 7 days after `complete` when its sender's current phone had sent
+`large_capable` when it was reserved and 30 days otherwise (also for one
+reserved by a server before release 35; each object keeps the time it was
+reserved with), and every object whose sender or recipient
 account is no longer active (a banned member, a replaced phone), at start
 and every hour; account deletion deletes them at once. Limits: at most 8
 unfinished objects per sender (`429 too_many_uploads`), 1000 objects per sender and 100000 per server, finished or not (`507 quota_exceeded`), and the bytes stored

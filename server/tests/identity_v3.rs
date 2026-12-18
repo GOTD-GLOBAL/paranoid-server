@@ -10914,7 +10914,7 @@ async fn the_album_flag_goes_with_a_replaced_phone_and_a_deleted_account() {
     let alice = member(&s, "alice_albflag").await;
     let bob = member(&s, "bob_albflag").await;
     for m in [&alice, &bob] {
-        for op in ["capable", "albums_capable"] {
+        for op in ["capable", "albums_capable", "large_capable"] {
             let (status, v) = attachments(&s, m, json!({"op":op})).await;
             assert_eq!(status, 200, "{v}");
         }
@@ -10922,10 +10922,19 @@ async fn the_album_flag_goes_with_a_replaced_phone_and_a_deleted_account() {
     let flags = |s: &Server| {
         let db = s.db.clone();
         async move {
-            sqlx::query_scalar::<_, String>("SELECT account FROM ss_album_clients ORDER BY 1")
-                .fetch_all(&db)
-                .await
-                .unwrap()
+            let albums =
+                sqlx::query_scalar::<_, String>("SELECT account FROM ss_album_clients ORDER BY 1")
+                    .fetch_all(&db)
+                    .await
+                    .unwrap();
+            // ADR-0050: the large-file flag goes the same way.
+            let large =
+                sqlx::query_scalar::<_, String>("SELECT account FROM ss_large_clients ORDER BY 1")
+                    .fetch_all(&db)
+                    .await
+                    .unwrap();
+            assert_eq!(albums, large);
+            albums
         }
     };
     let mut both = vec![account(&alice).to_string(), account(&bob).to_string()];
@@ -10966,6 +10975,209 @@ async fn the_album_flag_goes_with_a_replaced_phone_and_a_deleted_account() {
     .await;
     assert_eq!(status, 200, "{v}");
     assert!(flags(&s).await.is_empty());
+}
+
+/// ADR-0050: a large object only for an app that said `large_capable`,
+/// refused before any quota is used; up to 1 GiB and 1024 chunks.
+#[tokio::test]
+async fn a_large_object_goes_only_to_an_app_that_reads_one() {
+    let s = server().await;
+    let alice = member(&s, "alice_large").await;
+    let bob = member(&s, "bob_large").await;
+    for m in [&alice, &bob] {
+        let (status, v) = attachments(&s, m, json!({"op":"capable"})).await;
+        assert_eq!(status, 200, "{v}");
+    }
+    // A large size goes with `large: true`, an ordinary one without.
+    let create = |id: &str, size: i64| {
+        if size > 104_857_600 {
+            json!({"op":"create","id":id,"recipient":account(&bob),"size":size,"large":true})
+        } else {
+            json!({"op":"create","id":id,"recipient":account(&bob),"size":size})
+        }
+    };
+    // The largest ordinary object (a file of 100 MiB) goes to any app that
+    // takes attachments.
+    let ordinary = uuid::Uuid::new_v4().to_string();
+    let (status, v) = attachments(&s, &alice, create(&ordinary, 104_857_600)).await;
+    assert_eq!((status, &v["chunks"]), (200, &json!(100)), "{v}");
+    // One step more is large: refused while Bob's app has not said it.
+    let large = uuid::Uuid::new_v4().to_string();
+    let (status, v) = attachments(&s, &alice, create(&large, 104_861_696)).await;
+    assert_eq!(
+        (status, v),
+        (409, json!({"error":"recipient_large_unsupported"}))
+    );
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM ss_attachments WHERE id=$1")
+        .bind(&large)
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
+    // The field must say exactly whether the size is large.
+    for body in [
+        json!({"op":"create","id":large,"recipient":account(&bob),"size":104_861_696}),
+        json!({"op":"create","id":large,"recipient":account(&bob),"size":104_861_696,"large":false}),
+        json!({"op":"create","id":large,"recipient":account(&bob),"size":4096,"large":true}),
+        json!({"op":"create","id":large,"recipient":account(&bob),"size":4096,"large":false}),
+        json!({"op":"create","id":large,"recipient":account(&bob),"size":4096,"large":null}),
+        json!({"op":"create","id":large,"recipient":account(&bob),"size":104_861_696,"large":null}),
+    ] {
+        let (status, v) = attachments(&s, &alice, body.clone()).await;
+        assert_eq!(status, 400, "{body} {v}");
+    }
+    // Unknown fields are refused and record nothing.
+    let (status, v) = attachments(&s, &bob, json!({"op":"large_capable","enabled":true})).await;
+    assert_eq!(status, 400, "{v}");
+    let (status, v) = attachments(&s, &alice, create(&large, 104_861_696)).await;
+    assert_eq!(status, 409, "{v}");
+
+    let (status, v) = attachments(&s, &bob, json!({"op":"large_capable"})).await;
+    assert_eq!((status, v), (200, json!({"large_capable": true})));
+    let (status, v) = attachments(&s, &alice, create(&large, 104_861_696)).await;
+    assert_eq!((status, &v["chunks"]), (200, &json!(101)), "{v}");
+    // 1 GiB is the largest; one step more is malformed.
+    let (status, v) = attachments(&s, &alice, json!({"op":"cancel","id":large})).await;
+    assert_eq!(status, 200, "{v}");
+    let largest = uuid::Uuid::new_v4().to_string();
+    let (status, v) = attachments(&s, &alice, create(&largest, 1 << 30)).await;
+    assert_eq!((status, &v["chunks"]), (200, &json!(1024)), "{v}");
+    let over = uuid::Uuid::new_v4().to_string();
+    let (status, v) = attachments(&s, &alice, create(&over, (1 << 30) + 4096)).await;
+    assert_eq!(status, 400, "{v}");
+    // The last chunk of the largest object is stored; past it is no path.
+    let tail = vec![7u8; (1 << 20) + 16];
+    let (status, v) = session_put(
+        &s,
+        &alice.device,
+        &alice.session,
+        &format!("/v2/attachments/{largest}/1023"),
+        &tail,
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let (status, _) = session_put(
+        &s,
+        &alice.device,
+        &alice.session,
+        &format!("/v2/attachments/{largest}/1024"),
+        &tail,
+    )
+    .await;
+    assert_ne!(status, 200);
+    // The flag is Bob's own: Alice's app did not say it.
+    let back = uuid::Uuid::new_v4().to_string();
+    let (status, v) = attachments(
+        &s,
+        &bob,
+        json!({"op":"create","id":back,"recipient":account(&alice),"size":104_861_696,"large":true}),
+    )
+    .await;
+    assert_eq!(status, 409, "{v}");
+}
+
+/// ADR-0050: a table made before it has the checks of 100 MiB and 105
+/// chunks; a start replaces them, and a later start leaves them alone.
+#[tokio::test]
+async fn a_start_lifts_the_size_checks_of_an_older_table() {
+    let s = server().await;
+    sqlx::raw_sql("ALTER TABLE ss_attachments DROP CONSTRAINT ss_attachments_size_check, ADD CONSTRAINT ss_attachments_size_check CHECK(size BETWEEN 1 AND 110100480), DROP CONSTRAINT ss_attachments_chunks_check, ADD CONSTRAINT ss_attachments_chunks_check CHECK(chunks BETWEEN 1 AND 105)")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let checks = |db: sqlx::PgPool| async move {
+        sqlx::query_as::<_, (String, i64, String)>("SELECT conname::text,oid::bigint,pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='ss_attachments'::regclass AND conname IN ('ss_attachments_size_check','ss_attachments_chunks_check') ORDER BY 1")
+            .fetch_all(&db)
+            .await
+            .unwrap()
+    };
+    let s = restarted(s, None).await;
+    let lifted = checks(s.db.clone()).await;
+    let defs: Vec<_> = lifted
+        .iter()
+        .map(|(n, _, d)| (n.as_str(), d.as_str()))
+        .collect();
+    assert_eq!(
+        defs,
+        [
+            (
+                "ss_attachments_chunks_check",
+                "CHECK (((chunks >= 1) AND (chunks <= 1024)))"
+            ),
+            (
+                "ss_attachments_size_check",
+                "CHECK (((size >= 1) AND (size <= 1073741824)))"
+            ),
+        ]
+    );
+    // Nothing is replaced again: the same constraints, by their oids.
+    let s = restarted(s, None).await;
+    assert_eq!(checks(s.db.clone()).await, lifted);
+}
+
+/// ADR-0050: a finished object is kept 7 days when its sender's app said
+/// `large_capable`, 30 days otherwise, and one reserved before the change
+/// (the column's default) keeps its 30.
+#[tokio::test]
+async fn an_object_keeps_the_time_it_was_reserved_with() {
+    let s = server().await;
+    let alice = member(&s, "alice_keep").await;
+    let bob = member(&s, "bob_keep").await;
+    for m in [&alice, &bob] {
+        let (status, v) = attachments(&s, m, json!({"op":"capable"})).await;
+        assert_eq!(status, 200, "{v}");
+    }
+    let keep = |id: String| {
+        let db = s.db.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT keep FROM ss_attachments WHERE id=$1")
+                .bind(id)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+    // Alice's app has not said it (an older app): 30 days.
+    let older = uuid::Uuid::new_v4().to_string();
+    let (status, v) = reserve(&s, &alice, &older, account(&bob)).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(keep(older.clone()).await, 30 * 24 * 3600);
+    let (status, v) = attachments(&s, &alice, json!({"op":"large_capable"})).await;
+    assert_eq!(status, 200, "{v}");
+    let new = uuid::Uuid::new_v4().to_string();
+    let (status, v) = reserve(&s, &alice, &new, account(&bob)).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(keep(new.clone()).await, 7 * 24 * 3600);
+    let old = uuid::Uuid::new_v4().to_string();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    // As an older binary writes it: without `keep`.
+    sqlx::query("INSERT INTO ss_attachments(id,sender,recipient,size,chunks,created) VALUES($1,$2,$3,4096,1,$4)")
+        .bind(&old)
+        .bind(account(&alice))
+        .bind(account(&bob))
+        .bind(now)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    // Both finished ten days ago.
+    sqlx::query("UPDATE ss_attachments SET completed=$1 WHERE id=ANY($2)")
+        .bind(now - 10 * 24 * 3600)
+        .bind(vec![new.clone(), old.clone(), older.clone()])
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let s = restarted(s, None).await;
+    let mut left: Vec<String> = sqlx::query_scalar("SELECT id FROM ss_attachments")
+        .fetch_all(&s.db)
+        .await
+        .unwrap();
+    left.sort();
+    let mut kept = vec![old, older];
+    kept.sort();
+    assert_eq!(left, kept);
 }
 
 /// ADR-0042: `account-delete` on a database the server with albums has not

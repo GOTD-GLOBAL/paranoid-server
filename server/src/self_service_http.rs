@@ -369,6 +369,10 @@ pub(crate) async fn service(
     sqlx::raw_sql(crate::attachments::SCHEMA)
         .execute(&pool)
         .await?;
+    // ADR-0050: the size checks of an older table, only when they differ.
+    sqlx::raw_sql(crate::attachments::LIFT)
+        .execute(&pool)
+        .await?;
     crate::attachments::sweep(&pool).await?;
     // Issue #405: a delivered 1:1 message frees its ciphertext; additive like
     // the tables above.

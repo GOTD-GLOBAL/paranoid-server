@@ -3,7 +3,8 @@
 //! An object is the ciphertext of one file, stored in chunks of at most
 //! [`CHUNK`] plaintext bytes plus the 16-byte tag. The server knows only the
 //! sender, the recipient and the padded size. It keeps a finished object
-//! until the recipient says it has it, at most [`KEEP_SECONDS`], and an
+//! until the recipient says it has it, at most the time stored with it
+//! ([`KEEP_SECONDS`] or [`KEEP_LONG_SECONDS`]), and an
 //! unfinished one for [`OPEN_SECONDS`]. Every function runs inside the
 //! caller's transaction, which holds the `ss_meta` lock.
 use crate::{invalid, Failure};
@@ -15,10 +16,24 @@ use sqlx::PgConnection;
 pub(crate) const CHUNK: i64 = 1 << 20;
 /// Authentication tag added to every chunk.
 pub(crate) const TAG: i64 = 16;
-/// Largest padded object: 100 MiB of file plus at most 5 % padding.
-pub(crate) const MAX_SIZE: i64 = 110_100_480;
-/// A finished object nobody received is deleted after 30 days.
-pub(crate) const KEEP_SECONDS: i64 = 30 * 24 * 3600;
+/// Largest padded object: 1 GiB, the padding of a file of at most 1 GiB
+/// included (ADR-0050).
+pub(crate) const MAX_SIZE: i64 = 1 << 30;
+/// Chunks of the largest object.
+pub(crate) const MAX_CHUNKS: i64 = MAX_SIZE / CHUNK;
+/// Largest padded object of a file of at most 100 MiB, which every app
+/// that takes attachments reads: 100 MiB is a multiple of the padding step
+/// there, and a larger file pads to at least 104 MiB. A larger object is
+/// *large* and goes only to an app that said `large_capable` (ADR-0050).
+pub(crate) const ORDINARY_SIZE: i64 = 100 << 20;
+/// A finished object nobody received is deleted this long after its upload
+/// finished when its sender's current phone said `large_capable`, whose app
+/// tells the person so (ADR-0050); [`KEEP_LONG_SECONDS`] otherwise. Stored
+/// with each reservation (`keep`).
+pub(crate) const KEEP_SECONDS: i64 = 7 * 24 * 3600;
+/// What an older app tells the person, and what an object reserved before
+/// ADR-0050 keeps (the column's default).
+pub(crate) const KEEP_LONG_SECONDS: i64 = 30 * 24 * 3600;
 /// An unfinished upload is deleted seven days after it started.
 pub(crate) const OPEN_SECONDS: i64 = 7 * 24 * 3600;
 /// Unfinished uploads one member may have at a time.
@@ -33,10 +48,19 @@ pub(crate) const OBJECTS_PER_SERVER: i64 = 100_000;
 /// Request body limit of a chunk upload.
 pub(crate) const BODY_LIMIT: usize = (CHUNK + TAG) as usize + 1024;
 
-/// The column `albums` is added only when it is missing: `ALTER TABLE`
+/// The columns `albums` and `keep` (seconds a finished object is kept,
+/// 30 days for one reserved before ADR-0050) are added only when missing: `ALTER TABLE`
 /// takes the table's exclusive lock even when the column is there, and a
-/// start would then deadlock with work a running instance does on it.
-pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS ss_attachments(id TEXT PRIMARY KEY,sender TEXT NOT NULL REFERENCES ss_accounts(account),recipient TEXT NOT NULL REFERENCES ss_accounts(account),size BIGINT NOT NULL CHECK(size BETWEEN 1 AND 110100480),chunks INTEGER NOT NULL CHECK(chunks BETWEEN 1 AND 105),created BIGINT NOT NULL CHECK(created>0),completed BIGINT); CREATE INDEX IF NOT EXISTS ss_attachments_sender ON ss_attachments(sender); CREATE INDEX IF NOT EXISTS ss_attachments_recipient ON ss_attachments(recipient); CREATE TABLE IF NOT EXISTS ss_attachment_chunks(id TEXT NOT NULL REFERENCES ss_attachments(id) ON DELETE CASCADE,chunk INTEGER NOT NULL CHECK(chunk>=0),bytes BYTEA NOT NULL,PRIMARY KEY(id,chunk)); CREATE TABLE IF NOT EXISTS ss_attachment_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account),since BIGINT NOT NULL CHECK(since>0)); CREATE TABLE IF NOT EXISTS ss_album_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account)); DO $$BEGIN IF NOT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='ss_attachments'::regclass AND attname='albums' AND NOT attisdropped) THEN ALTER TABLE ss_attachments ADD COLUMN albums BOOLEAN NOT NULL DEFAULT false; END IF; END$$";
+/// start would then deadlock with work a running instance does on it. The
+/// checks of `size` and `chunks` of a table made before ADR-0050 are
+/// replaced the same way, only when they differ ([`LIFT`]).
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS ss_attachments(id TEXT PRIMARY KEY,sender TEXT NOT NULL REFERENCES ss_accounts(account),recipient TEXT NOT NULL REFERENCES ss_accounts(account),size BIGINT NOT NULL CHECK(size BETWEEN 1 AND 1073741824),chunks INTEGER NOT NULL CHECK(chunks BETWEEN 1 AND 1024),created BIGINT NOT NULL CHECK(created>0),completed BIGINT); CREATE INDEX IF NOT EXISTS ss_attachments_sender ON ss_attachments(sender); CREATE INDEX IF NOT EXISTS ss_attachments_recipient ON ss_attachments(recipient); CREATE TABLE IF NOT EXISTS ss_attachment_chunks(id TEXT NOT NULL REFERENCES ss_attachments(id) ON DELETE CASCADE,chunk INTEGER NOT NULL CHECK(chunk>=0),bytes BYTEA NOT NULL,PRIMARY KEY(id,chunk)); CREATE TABLE IF NOT EXISTS ss_attachment_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account),since BIGINT NOT NULL CHECK(since>0)); CREATE TABLE IF NOT EXISTS ss_album_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account)); CREATE TABLE IF NOT EXISTS ss_large_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account)); DO $$BEGIN IF NOT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='ss_attachments'::regclass AND attname='albums' AND NOT attisdropped) THEN ALTER TABLE ss_attachments ADD COLUMN albums BOOLEAN NOT NULL DEFAULT false; END IF; IF NOT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='ss_attachments'::regclass AND attname='keep' AND NOT attisdropped) THEN ALTER TABLE ss_attachments ADD COLUMN keep BIGINT NOT NULL DEFAULT 2592000 CHECK(keep>0); END IF; END$$";
+
+/// Replaces the checks of `size` and `chunks` that a table made before
+/// ADR-0050 has (100 MiB, 105 chunks) with those of [`SCHEMA`], each only
+/// when its definition differs, so that a start takes no lock on a table
+/// that already has them. Runs after [`SCHEMA`], in its own statement.
+pub(crate) const LIFT: &str = "DO $$BEGIN IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='ss_attachments'::regclass AND conname='ss_attachments_size_check' AND pg_get_constraintdef(oid)='CHECK (((size >= 1) AND (size <= 1073741824)))') THEN ALTER TABLE ss_attachments DROP CONSTRAINT IF EXISTS ss_attachments_size_check, ADD CONSTRAINT ss_attachments_size_check CHECK(size BETWEEN 1 AND 1073741824); END IF; IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='ss_attachments'::regclass AND conname='ss_attachments_chunks_check' AND pg_get_constraintdef(oid)='CHECK (((chunks >= 1) AND (chunks <= 1024)))') THEN ALTER TABLE ss_attachments DROP CONSTRAINT IF EXISTS ss_attachments_chunks_check, ADD CONSTRAINT ss_attachments_chunks_check CHECK(chunks BETWEEN 1 AND 1024); END IF; END$$";
 
 /// Storage limits set by the operator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,8 +73,8 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            member: 1 << 30,
-            server: 20 << 30,
+            member: 3 << 30,
+            server: 8 << 30,
         }
     }
 }
@@ -113,6 +137,11 @@ enum Request {
         id: String,
         recipient: String,
         size: i64,
+        /// Present, and true, exactly for a large object (ADR-0050): an
+        /// older server refuses the field, so it never reserves one. Absent
+        /// is `None`; `null` is refused.
+        #[serde(default, deserialize_with = "present")]
+        large: Option<bool>,
     },
     /// Every chunk is stored; the recipient may read it from now on.
     Complete { id: String },
@@ -132,6 +161,15 @@ enum Request {
     /// answers `albums: true`. A struct variant, so that unknown fields
     /// are refused.
     AlbumsCapable {},
+    /// The caller's app reads large objects (ADR-0050): a large object may
+    /// be reserved for it.
+    LargeCapable {},
+}
+
+/// A field that may be absent (`#[serde(default)]` gives `None`) but, when
+/// present, is a boolean: `null` is refused.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    <bool as serde::Deserialize>::deserialize(d).map(Some)
 }
 
 /// `(sender, recipient, size, chunks, completed)` of an object.
@@ -166,12 +204,14 @@ pub(crate) async fn control(
             id,
             recipient,
             size,
+            large,
         } => {
             if !canonical_id(&id)
                 || !paranoid_key_protocol::hex32(&recipient)
                 || recipient == caller
                 || !(MIN_SIZE..=MAX_SIZE).contains(&size)
                 || size % MIN_SIZE != 0
+                || large != (size > ORDINARY_SIZE).then_some(true)
             {
                 return Err(invalid());
             }
@@ -218,6 +258,19 @@ pub(crate) async fn control(
             if !capable {
                 return Err(Failure(StatusCode::CONFLICT, "recipient_unsupported"));
             }
+            // A large object only for an app that reads one (ADR-0050),
+            // also refused before any quota is used.
+            if size > ORDINARY_SIZE {
+                let large: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM ss_large_clients WHERE account=$1)",
+                )
+                .bind(&recipient)
+                .fetch_one(&mut *conn)
+                .await?;
+                if !large {
+                    return Err(Failure(StatusCode::CONFLICT, "recipient_large_unsupported"));
+                }
+            }
             let (used, mine, open, all, held): (i64, i64, i64, i64, i64) = sqlx::query_as(
                 "SELECT coalesce(sum(size),0)::bigint,coalesce(sum(size) FILTER(WHERE sender=$1),0)::bigint,count(*) FILTER(WHERE sender=$1 AND completed IS NULL),count(*),count(*) FILTER(WHERE sender=$1) FROM ss_attachments",
             )
@@ -235,14 +288,17 @@ pub(crate) async fn control(
                 return Err(Failure(StatusCode::INSUFFICIENT_STORAGE, "quota_exceeded"));
             }
             // Whether the recipient's app reads albums, decided now and kept
-            // with the reservation (ADR-0042), in the same statement.
-            let albums: bool = sqlx::query_scalar("INSERT INTO ss_attachments(id,sender,recipient,size,chunks,created,albums) VALUES($1,$2,$3,$4,$5,$6,EXISTS(SELECT 1 FROM ss_album_clients WHERE account=$3)) RETURNING albums")
+            // with the reservation (ADR-0042), in the same statement, and
+            // how long it is kept, from the sender's app (ADR-0050).
+            let albums: bool = sqlx::query_scalar("INSERT INTO ss_attachments(id,sender,recipient,size,chunks,created,albums,keep) VALUES($1,$2,$3,$4,$5,$6,EXISTS(SELECT 1 FROM ss_album_clients WHERE account=$3),CASE WHEN EXISTS(SELECT 1 FROM ss_large_clients WHERE account=$2) THEN $7 ELSE $8 END) RETURNING albums")
                 .bind(&id)
                 .bind(caller)
                 .bind(&recipient)
                 .bind(size)
                 .bind(chunks(size) as i32)
                 .bind(now())
+                .bind(KEEP_SECONDS)
+                .bind(KEEP_LONG_SECONDS)
                 .fetch_one(&mut *conn)
                 .await?;
             Ok(json!({"id":id,"chunks":chunks(size),"completed":false,"albums":albums}))
@@ -286,6 +342,15 @@ pub(crate) async fn control(
             .execute(&mut *conn)
             .await?;
             Ok(json!({"albums_capable":true}))
+        }
+        Request::LargeCapable {} => {
+            sqlx::query(
+                "INSERT INTO ss_large_clients(account) VALUES($1) ON CONFLICT(account) DO NOTHING",
+            )
+            .bind(caller)
+            .execute(&mut *conn)
+            .await?;
+            Ok(json!({"large_capable":true}))
         }
         Request::Received { id, sender } => {
             remove(conn, caller, &id, true, sender.as_deref()).await
@@ -340,7 +405,7 @@ pub(crate) fn chunk_path(path: &str) -> Option<(String, i64)> {
     let rest = path.strip_prefix("/v2/attachments/")?;
     let (id, index) = rest.split_once('/')?;
     let parsed: i64 = index.parse().ok()?;
-    if !canonical_id(id) || parsed.to_string() != index || !(0..105).contains(&parsed) {
+    if !canonical_id(id) || parsed.to_string() != index || !(0..MAX_CHUNKS).contains(&parsed) {
         return None;
     }
     Some((id.to_owned(), parsed))
@@ -439,25 +504,39 @@ pub(crate) async fn forget(
                 .execute(&mut *conn)
                 .await?;
         }
+        let large: bool =
+            sqlx::query_scalar("SELECT to_regclass('public.ss_large_clients') IS NOT NULL")
+                .fetch_one(&mut *conn)
+                .await?;
+        if large {
+            sqlx::query("DELETE FROM ss_large_clients WHERE account=ANY($1)")
+                .bind(accounts)
+                .execute(&mut *conn)
+                .await?;
+        }
     }
     Ok(())
 }
 
 /// Delete expired objects and those of accounts that are no longer active
-/// (a banned member, a replaced phone), and such accounts' album flags.
+/// (a banned member, a replaced phone), and such accounts' album and
+/// large-file flags.
 /// Runs at start and every hour.
 pub(crate) async fn sweep(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
     let now = now();
     let deleted = sqlx::query(
-        "DELETE FROM ss_attachments a WHERE (a.completed IS NULL AND a.created<$1) OR (a.completed IS NOT NULL AND a.completed<$2) OR NOT EXISTS(SELECT 1 FROM ss_accounts s WHERE s.account=a.sender AND s.mode='active') OR NOT EXISTS(SELECT 1 FROM ss_accounts r WHERE r.account=a.recipient AND r.mode='active')",
+        "DELETE FROM ss_attachments a WHERE (a.completed IS NULL AND a.created<$1) OR (a.completed IS NOT NULL AND a.completed<$2-a.keep) OR NOT EXISTS(SELECT 1 FROM ss_accounts s WHERE s.account=a.sender AND s.mode='active') OR NOT EXISTS(SELECT 1 FROM ss_accounts r WHERE r.account=a.recipient AND r.mode='active')",
     )
     .bind(now - OPEN_SECONDS)
-    .bind(now - KEEP_SECONDS)
+    .bind(now)
     .execute(pool)
     .await?;
     // The album flag of an account that can no longer read (ADR-0042),
     // also one a binary without albums deleted or replaced.
     sqlx::query("DELETE FROM ss_album_clients c WHERE NOT EXISTS(SELECT 1 FROM ss_accounts s WHERE s.account=c.account AND s.mode='active')")
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM ss_large_clients c WHERE NOT EXISTS(SELECT 1 FROM ss_accounts s WHERE s.account=c.account AND s.mode='active')")
         .execute(pool)
         .await?;
     Ok(deleted.rows_affected())
@@ -486,7 +565,9 @@ mod tests {
         assert_eq!(chunks(1), 1);
         assert_eq!(chunks(CHUNK), 1);
         assert_eq!(chunks(CHUNK + 1), 2);
-        assert_eq!(chunks(MAX_SIZE), 105);
+        assert_eq!(chunks(ORDINARY_SIZE), 100);
+        assert_eq!(chunks(MAX_SIZE), MAX_CHUNKS);
+        assert_eq!(MAX_CHUNKS, 1024);
         assert_eq!(chunk_len(CHUNK + 1, 0), CHUNK + TAG);
         assert_eq!(chunk_len(CHUNK + 1, 1), 1 + TAG);
         assert_eq!(chunk_len(5, 0), 5 + TAG);
@@ -504,11 +585,11 @@ mod tests {
             Some((id.to_owned(), 0))
         );
         assert_eq!(
-            chunk_path(&format!("/v2/attachments/{id}/104")),
-            Some((id.to_owned(), 104))
+            chunk_path(&format!("/v2/attachments/{id}/1023")),
+            Some((id.to_owned(), 1023))
         );
         for bad in [
-            format!("/v2/attachments/{id}/105"),
+            format!("/v2/attachments/{id}/1024"),
             format!("/v2/attachments/{id}/01"),
             format!("/v2/attachments/{id}/-1"),
             format!("/v2/attachments/{id}/"),
@@ -521,8 +602,31 @@ mod tests {
     }
 
     #[test]
+    fn a_large_size_needs_the_large_field() {
+        let id = "abcdef11-1111-4111-8111-111111111111";
+        for (body, large) in [
+            (
+                format!(r#"{{"op":"create","id":"{id}","recipient":"r","size":4096}}"#),
+                None,
+            ),
+            (
+                format!(
+                    r#"{{"op":"create","id":"{id}","recipient":"r","size":4096,"large":true}}"#
+                ),
+                Some(true),
+            ),
+        ] {
+            let parsed: Request = serde_json::from_str(&body).unwrap();
+            assert!(matches!(parsed, Request::Create { large: l, .. } if l == large));
+        }
+        let null =
+            format!(r#"{{"op":"create","id":"{id}","recipient":"r","size":4096,"large":null}}"#);
+        assert!(serde_json::from_str::<Request>(&null).is_err());
+    }
+
+    #[test]
     fn limits_come_from_megabytes() {
-        assert_eq!(Limits::default().member, 1 << 30);
-        assert_eq!(Limits::default().server, 20 << 30);
+        assert_eq!(Limits::default().member, 3 << 30);
+        assert_eq!(Limits::default().server, 8 << 30);
     }
 }

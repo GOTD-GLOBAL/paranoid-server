@@ -18,7 +18,7 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 | `GET /v2/voice/turn` | session | TURN credentials |
 | `POST /v2/report` | session | Report another member to the operator |
 | `POST /v2/push` | session | Register or remove an FCM token or wake handles for the push relay |
-| `POST /v2/attachments` | session | Create, complete, receive or cancel an attachment object; a `received` that names a `sender` frees only an object of that sender; `capable` and `albums_capable` say that the caller's app takes attachments and reads albums, and `create` answers with `albums` ([transport](../protocol/transport.md#attachments)) |
+| `POST /v2/attachments` | session | Create, complete, receive or cancel an attachment object; a `received` that names a `sender` frees only an object of that sender; `capable`, `albums_capable` and `large_capable` say that the caller's app takes attachments, reads albums and reads files over 100 MiB, and `create` answers with `albums` ([transport](../protocol/transport.md#attachments)) |
 | `PUT /v2/attachments/{id}/{index}`, `GET /v2/attachments/{id}/{index}` | session | Upload or fetch one encrypted chunk of an object |
 | `POST /v2/signals` | session | Forward sealed typing and online signals and last seen notes to contacts, and acknowledge notes received ([transport](../protocol/signals.md)) |
 | `POST /v2/groups` | session | Group chats: create a group, change its members, read its chain, send and read group messages ([transport](../protocol/transport.md#groups)); group calls on a server with a voice relay: start, join, leave, see and end a call ([transport](../protocol/transport.md#group-calls)); call groups that exist for one call ([call groups](../protocol/call-groups.md)) |
@@ -349,7 +349,7 @@ stay as it left them.
 | `RES_OPTIONS` | no | Not read by the server but by the system's name resolver. The installer's unit sets `single-request-reopen timeout:1 attempts:3`: on some hosters' networks one of the two lookups glibc sends from one socket is lost, or a name server loses questions, and every new connection would then wait 5 seconds; a lost question is asked again after one second (deploy also names the name servers the server is given) |
 | `PARANOID_ANDROID_UPDATE_ROOT` | no | Directory served as the APK feed |
 | `PARANOID_AVATAR_SERVER_MB` | no | Storage for the files of profile photos on the whole server, in MiB (default 1024); `0` turns photos off: none is accepted and none the server has is served; the installer keeps the line (ADR-0034) |
-| `PARANOID_ATTACHMENT_MEMBER_MB`, `PARANOID_ATTACHMENT_SERVER_MB` | no | Attachment storage per member (default 1024) and for the whole server (default 20480), in MiB; `0` turns attachments off (ADR-0019) |
+| `PARANOID_ATTACHMENT_MEMBER_MB`, `PARANOID_ATTACHMENT_SERVER_MB` | no | Attachment storage not yet received per sender (default 3072) and for the whole server (default 8192), in MiB (ADR-0050); `0` turns attachments off (ADR-0019) |
 | `PARANOID_REGISTRY_FIXTURE` | no, `identity-v3-local` only | JSON registry fixture instead of a Solana network |
 | `PARANOID_LOCAL_SESSION_SECONDS`, `PARANOID_LOCAL_WAIT_SECONDS`, `PARANOID_LOCAL_SOCKET_SECONDS` | no, `identity-v3-local` only | Shorter session lifetime (default 300), long-poll wait (20) and age at which a socket retires (120) for tests; rejected in production mode |
 
