@@ -34,6 +34,13 @@ engine).
   a domain sends that name as SNI and `Host`. The TURN URLs handed to WebRTC and the SSH
   connection of a server installation go through the same lookup
   (`crates/engine/src/nat64.rs`).
+- The project's nickname registrar is reached by name,
+  `https://registrar.paranoid.global:38444`, with its pin (ADR-0049). Only when
+  the name cannot be reached (no address, no connection, or no TLS session
+  with the pin under the name) does the engine send the request to the
+  registrar's old address, the shared server's, with the same pin
+  (`net::Http::registrar`); a request that reached a server, also one it
+  turned away with `429 ingress_limit`, is never sent to the other address.
 - JSON bodies are strict: unknown or duplicate fields are rejected.
 - `LP(...)` is the concatenation of UTF-8 fields, each prefixed with its byte
   length as a 32-bit big-endian integer. Every signed transcript is an `LP`.
