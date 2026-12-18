@@ -443,7 +443,7 @@ The body of an `attachment` message, strict JSON:
 | `object` | the object ID; it must equal the message `id` |
 | `key` | padded base64 of the key |
 | `digest` | lowercase hex |
-| `size` | bytes of the file, 1 to 104857600 |
+| `size` | bytes of the file, 1 to 1073741824 (ADR-0050) |
 | `padded` | as above |
 | `kind` | `photo`, `video`, `file`, `voice` or `round` |
 | `mime` | media type, 1..127 printable ASCII characters |
@@ -494,6 +494,8 @@ attachments operation `albums_capable` only once the mark is there (`albums_not_
 without attachments is not asked; one that refuses the operation, or a
 state too full to take the mark (`local_state_full`), is not tried again
 until the next start, and nothing else changes.
+
+Files over 100 MiB (ADR-0050) are told the same way: the core stores `large_declared_v1`, which a build from before it refuses as `invalid_state`, and signs `large_capable` only once it is there (`large_not_declared` before); a server then keeps the objects this phone sends 7 days, as the apps tell the person ([transport](transport.md#attachments)). The engine takes a file of up to 1 GiB (`too_large` above) and reserves an object padded above 104857600 bytes with `large: true`; a server that refuses that as malformed (`400`, an older server) fails the upload as `too_large`, while the network or a `5xx` other than `507` keeps it waiting as for any upload. A recipient whose app has not said it fails the upload as `recipient_large_unsupported`, before any byte goes.
 
 The app gives an item's album with the `AttachmentDraft` (`album`); the
 engine refuses one on another kind, or out of shape, as `invalid_album`
