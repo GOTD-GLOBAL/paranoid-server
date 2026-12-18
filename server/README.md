@@ -33,5 +33,6 @@ same owner (`development_database_allowed` in `src/lib.rs`), named by
 `PARANOID_TEST_DATABASE_URL` as its `postgres` database whose user may
 create databases, for example
 `postgresql://me@localhost/postgres?host=/tmp/paranoid-test/socket`; and
-`openssl`, `curl` and Python 3 with the `cryptography` package, which some
-tests call.
+`openssl`, `curl`, `age` and Python 3 with the `cryptography` package, which some
+tests call; PostgreSQL's programs are taken from `PG_BIN` (by default
+`/usr/lib/postgresql/16/bin`).

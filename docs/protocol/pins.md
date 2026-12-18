@@ -120,3 +120,20 @@ field twice, is `invalid_group_plaintext`.
   (`group_pin_pending`).
 - The group's view gives `pins` as a dialog does, each pinned message
   `{id, author, by, pending}`.
+
+## Engine
+
+The client engine (`crates/engine/src/pins.rs`) gives the apps what the
+core shows: `Conversation::pinned` and `pin_lines` (each pinned message by
+ID, whether it is the person's own, whether it is an album, whether the
+person pinned it and whether that waits for the server; a line also with
+the phone's time and the message it stands after), and the same of a
+group in `Group::pinned` and `pin_lines`, by the author's and the
+administrator's nickname identities. `Engine::pin_messages`, `unpin_all`,
+`group_pin_messages` and `group_unpin_all` ask the core for `pin_v1` and
+`group_pin_v1` with the phone's clock and wake the message loop, which
+sends them as it sends edits. A build sends pins only with `SEND_PINS` in
+`crates/engine/src/lib.rs` (the apps read it as `pins_sending()`); it is
+off until the app versions that read pins reach testers, and each of
+those calls is then refused with `pins_off`. Reading pins does not depend
+on it.

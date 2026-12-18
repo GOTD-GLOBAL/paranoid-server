@@ -223,7 +223,7 @@ nickname has a photo. The same message again is free. Another message for
 the same nickname and serial waits until the finalized block height has
 passed the last height at which the first one's blockhash is valid
 (`registrar_pending`), whatever the clock says and however long the chain
-stood still: two messages for one serial can never both land. Every
+stood still: two messages for one serial can never both land. The one exception is a registrar whose ledger came back from a backup after its host was lost ([registrar installer](../../server/deploy/registrar/README.md#moving-backups-and-a-lost-host)): what the lost one signed after the copy is not in the ledger, so it may sign a second message for such a serial; the program still takes only one of them, and the other costs at most a failed transaction's fee. Every
 signature is written to the database before it leaves the registrar, so a
 restart hands out no fresh budget.
 

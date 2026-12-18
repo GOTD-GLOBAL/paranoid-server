@@ -64,12 +64,10 @@ certificate (until then it is owed, `tls/reload-owed`, and the next run pays it)
 
 ## Starting, updating and checking
 
-Without `--start`, the registrar is left stopped and disabled, ready for a
-switch. With `--start` it is started only if no other program holds port
-38444, and enabled only once it has passed the checks below. A running
-registrar is never changed under it: the installer refuses to run then. An
-update drains and stops it as below, then runs the installer with `--start`.
-That exactly one registrar signs is the procedure's to ensure (below).
+Without `--start`, the registrar is left stopped and disabled. With
+`--start` it starts only if no other program holds port 38444, and is enabled
+only once it passes the checks below. A running registrar is never changed:
+an update drains and stops it (below), then runs the installer with `--start`.
 
 After a start, the installer checks both addresses over the pinned
 certificate (a `GET` of a registrar route answers `405`) and that the port is
@@ -81,19 +79,22 @@ curl -sS -o /dev/null -w '%{http_code}\n' --cacert server.crt \
   https://registrar.paranoid.global:38444/v4/registrar/prepare
 ```
 
-The name has an `A` record of the host's IPv4 address and no `AAAA` record,
-since the registrar listens on IPv4 only. It is not proxied (Cloudflare
-"DNS only"): the registrar terminates TLS itself with the pinned key, and its
-per-address limits must see the client.
+The name has an `A` record of the host's IPv4 address, no `AAAA` (IPv4 only),
+and is not proxied (Cloudflare "DNS only"): the registrar terminates TLS with
+the pinned key, and its per-address limits must see the client.
 
-## Stopping and moving
+## Moving, backups and a lost host
 
-Exactly one registrar signs at a time. A move first runs the installer on
-the new host without `--start`. The old registrar is then drained
-(`SIGUSR1` once its journal has said `registrar drains on SIGUSR1`, then
-`registrar drained`), stopped and disabled; its `registrar` database is
-copied (`pg_dump --data-only`) into the new host's, and the rows of `registrar_signed`
-and `registrar_profile_signed` counted on both sides; then the installer runs
-with `--start`, the DNS record changes, and both addresses are checked from
-outside. While builds that know only the IP address are in use, the
-registrar keeps that address (ADR-0049, decision 4).
+Exactly one registrar signs at a time; a planned stop drains it first
+(`SIGUSR1` after `registrar drains on SIGUSR1` in its journal, then
+`registrar drained`). [`ledger.sh`](ledger.sh) carries the ledger; its head
+gives each recipe step by step. A **move** installs on the new host without
+`--start`, `leave` drains, stops and disables the old registrar and writes
+the checked ledger, `restore` loads it into the new, empty ledger and
+compares the rows, then `--start`, DNS and the checks from outside; while
+builds that know only the IP address are in use, the address goes along
+(ADR-0049,
+decision 4). **Backups** (`setup`, then `enable`): every 30 minutes a copy,
+checked in a throwaway cluster, encrypted with age to a key held only in
+1Password, sent over SFTP to off-site storage that keeps seven days. A
+**lost host** is a move from the newest backup, once the old host is off.
