@@ -1,36 +1,7 @@
 use sqlx::postgres::PgPoolOptions;
 use std::{env, net::SocketAddr, time::Duration};
 
-/// `identity-v3`: its own port 38444 on exactly the operator-reviewed public IPv4.
-fn identity_v3_bind_allowed(address: SocketAddr, reviewed_ip: Option<&str>) -> bool {
-    address.is_ipv4()
-        && address.port() == 38444
-        && !address.ip().is_unspecified()
-        && !address.ip().is_multicast()
-        && reviewed_ip == Some(address.ip().to_string().as_str())
-}
-
-/// The second entrance (ADR-0048): the same address on the standard HTTPS
-/// port, when the operator's configuration names it. A public server takes
-/// 443 and nothing else; the loopback mode takes any other port, for tests.
-fn standard_entrance(
-    address: SocketAddr,
-    port: Option<&str>,
-    local: bool,
-) -> Result<Option<SocketAddr>, &'static str> {
-    let Some(port) = port else { return Ok(None) };
-    match port.parse::<u16>() {
-        Ok(port) if port != 0 && port != address.port() && (local || port == 443) => {
-            Ok(Some(SocketAddr::new(address.ip(), port)))
-        }
-        _ => Err("invalid PARANOID_STANDARD_PORT"),
-    }
-}
-
-/// `identity-v3-local`: loopback only.
-fn local_bind_allowed(address: SocketAddr) -> bool {
-    address.ip().is_loopback()
-}
+use paranoid_server::entrance;
 
 #[tokio::main]
 async fn main() {
@@ -325,35 +296,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         local,
     )?;
     let push = paranoid_server::self_service::PushConfig::with_relay(push, relay);
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let tls = {
-        let result = async {
-            let cert = env::var("PARANOID_TLS_CERT")?;
-            let key = env::var("PARANOID_TLS_KEY")?;
-            Ok::<_, Box<dyn std::error::Error>>(
-                axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?,
-            )
-        }
-        .await;
-        match result {
-            Ok(config) => {
-                // HTTP/1 only; never negotiate h2. Keep the exact certificate,
-                // key resolver and TLS policy.
-                let mut inner = (*config.get_inner()).clone();
-                inner.alpn_protocols = vec![b"http/1.1".to_vec()];
-                axum_server::tls_rustls::RustlsConfig::from_config(std::sync::Arc::new(inner))
-            }
-            Err(_) => {
-                eprintln!("invalid TLS configuration");
-                return Err("TLS required".into());
-            }
-        }
-    };
+    let tls = entrance::tls().await?;
     let address: SocketAddr = env::var("PARANOID_BIND")?.parse()?;
     let allowed = if local {
-        local_bind_allowed(address)
+        entrance::local_bind_allowed(address)
     } else {
-        identity_v3_bind_allowed(
+        entrance::public_bind_allowed(
             address,
             env::var("PARANOID_REVIEWED_IDENTITY_V3_IP").ok().as_deref(),
         )
@@ -361,19 +309,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !allowed {
         return Err("bind address not allowed".into());
     }
-    let standard = match env::var("PARANOID_STANDARD_PORT") {
-        Ok(port) => standard_entrance(address, Some(&port), local)?,
-        Err(env::VarError::NotPresent) => None,
-        Err(_) => return Err("invalid PARANOID_STANDARD_PORT".into()),
-    };
     // The standard port (ADR-0048) is served wherever the configuration
     // names it: a server that cannot take it does not start, and learns so
     // here, before it reads or changes anything in the database. The port
     // answers only when the server serves, below.
-    let standard = match standard {
-        None => None,
-        Some(standard) => Some(std::net::TcpListener::bind(standard)?),
-    };
+    let standard = entrance::bind_standard(address, local)?;
     let options: sqlx::postgres::PgConnectOptions = env::var("PARANOID_DATABASE_URL")?.parse()?;
     if options.get_socket().is_none()
         || !paranoid_server::development_database_allowed(&options, false)
@@ -514,40 +454,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
     // Global, bounded ingress state: no unbounded map of attacker-controlled IPs.
     // One address has a share of it (`ingress`).
-    // It decides for the routers inside as well: a request it has taken in
-    // is not counted there again.
-    let budget = std::sync::Arc::new(paranoid_server::ingress::Ingress::new(
-        timing.requests_per_second,
-        timing.logins_per_second,
-    ));
-    let app = app.layer(axum::middleware::from_fn(
-        move |request: axum::extract::Request, next: axum::middleware::Next| {
-            let budget = budget.clone();
-            async move {
-                use axum::response::IntoResponse;
-                let mut request = request;
-                if !budget.admit_request(&mut request) {
-                    return (
-                        axum::http::StatusCode::TOO_MANY_REQUESTS,
-                        axum::Json(serde_json::json!({"error":"ingress_limit"})),
-                    )
-                        .into_response();
-                }
-                // The rule of the router inside: a request it gives more
-                // time is not cut short here.
-                let seconds =
-                    paranoid_server::request_seconds(request.method(), request.uri().path());
-                match tokio::time::timeout(Duration::from_secs(seconds), next.run(request)).await {
-                    Ok(response) => response,
-                    Err(_) => (
-                        axum::http::StatusCode::REQUEST_TIMEOUT,
-                        axum::Json(serde_json::json!({"error":"request_timeout"})),
-                    )
-                        .into_response(),
-                }
-            }
-        },
-    ));
+    let app = entrance::admitted(
+        app,
+        paranoid_server::ingress::Ingress::new(
+            timing.requests_per_second,
+            timing.logins_per_second,
+        ),
+    );
     // A phone holds two or three sockets while its app is open; half of the
     // sockets may come from one address, so that a household or an office
     // behind one address fits and no address takes all. Both entrances
@@ -559,24 +472,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         sockets,
         sockets / 2,
     );
-    let entrance = |listener: std::net::TcpListener| {
-        listener.set_nonblocking(true)?;
-        let mut server = axum_server::from_tcp(listener)?
-            .acceptor(accept.clone())
-            .http1_only();
-        server.http_builder().http1().keep_alive(true);
-        server
-            .http_builder()
-            .http1()
-            .timer(hyper_util::rt::TokioTimer::new())
-            .header_read_timeout(Duration::from_secs(8));
-        Ok::<_, std::io::Error>(server)
-    };
-    let first = entrance(std::net::TcpListener::bind(address)?)?;
-    let second = match standard {
-        None => None,
-        Some(standard) => Some(entrance(standard)?),
-    };
+    let first = std::net::TcpListener::bind(address)?;
     // Said once everything else has been checked: a start that fails says
     // nothing but that it failed.
     eprintln!(
@@ -590,77 +486,5 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         hardware.memory >> 20,
         hardware.descriptors
     );
-    match second {
-        None => first.serve(app.into_make_service()).await?,
-        Some(second) => {
-            tokio::try_join!(
-                first.serve(app.clone().into_make_service()),
-                second.serve(app.into_make_service())
-            )?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod deployment_tests {
-    #[test]
-    fn identity_v3_bind_is_exact_reviewed_ipv4_on_its_own_port() {
-        use super::identity_v3_bind_allowed as allowed;
-        assert!(allowed(
-            "127.0.0.1:38444".parse().unwrap(),
-            Some("127.0.0.1")
-        ));
-        assert!(allowed(
-            "198.51.100.7:38444".parse().unwrap(),
-            Some("198.51.100.7")
-        ));
-        assert!(allowed(
-            "192.0.2.10:38444".parse().unwrap(),
-            Some("192.0.2.10")
-        ));
-        for (address, reviewed) in [
-            ("198.51.100.7:38444", None),
-            ("198.51.100.7:38444", Some("198.51.100.8")),
-            ("198.51.100.7:38443", Some("198.51.100.7")),
-            ("0.0.0.0:38444", Some("0.0.0.0")),
-            ("224.0.0.1:38444", Some("224.0.0.1")),
-            ("[::]:38444", Some("::")),
-            ("[::1]:38444", Some("::1")),
-        ] {
-            assert!(!allowed(address.parse().unwrap(), reviewed), "{address}");
-        }
-    }
-
-    #[test]
-    fn the_standard_entrance_is_the_same_address_on_443_and_nothing_else() {
-        use super::standard_entrance as standard;
-        let public: std::net::SocketAddr = "198.51.100.7:38444".parse().unwrap();
-        assert_eq!(standard(public, None, false), Ok(None));
-        assert_eq!(
-            standard(public, Some("443"), false),
-            Ok(Some("198.51.100.7:443".parse().unwrap()))
-        );
-        for port in ["80", "8443", "38444", "0", "", "443 ", "https", "65536"] {
-            assert!(standard(public, Some(port), false).is_err(), "{port}");
-        }
-        // The loopback mode takes any other port.
-        let local: std::net::SocketAddr = "127.0.0.1:38444".parse().unwrap();
-        assert_eq!(
-            standard(local, Some("38445"), true),
-            Ok(Some("127.0.0.1:38445".parse().unwrap()))
-        );
-        assert!(standard(local, Some("38444"), true).is_err());
-        assert!(standard(local, Some("0"), true).is_err());
-    }
-
-    #[test]
-    fn local_bind_is_loopback_only() {
-        use super::local_bind_allowed as allowed;
-        assert!(allowed("127.0.0.1:38444".parse().unwrap()));
-        assert!(allowed("127.0.0.2:38443".parse().unwrap()));
-        assert!(allowed("[::1]:38444".parse().unwrap()));
-        assert!(!allowed("192.0.2.10:38444".parse().unwrap()));
-        assert!(!allowed("0.0.0.0:38444".parse().unwrap()));
-    }
+    entrance::serve(app, accept, first, standard, None).await
 }

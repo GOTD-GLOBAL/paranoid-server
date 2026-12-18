@@ -398,3 +398,45 @@ text the reporter chose to disclose; the server cannot check them against
 the encrypted originals (ADR-0017).
 
 The server refuses to start on a database created for another mode.
+
+## paranoid-registrar
+
+`paranoid-registrar`, the second binary of `server/`, is the nickname
+registrar as a program of its own
+(ADR-0049).
+It serves the four routes `/v4/registrar/*` of the table [above](#routes)
+and nothing else, with the same rules and limits as a server with a
+registrar key ([identity](../protocol/identity.md#registrar)), and keeps
+both ledger tables, `registrar_signed` and `registrar_profile_signed`, in a
+database of its own, creating them at start. It terminates TLS itself on
+each of its entrances, which count against one limit of 256 sockets, 32 of
+them from one address; it takes in 20 requests a second, half of them from
+one address, and gives each 10 seconds. It takes no arguments. No installer
+sets it up.
+
+| Variable | Required | Meaning |
+| --- | --- | --- |
+| `PARANOID_MODE` | yes | `registrar` (production) or `registrar-local` (loopback tests, where the RPC may also be plain HTTP on a loopback address) |
+| `PARANOID_BIND` | yes | `<ipv4>:38444`; any loopback address in `registrar-local` |
+| `PARANOID_REVIEWED_IP` | yes, in `registrar` | Must equal the bind IP |
+| `PARANOID_STANDARD_PORT` | no | `443`: a second entrance on that port of the bind address, as for the [server](#second-entrance-on-port-443); a registrar that cannot take it does not start |
+| `PARANOID_TLS_CERT`, `PARANOID_TLS_KEY` | yes | PEM files; the certificate names every address the apps reach the registrar at, since they check the name as well as the pinned key |
+| `PARANOID_DATABASE_URL` | yes | PostgreSQL URL over a private Unix socket, the registrar's own database; a chat server's database (one with `id_meta`) is refused. One `paranoid-registrar` runs per socket directory: a second one does not start, by a lock file `paranoid-registrar.lock` there and a lock in the database |
+| `PARANOID_REGISTRAR_KEYPAIR_FILE` | yes | Solana keypair JSON that must be the registrar key of the network's registry program |
+| `PARANOID_REGISTRAR_PER_HOUR`, `PARANOID_REGISTRAR_PER_DAY` | no | As for the server |
+| `PARANOID_NETWORK` | no | `mainnet` by default, `devnet` for tests |
+| `PARANOID_REGISTRY_RPC` | no | The Solana RPC the registrar reads and asks for blockhashes; the network's public endpoint when unset. A URL that holds an access key is a secret, set in the host's environment file |
+
+`SIGUSR1` drains the registrar, in it and in a server with a registrar
+key: from then on it hands out no blockhash (`503 registrar_draining`),
+while requests with a blockhash it handed out before are still signed
+within that blockhash's 150 seconds. The journal says `registrar drains on
+SIGUSR1` at start (a process that has not said so since its start ends on
+the signal instead: send it only after that line), `registrar draining`
+when the drain starts, and `registrar drained` once the window of the last
+blockhash it handed out has ended (at once when none is open) and no
+request is in progress, its answer included; from then on every request is
+refused at once with the same answer. A drained process stays drained
+until it is restarted. `paranoid-registrar` stops on `SIGTERM` (as
+`systemctl stop` sends it) gracefully: it takes no new connection and lets
+the answers in progress finish, for up to 15 seconds.

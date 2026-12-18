@@ -87,8 +87,8 @@ executed against the program in `solana/runtime-tests`.
 
 A nickname is created only with the signature of the registrar, the key
 compiled into the program
-(ADR-0026). A server
-with `PARANOID_REGISTRAR_KEYPAIR_FILE` is that registrar; it pays the fee
+(ADR-0026). A server with `PARANOID_REGISTRAR_KEYPAIR_FILE` is that registrar, and so is
+`paranoid-registrar`, the registrar alone with its own database ([server API](../api/server.md#paranoid-registrar)); it pays the fee
 and the rent of the new records:
 
 1. `POST /v4/registrar/prepare` with `{genesis}` returns `{registrar,
@@ -132,8 +132,8 @@ belong to the kind (`invalid_request`), more than its hourly or daily
 number of signed transactions (`registrar_limit`, 429) and a seventh
 distinct transaction for one master key in a day (`registrar_used`, 409).
 The same request again returns the same signature and is not counted. What
-is signed is charged in a ledger in the server's database before the
-signature is returned, so the limits hold across restarts.
+is signed is charged in a ledger in the registrar's database before the
+signature is returned, so the limits hold across restarts. A registrar that drains before a stop answers `prepare`, and once nothing it handed out can be signed any more every route, with `503 registrar_draining` ([drain](../api/server.md#paranoid-registrar)): the apps do not retry a registration or a change of words by themselves, while a chosen photo stays chosen and is tried again later.
 
 ## The phone's keys and the recovery words
 
@@ -597,4 +597,4 @@ Registrar: `wrong_cluster`, `invalid_name`, `name_protected`,
 `invalid_master`, `invalid_device`, `invalid_blockhash`,
 `unknown_blockhash`, `invalid_master_signature`, `invalid_signature`,
 `invalid_request`, `request_not_due`, `registrar_limit`, `registrar_used`, `registrar_empty`,
-`registrar_unavailable`.
+`registrar_unavailable`, `registrar_draining`.

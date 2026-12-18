@@ -3,6 +3,8 @@ name = "paranoid-server"
 version = "0.0.1"
 edition = "2021"
 publish = false
+# `cargo run` runs the chat server; the registrar is `--bin paranoid-registrar`.
+default-run = "paranoid-server"
 
 [dependencies]
 rand = "=0.8.8"
@@ -32,6 +34,8 @@ futures-core = "=0.3.34"
 str0m = { version = "=0.26.0", default-features = false, features = ["aws-lc-rs"] }
 
 [dev-dependencies]
+# The stand-in chain of `network::TEST`, for the registrar binary's tests.
+paranoid-key-protocol = { path = "../crates/key-protocol", features = ["test-network"] }
 vodozemac = "=0.10.0"
 # The relay's long-term credentials (RFC 8489), for the phones of the group call load test.
 md-5 = "=0.11.0"

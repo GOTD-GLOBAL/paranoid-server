@@ -13,6 +13,7 @@ mod admission;
 pub mod android_updates;
 pub mod call_media;
 pub mod capacity;
+pub mod entrance;
 pub mod helper;
 mod identity_directory;
 pub mod identity_v3;
@@ -24,6 +25,7 @@ mod protected_names;
 pub mod push_fcm;
 pub mod push_relay;
 pub mod registrar;
+pub mod registrar_service;
 pub mod registry_feed;
 pub mod reports;
 pub mod self_service;
@@ -34,6 +36,11 @@ mod signals;
 mod status;
 mod trial;
 pub use status::RELEASE;
+/// The PostgreSQL advisory lock taken, for its transaction, by whatever
+/// lays out an empty database: a chat server's schema
+/// (`identity_v3::initialize`) or a registrar's ledger
+/// (`registrar_service`), so that no database gets both.
+pub const SCHEMA_LOCK: i64 = 0x7061_7261_6e73_6368;
 /// The hourly sweep of last seen notes (ADR-0039), in portions; public for
 /// the tests only.
 #[doc(hidden)]

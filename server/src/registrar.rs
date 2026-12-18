@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -291,6 +292,17 @@ impl Ledger for Volatile {
     }
 }
 
+/// The two ledger tables, created where there are none.
+pub const LEDGER_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS public.registrar_signed (
+       digest TEXT PRIMARY KEY, master TEXT NOT NULL, at BIGINT NOT NULL);
+     CREATE INDEX IF NOT EXISTS registrar_signed_master ON public.registrar_signed(master);
+     CREATE INDEX IF NOT EXISTS registrar_signed_at ON public.registrar_signed(at);
+     CREATE TABLE IF NOT EXISTS public.registrar_profile_signed (
+       digest TEXT PRIMARY KEY, record BYTEA NOT NULL, serial BIGINT NOT NULL,
+       photo BOOLEAN NOT NULL, at BIGINT NOT NULL, last_valid BIGINT NOT NULL);
+     CREATE INDEX IF NOT EXISTS registrar_profile_signed_record
+       ON public.registrar_profile_signed(record)";
+
 /// The ledger in the server's database. It uses the database clock, so the
 /// windows hold across restarts and do not depend on this process.
 pub struct Stored(sqlx::PgPool);
@@ -298,19 +310,7 @@ pub struct Stored(sqlx::PgPool);
 impl Stored {
     /// Creates the ledger table if the database has none yet.
     pub async fn open(pool: sqlx::PgPool) -> Result<Self, sqlx::Error> {
-        sqlx::raw_sql(
-            "CREATE TABLE IF NOT EXISTS public.registrar_signed (
-               digest TEXT PRIMARY KEY, master TEXT NOT NULL, at BIGINT NOT NULL);
-             CREATE INDEX IF NOT EXISTS registrar_signed_master ON public.registrar_signed(master);
-             CREATE INDEX IF NOT EXISTS registrar_signed_at ON public.registrar_signed(at);
-             CREATE TABLE IF NOT EXISTS public.registrar_profile_signed (
-               digest TEXT PRIMARY KEY, record BYTEA NOT NULL, serial BIGINT NOT NULL,
-               photo BOOLEAN NOT NULL, at BIGINT NOT NULL, last_valid BIGINT NOT NULL);
-             CREATE INDEX IF NOT EXISTS registrar_profile_signed_record
-               ON public.registrar_profile_signed(record)",
-        )
-        .execute(&pool)
-        .await?;
+        sqlx::raw_sql(LEDGER_SCHEMA).execute(&pool).await?;
         Ok(Self(pool))
     }
 }
@@ -467,6 +467,10 @@ struct State_ {
     /// When the chain was read for a `SetProfile`, within the last ten
     /// seconds.
     profile_reads: Vec<Instant>,
+    /// Set when the operator told the registrar to drain (`drain`): from
+    /// then on it hands out no blockhash. The instant is when the window of
+    /// the last blockhash it handed out ends.
+    draining: Option<Instant>,
 }
 
 pub struct Registrar {
@@ -483,6 +487,18 @@ pub struct Registrar {
     /// network has one (ADR-0034), and the budget for it.
     profile: Option<ProfilePins>,
     profile_limits: ProfileLimits,
+    /// Requests that may sign, in progress (`signing`): a draining
+    /// registrar is drained only once none is left.
+    signing: Arc<AtomicUsize>,
+}
+
+/// One request, counted until its answer has been sent
+/// (`Registrar::signing`).
+struct Signing(Arc<AtomicUsize>);
+impl Drop for Signing {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// What the registrar pays `SetProfile` for: the profile program's address
@@ -652,6 +668,7 @@ impl Registrar {
             state: Mutex::new(State_::default()),
             profile: None,
             profile_limits: ProfileLimits::default(),
+            signing: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -682,6 +699,67 @@ impl Registrar {
 
     pub fn address(&self) -> String {
         base58_encode(&self.registrar)
+    }
+
+    /// Stops handing out blockhashes, for good, before the registrar stops
+    /// (ADR-0049): `/v4/registrar/prepare` answers `503 registrar_draining`,
+    /// while a request with a blockhash handed out before is still signed
+    /// within that blockhash's window. Returns how long after now the last
+    /// such window ends (nothing when none is still open), or `None` when
+    /// the registrar was draining already.
+    pub fn drain(&self) -> Option<Duration> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.draining.is_some() {
+            return None;
+        }
+        let now = Instant::now();
+        let last = state
+            .issued
+            .values()
+            .copied()
+            .filter(|issued| in_window(*issued, now))
+            .max();
+        let until = last.map_or(now, |issued| {
+            issued + Duration::from_secs(BLOCKHASH_SECONDS)
+        });
+        state.draining = Some(until);
+        Some(until.saturating_duration_since(now))
+    }
+
+    /// Counts a request until it ends (`counted`: until its answer has been
+    /// sent). Once a draining registrar's last blockhash window has passed,
+    /// nothing it handed out can be signed any more, and a new request is
+    /// refused at once, so the count only falls from then on.
+    fn signing(&self) -> Result<Signing, Failure> {
+        self.signing.fetch_add(1, Ordering::SeqCst);
+        let signing = Signing(self.signing.clone());
+        let drained = self
+            .state
+            .lock()
+            .map_err(|_| unavailable())?
+            .draining
+            .is_some_and(|until| Instant::now() >= until);
+        if drained {
+            return Err(draining());
+        }
+        Ok(signing)
+    }
+
+    /// Requests in progress, their answers included.
+    pub fn in_flight(&self) -> usize {
+        self.signing.load(Ordering::SeqCst)
+    }
+
+    /// Fails while the registrar is draining: it hands out no blockhash,
+    /// and asks the RPC for none.
+    fn handing_out(&self) -> Result<(), Failure> {
+        match self.state.lock().map_err(|_| unavailable())?.draining {
+            Some(_) => Err(draining()),
+            None => Ok(()),
+        }
     }
 
     /// What needs neither the network nor the ledger: the message of
@@ -1007,6 +1085,9 @@ impl Registrar {
         last_valid: u64,
     ) -> Result<(), Failure> {
         let mut state = self.state.lock().map_err(|_| unavailable())?;
+        if state.draining.is_some() {
+            return Err(draining());
+        }
         state.issued.retain(|_, issued| in_window(*issued, at));
         let State_ {
             issued,
@@ -1338,6 +1419,10 @@ fn unavailable() -> Failure {
     Failure(StatusCode::SERVICE_UNAVAILABLE, "registrar_unavailable")
 }
 
+fn draining() -> Failure {
+    Failure(StatusCode::SERVICE_UNAVAILABLE, "registrar_draining")
+}
+
 fn decode64(text: &str) -> Option<[u8; 64]> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     STANDARD.decode(text).ok()?.try_into().ok()
@@ -1367,6 +1452,7 @@ async fn prepare(
     if body.genesis != r.genesis {
         return Err(bad("wrong_cluster"));
     }
+    r.handing_out()?;
     r.cluster().await?;
     let block = r
         .rpc("getLatestBlockhash", json!([{"commitment":"finalized"}]))
@@ -1607,8 +1693,57 @@ pub fn router(registrar: Arc<Registrar>) -> Router {
         .route("/v4/registrar/register", post(register))
         .route("/v4/registrar/pay", post(pay))
         .route("/v4/registrar/profile", post(set_profile))
+        .route_layer(axum::middleware::from_fn_with_state(
+            registrar.clone(),
+            counted,
+        ))
         .layer(axum::extract::DefaultBodyLimit::max(4096))
         .with_state(registrar)
+}
+
+/// Counts every request of the registrar's routes from before its handler
+/// runs until the last byte of its answer is handed to the connection, so
+/// that a drain ends only when no signature can still be on its way.
+async fn counted(
+    State(r): State<Arc<Registrar>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let signing = match r.signing() {
+        Ok(signing) => signing,
+        Err(refused) => return refused.into_response(),
+    };
+    next.run(request).await.map(|inner| {
+        axum::body::Body::new(Answer {
+            inner,
+            _signing: signing,
+        })
+    })
+}
+
+/// An answer that keeps its request counted until it is dropped: after it
+/// was sent, or with its connection.
+struct Answer {
+    inner: axum::body::Body,
+    _signing: Signing,
+}
+
+impl http_body::Body for Answer {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 /// One limit of the registrar from the server's settings: `value` is what
@@ -1633,24 +1768,23 @@ pub fn configured_limit(
     }
 }
 
-/// Adds the registrar routes for the key a server is configured with
-/// (`keypair`, the path in `PARANOID_REGISTRAR_KEYPAIR_FILE`). The network
-/// must have a registry v2 deployment and the key must be its registrar, or
-/// the server does not start. The ledger of what it signs lives in `pool`,
-/// the server's database. `per_hour` and `per_day` replace the default
-/// limits (`PARANOID_REGISTRAR_PER_HOUR`, `PARANOID_REGISTRAR_PER_DAY`).
-pub async fn enable(
-    app: Router,
-    keypair: Option<&std::path::Path>,
+/// The registrar of the key at `keypair` (a Solana CLI keypair file). The
+/// network must have a registry v2 deployment and the key must be its
+/// registrar, or there is none. The ledger of what it signs lives in `pool`.
+/// `per_hour` and `per_day` replace the default limits
+/// (`PARANOID_REGISTRAR_PER_HOUR`, `PARANOID_REGISTRAR_PER_DAY`).
+/// `loopback_rpc` lets `rpc` be plain HTTP on a loopback address, for the
+/// local test mode of `paranoid-registrar`; otherwise it must be HTTPS.
+#[allow(clippy::too_many_arguments)]
+pub async fn open(
+    keypair: &std::path::Path,
     net: &'static paranoid_key_protocol::network::Network,
     rpc: &str,
     pool: sqlx::PgPool,
     per_hour: Option<usize>,
     per_day: Option<usize>,
-) -> Result<Router, Box<dyn std::error::Error>> {
-    let Some(keypair) = keypair else {
-        return Ok(app);
-    };
+    loopback_rpc: bool,
+) -> Result<Registrar, Box<dyn std::error::Error>> {
     let v2 = net
         .v2
         .as_ref()
@@ -1661,17 +1795,31 @@ pub async fn enable(
         per_day: per_day.unwrap_or(defaults.per_day),
         reserve: defaults.reserve,
     };
-    let registrar = Registrar::new(
-        &std::fs::read_to_string(keypair)?,
-        v2.program,
-        v2.registrar,
-        net.genesis,
-        rpc,
-        limits,
-        // What is signed is charged in the server's database: the limits hold
-        // across restarts.
-        Box::new(Stored::open(pool).await?),
-    )?;
+    let keypair = std::fs::read_to_string(keypair)?;
+    // What is signed is charged in the database: the limits hold across
+    // restarts.
+    let ledger = Box::new(Stored::open(pool).await?);
+    let registrar = if loopback_rpc && rpc.starts_with("http://") {
+        Registrar::new_loopback_fixture(
+            &keypair,
+            v2.program,
+            v2.registrar,
+            net.genesis,
+            rpc,
+            limits,
+            ledger,
+        )?
+    } else {
+        Registrar::new(
+            &keypair,
+            v2.program,
+            v2.registrar,
+            net.genesis,
+            rpc,
+            limits,
+            ledger,
+        )?
+    };
     // ADR-0034: where the network has the profile program, the registrar
     // also pays for profile photos, within a budget of their own.
     let registrar = match paranoid_key_protocol::network::profile(net) {
@@ -1685,7 +1833,61 @@ pub async fn enable(
         limits.per_hour,
         limits.per_day
     );
-    Ok(app.merge(router(Arc::new(registrar))))
+    Ok(registrar)
+}
+
+/// Drains `registrar` when the process receives `SIGUSR1` (ADR-0049): the
+/// operator's word, before a stop, that it hands out no more blockhashes.
+/// The journal says that the signal is taken (`registrar drains on
+/// SIGUSR1`, at start: a process without it would end on the signal), when
+/// draining starts, and when no blockhash it handed out can be signed any
+/// more and no request that could sign is still in progress, after which
+/// stopping it loses nothing.
+pub fn drain_on_signal(registrar: Arc<Registrar>) -> std::io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut told = signal(SignalKind::user_defined1())?;
+    eprintln!("registrar drains on SIGUSR1");
+    tokio::spawn(async move {
+        while told.recv().await.is_some() {
+            if let Some(window) = registrar.drain() {
+                eprintln!(
+                    "registrar draining: no new blockhashes; drained in {} s or more",
+                    window.as_secs()
+                );
+                let registrar = registrar.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(window).await;
+                    while registrar.in_flight() > 0 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    eprintln!("registrar drained: it signs nothing more and may be stopped");
+                    // `paranoid-registrar` stops on `SIGTERM` after the
+                    // answers it is sending (`registrar_service`).
+                });
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Adds the registrar routes for the key a chat server is configured with
+/// (`keypair`, the path in `PARANOID_REGISTRAR_KEYPAIR_FILE`), with its
+/// ledger in `pool`, the server's database (`open`).
+pub async fn enable(
+    app: Router,
+    keypair: Option<&std::path::Path>,
+    net: &'static paranoid_key_protocol::network::Network,
+    rpc: &str,
+    pool: sqlx::PgPool,
+    per_hour: Option<usize>,
+    per_day: Option<usize>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let Some(keypair) = keypair else {
+        return Ok(app);
+    };
+    let registrar = Arc::new(open(keypair, net, rpc, pool, per_hour, per_day, false).await?);
+    drain_on_signal(registrar.clone())?;
+    Ok(app.merge(router(registrar)))
 }
 
 #[cfg(test)]
@@ -1845,6 +2047,68 @@ mod tests {
         assert!(make(&own, "https://127.0.0.1:9").is_ok());
         assert!(make(&base58_encode(&pair(8).1), "https://127.0.0.1:9").is_err());
         assert!(make(&own, "http://api.devnet.solana.com").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_draining_registrar_hands_out_nothing_and_signs_what_it_handed_out() {
+        let p = phone(1);
+        let r = registrar(Limits::default());
+        let start = Instant::now();
+        r.issue([5; 32], start).unwrap();
+        // The last window is that of the blockhash handed out at `start`.
+        let window = r.drain().unwrap();
+        assert!(
+            window <= Duration::from_secs(BLOCKHASH_SECONDS),
+            "{window:?}"
+        );
+        assert!(
+            window + start.elapsed() + Duration::from_secs(1)
+                >= Duration::from_secs(BLOCKHASH_SECONDS),
+            "{window:?}"
+        );
+        // Told twice, it drains once.
+        assert_eq!(r.drain(), None);
+        // No blockhash is handed out, a new one or the one handed out before.
+        for blockhash in [[6; 32], [5; 32]] {
+            let refused = r.issue(blockhash, start).unwrap_err();
+            assert_eq!(
+                (refused.0, refused.1),
+                (StatusCode::SERVICE_UNAVAILABLE, "registrar_draining")
+            );
+        }
+        let refused = r.handing_out().unwrap_err();
+        assert_eq!(refused.1, "registrar_draining");
+        // Requests that may sign are counted while they last, and refused
+        // at once when the last window has passed.
+        let signing = r.signing().unwrap();
+        assert_eq!(r.in_flight(), 1);
+        drop(signing);
+        assert_eq!(r.in_flight(), 0);
+        // A registrar with no blockhash still in its window is drained at
+        // once: every request is refused.
+        let drained = registrar(Limits::default());
+        assert_eq!(drained.drain(), Some(Duration::ZERO));
+        assert_eq!(
+            drained.signing().err().map(|f| f.1),
+            Some("registrar_draining")
+        );
+        assert_eq!(drained.in_flight(), 0);
+        // A request with the blockhash handed out before is still signed
+        // within its window, and not after.
+        let request = p.request(&r, "alice", [5; 32]);
+        r.approve(&request, start + Duration::from_secs(149), NOW)
+            .await
+            .unwrap();
+        let request = p.request(&r, "alice", [5; 32]);
+        let late = r
+            .approve(
+                &request,
+                start + Duration::from_secs(BLOCKHASH_SECONDS),
+                NOW,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(late.1, "unknown_blockhash");
     }
 
     #[tokio::test]

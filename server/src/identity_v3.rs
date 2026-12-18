@@ -224,6 +224,15 @@ pub async fn initialize(
         ));
     };
     let mut tx = pool.begin().await?;
+    // The emptiness check below must see what a transaction that held the
+    // lock before has committed (`SCHEMA_LOCK`).
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(crate::SCHEMA_LOCK)
+        .execute(&mut *tx)
+        .await?;
     // Never let a hostile or unexpected search_path place tables outside `public`.
     sqlx::query("SET LOCAL search_path = public")
         .execute(&mut *tx)
