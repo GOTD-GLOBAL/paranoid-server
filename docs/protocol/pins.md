@@ -53,9 +53,16 @@ chat (`after`). A line is no history entry: it is not unread and takes no
 reaction, reply or report.
 
 The dialogs give the apps `pins`: `pinned`, the pinned messages the phone
-shows, oldest key first, each `{id, author, album, by, pending}` (`by` is
-who pinned it, `pending` that this phone's own operation waits for the
-server), and `lines`, the lines of messages the phone shows.
+shows, oldest key first, each `{id, author, album, by, pending, local_ms}`
+(`by` is who pinned it, `pending` that this phone's own operation waits for
+the server, `local_ms` the phone's clock when the operation that pinned it
+was taken: applied, or made here while it waits; 0 when unknown), and
+`lines`, the lines of messages the phone shows. A line's `after` is given as
+the chat shows it: a message deleted since is replaced by the nearest
+message before it in the history that the phone shows (none when there is
+no such message), and the line is marked `after_deleted`, so that a chat
+joining several conversations can place it by its time instead; one the
+history no longer holds stays as it is.
 
 The sender's core takes `pin_v1 {account, targets: [{id, mine, album?}],
 pinned, now_ms}` or `pin_v1 {account, clear: true}`. A target must be a
@@ -127,9 +134,19 @@ The client engine (`crates/engine/src/pins.rs`) gives the apps what the
 core shows: `Conversation::pinned` and `pin_lines` (each pinned message by
 ID, whether it is the person's own, whether it is an album, whether the
 person pinned it and whether that waits for the server; a line also with
-the phone's time and the message it stands after), and the same of a
+the phone's time, the message it stands after and whether the one it was
+made after is deleted; a pinned message also with the phone's time it was
+taken, by which an app can put first, in a merged chat, the conversation
+whose newest pin in force this phone took last), and the same of a
 group in `Group::pinned` and `pin_lines`, by the author's and the
-administrator's nickname identities. `Engine::pin_messages`, `unpin_all`,
+administrator's nickname identities. A conversation the server refused for
+good (ADR-0033: the refusals stored with the people, a link marked revoked,
+a replaced phone, an upload's, or one kept in memory until recorded) is
+`Conversation::refused`, read whether or not it has pins: it shows no
+pinned messages, its lines stay, and pinning or unpinning there is
+refused with `no_route` (with `Storage` when a place of those records
+could not be read and none of the others names it). A refusal kept in
+memory leaves it only once its record is written. `Engine::pin_messages`, `unpin_all`,
 `group_pin_messages` and `group_unpin_all` ask the core for `pin_v1` and
 `group_pin_v1` with the phone's clock and wake the message loop, which
 sends them as it sends edits. A build sends pins only with `SEND_PINS` in
