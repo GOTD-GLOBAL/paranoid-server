@@ -12,7 +12,7 @@ people find each other. Code: `solana/`, `crates/key-protocol/src/identity_v3.rs
 
 - Every pin of a registry network lives in one table,
   `crates/key-protocol/src/network.rs`: cluster genesis, the public RPC
-  endpoint, its public mirrors (`mirrors`: phones and servers take a reading of the registry's accounts when two endpoints show it alike, the genesis from the first that answers with the pinned one, `rpc` checked itself before a phone's registration steps, which stay with it, ADR-0045; a server's own `PARANOID_REGISTRY_RPC` is read alone) and, in its `v2` entry, the registry program, its ProgramData
+  endpoint, its public mirrors (`mirrors`: phones and servers take a reading of the registry's accounts when two endpoints show it alike, the genesis from the first that answers with the pinned one, `rpc` checked itself before a phone's registration steps, which stay with it, ADR-0045; a server's own `PARANOID_REGISTRY_RPC` is read alone; the project's registry service answers the same readings from a copy, with the bank's time and the program data as its binary's hash, size, padding and authority, and no app reads it yet, [server API](../api/server.md#paranoid-registry)) and, in its `v2` entry, the registry program, its ProgramData
   account, upgrade authority, registrar key and the exact size and SHA-256
   of the program binary. Nicknames live on Solana Mainnet
   (ADR-0026): program

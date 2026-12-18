@@ -27,6 +27,7 @@ pub mod push_relay;
 pub mod registrar;
 pub mod registrar_service;
 pub mod registry_feed;
+pub mod registry_service;
 pub mod reports;
 pub mod self_service;
 mod self_service_http;

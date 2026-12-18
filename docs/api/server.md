@@ -450,3 +450,118 @@ the answers in progress finish, for up to 15 seconds. `SIGHUP` (`systemctl reloa
 without a restart, so that renewing the certificate loses no blockhash it
 handed out: the journal says `registrar certificate reloaded`, or `registrar
 certificate not reloaded: keeping the one in use` when the files do not load.
+
+## paranoid-registry
+
+`paranoid-registry`, the third binary of `server/`, is the registry service
+of the project's own
+(ADR-0053). It keeps
+a copy of every account of the registry programs of its network (the registry
+v2 program and the profile program, their program accounts and program data)
+and answers readings of them from that copy. Its installer is
+[`server/deploy/registry/install.sh`](../../server/deploy/registry/README.md).
+
+**How it follows.** Every 15 seconds, counted from the start of one pass
+to the start of the next, it reads, in one finalized bank, both
+program accounts, the first 45 bytes of their program data (the deployment
+slot and the upgrade authority) and the Clock; then every account of each
+program (`getProgramAccounts`, each in one finalized bank not older than the
+first); then the same head again, from a bank not older than any of those. A
+pass whose two heads differ publishes nothing: a program was upgraded or
+handed over meanwhile. The upgrade authority it names is the one both heads
+show; the binary is the same throughout, so no other code ran in between. The program data is read whole, and the binary hashed
+by the service itself, when the deployment slot changes; an answer that is no
+program data is a failed reading of its source. The copy is
+published as of the oldest bank its accounts were read from, with the cluster
+time of the first head, which is not later, and only when that time is still
+within the freshness bound below. Every reading of a pass is from a
+bank not older than the newest any reading of the last published pass came
+from, so no account goes back to what it was before. A pass takes 40 seconds
+at most: each of its readings gets what is left of them. No
+transaction history is read. Lamports are not followed: a transfer to
+an account does not run its program.
+
+**Where it follows from.** `PARANOID_REGISTRY_PROVIDER` first, and when it
+does not answer, the network's public endpoints
+(ADR-0045),
+of which a reading is taken only when two show the same accounts (each from
+its own bank, the older taken, as a phone takes them). A source whose bank is
+older than the freshness bound below is passed over for the next. A provider
+that fails a reading of the copy's (no usable answer in the time the reading
+has, so also a reading the pass has no time left for), answers it from such
+a bank, or gives the bank of a pass that is no longer fresh when read, is
+left out for 60 seconds, its readings going to the public endpoints at once;
+what the public endpoints fail or take too long for never leaves it out. An endpoint
+is used only once it has named the network's genesis hash. The service does
+not start with a provider whose host is one of the public endpoints', nor
+without a provider and fewer than two public endpoints (Devnet has one: give
+it a provider or `PARANOID_REGISTRY_PUBLIC`).
+
+**What it answers.** `POST /` takes a JSON-RPC 2.0 call of 16 KiB at most:
+
+- `getGenesisHash`: the network's pinned genesis hash, while the copy is
+  fresh (below).
+- `getMultipleAccounts` with up to 64 addresses and an optional configuration
+  of `commitment` (`finalized` only), `encoding` (`base64` only) and
+  `minContextSlot`. The result is `{"context":{"slot","time"},"value":[...]}`:
+  the slot of the bank the program's accounts were read from and a cluster
+  time not later than that bank's (Unix seconds), and for each address
+  `{"owner","executable","data":[<base64>,"base64"]}`, or `null` when no
+  account of the registry's programs is there. For a program's program data
+  the answer carries `binary` in place of `data`: `{"sha256","size",
+  "padding","authority","deployed"}`, the SHA-256 and size of the binary (the
+  data after the 45-byte header, the pinned binary when the data starts with
+  it and only zero bytes follow, else without its trailing zero bytes), the
+  number of zero bytes after it, which a reader holds to the padding it allows
+  for that program as when it reads the bytes, the upgrade authority in that
+  bank (base58, or `null`) and the slot of the deployment; `binary` is `null`
+  when the data is not a program's.
+
+The accounts of one reading belong to one program, the registry's or the
+profile program's (a program account and its program data to that program,
+any other account to its owner), since the copy may hold the two programs'
+accounts from two banks: a reading of both is `400 one_program_per_reading`.
+A reading that names an address at which the copy holds no account is
+answered from the copy only while it holds both programs from one bank;
+otherwise it is passed to the upstream as below, from a bank not older than
+the newest the copy holds, since an account may be absent from one program's
+bank and present in the other's.
+Any other method is `400 method_not_served`, a call it cannot read `400
+invalid_request`, and a larger body `413`. It answers nothing (`503 registry_stale`) until it has a
+copy, and once the cluster time of the copy's bank is more than 60 seconds
+older than the host's clock. A reading whose `minContextSlot` is newer than
+the copy waits up to a second for the copy; it is then passed to the upstream
+as one finalized reading of the accounts, both programs and the Clock (3
+seconds for the provider, then 5 for two public endpoints, of which each is
+sent at most 20 such readings in any 10 seconds, half of what a public endpoint
+gives one address, the rest left to the copy's own readings), and answered
+the same way, from a bank within the same 60 seconds when it is answered. Readings of the same
+accounts (in any order) from the same slot that wait together, from the
+start of that second on, are one; an answer still needs a fresh copy when it
+comes; the service passes at most 4 readings in any second, all addresses
+together, and refuses the rest with `429 registry_busy`; one that brings no
+answer is `503 registry_unavailable`. `GET /health` answers `{"slot","time","fresh"}`, `200`
+when the copy is fresh and `503` otherwise.
+
+**Limits.** It terminates TLS itself on each of its entrances, which count
+against one limit of 1024 sockets, 64 of them from one address; it takes in
+400 requests a second, half of them from one address, and gives each 10
+seconds. It writes no address, time or account asked for to its log or to
+storage; its limits count addresses in memory.
+
+| Variable | Required | Meaning |
+| --- | --- | --- |
+| `PARANOID_MODE` | yes | `registry` (production) or `registry-local` (loopback tests, where upstreams may also be plain HTTP on a loopback address) |
+| `PARANOID_BIND` | yes | `<ipv4>:<port>`, any port but 0; any loopback address in `registry-local` |
+| `PARANOID_REVIEWED_IP` | yes, in `registry` | Must equal the bind IP |
+| `PARANOID_STANDARD_PORT` | no | `443`: a second entrance on that port of the bind address, as for the [server](#second-entrance-on-port-443) |
+| `PARANOID_TLS_CERT`, `PARANOID_TLS_KEY` | yes | PEM files; the certificate names every address the apps reach the service at |
+| `PARANOID_NETWORK` | no | `mainnet` by default, `devnet` for tests |
+| `PARANOID_REGISTRY_PROVIDER` | no | The project's provider; a URL that holds an access key is a secret, set in the host's environment file. Without it the service follows the public endpoints alone |
+| `PARANOID_REGISTRY_PUBLIC` | no, `registry-local` only | Comma-separated public endpoints in place of the network's |
+
+`SIGHUP` (`systemctl reload`) makes it load its certificate and key again
+from the same files, without a restart: the journal says `registry
+certificate reloaded`, or `registry certificate not reloaded: keeping the one
+in use`. The journal also says `registry copy fresh` and `registry copy not
+fresh: answering nothing` when that changes.
