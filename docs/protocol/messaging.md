@@ -74,9 +74,8 @@ and that every recipient field is its own before decrypting.
 ## Plaintext (PlainV1)
 
 Strict JSON `{v: 1, channel, realm, from, to, id, kind, body}` with the
-optional fields `reply` and `forwarded` (see
-[reply and forward](#reply-and-forward)) and `album` (see
-[albums](#albums)); `from`, `to`, `id`, `channel` and
+optional fields `reply` and `forwarded` (see [reply and forward](#reply-and-forward))
+and `album` (see [albums](#albums)); `from`, `to`, `id`, `channel` and
 `realm` must equal the authenticated frame.
 
 | `kind` | `body` |
@@ -89,6 +88,7 @@ optional fields `reply` and `forwarded` (see
 | `read` | `{read_through}`, see [read](#read) |
 | `edit` | `{target_id, text}`, see [edit and delete](#edit-and-delete) |
 | `delete` | `{targets: [{id, author}]}`, see [edit and delete](#edit-and-delete) |
+| `pin` | `{targets: [{id, author, album?}], pinned, stamp}` or `{clear: true, stamp}`, see [pins](pins.md) |
 | `group` | a group control (a welcome, a key share, a history share or a request for a key), see [groups](groups.md#controls); it has no receipt and makes no conversation |
 | `signal_key` | `{signal_key}`, see [signal key](#signal-key) |
 | `team_consent` | a request `{openai?, ask?}` or an answer `{openai, applied, ask?}`, see [team consent](team-consent.md) |
