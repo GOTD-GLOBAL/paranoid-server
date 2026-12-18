@@ -516,7 +516,7 @@ must equal the frame. `kind` is `text` (a string of 1..2048 bytes),
 ID), `reaction` (`{target_id, target_author, emoji}`: the message UUID, the
 identity of its author, and one of the emojis of a 1:1 reaction
 ([messaging](messaging.md#reactions)), or empty to take the reaction back;
-the latest by sender order wins) or `profile` (a profile
+the latest by sender order wins), `pin` ([pins](pins.md#groups)) or `profile` (a profile
 as above). A `profile` is accepted only with a confirmed author who was the
 administrator at the change the frame's `head` names, whoever is
 administrator when it arrives; the phone keeps the administrator of every

@@ -3,8 +3,7 @@
 A `pin` pins or unpins messages of the conversation for both phones, or
 unpins every one
 (ADR-0054). Code:
-`crates/core/src/pin_v1.rs`. Groups do not take it yet: a group `pin` is
-`invalid_group_plaintext`.
+`crates/core/src/pin_v1.rs`; groups differ as [below](#groups) says.
 
 | Field | Value |
 | --- | --- |
@@ -13,10 +12,14 @@ unpins every one
 | `clear` | `true` instead of `targets` and `pinned`: unpin every message |
 | `stamp` | 1..2^53: one more than the greatest stamp the sender's conversation holds (a Lamport counter) |
 
-A body of another shape (another field, a field twice, `null`, a list for an
-object, `album` other than `true`, `clear` other than `true`) makes the
-message `invalid_plaintext`; one in shape but out of these bounds is
-`invalid_pin`. Like a reaction, a `pin` is not a history
+A `pin`'s body is read only as a `pin`, whatever another kind's body it
+would also read as. A body of another shape (`{}`, a missing `pinned` or
+`targets`, another field, a field twice, `null`, a list for an object,
+`album` other than `true`, `clear` other than `true`) makes the message
+`invalid_plaintext`; one in shape but out of these bounds (no `stamp`, a
+stamp of 0 or above 2^53, no target or more than 20, a target twice, an
+author who is neither party, a target ID that is no version 4 UUID, an
+album ID that is no random one) is `invalid_pin`. Like a reaction, a `pin` is not a history
 entry, gets no receipt, keeps no row in the replay ledger, carries neither
 `reply` nor `forwarded`, asks for no push wake (`wake: none`) and alone
 does not make a conversation. An app version without it refuses it as
@@ -34,9 +37,14 @@ is there; such records are at most 1024, an unpinned one dropped first, the
 smallest key first, and an operation on a message the phone does not have
 under a key at or below the greatest dropped one changes nothing. A
 deletion, for both phones or on this one, does not change the records: the
-deleted message is just not shown. The greatest stamp received is kept
-(`clock`), so the next own one is greater; past 2^53 the phone can no longer
-pin there (`pin_stamp_exhausted`).
+deleted message is just not shown. Whether the history holds a message is
+judged, for an entry this phone's own change waits on, by the entry as it
+was before that change; the records are brought back within their bound
+whenever the history may have stopped holding one (a deletion here or by
+the contact, the server's answer to an own one). The greatest stamp
+received is kept (`clock`), so the next own one is greater; at 2^53 the
+phone can no longer pin there (`pin_stamp_exhausted`). A stored state with
+a stamp or clock above 2^53 is `invalid_state`.
 
 A pin that turns a message from unpinned to pinned adds a line «… pinned a
 message» for its first target (`lines`, at most 100, the oldest going
@@ -52,12 +60,51 @@ server), and `lines`, the lines of messages the phone shows.
 The sender's core takes `pin_v1 {account, targets: [{id, mine, album?}],
 pinned, now_ms}` or `pin_v1 {account, clear: true}`. A target must be a
 message the phone shows, its own one accepted by the server, and an album
-only whole: an item of an album is not a target of its own
-(`unknown_pin_target`). Targets already as asked are left out, and nothing
+only whole: an item of an album is not a target of its own, and neither is
+an own upload deleted here while it went (`unquoted`), which the phone does
+not show either (`unknown_pin_target`). Targets already as asked are left out, and nothing
 to change is `pin_unchanged`; a pin that would make the pins the phone
-shows there more than 20 is `too_many_pins`. The operation is kept apart
+shows there more than 20 is `too_many_pins`. `clear` unpins every pin in
+force, also one of a message the phone does not show (deleted here); with
+none it is `pin_unchanged`. The operation is kept apart
 (`pending`) and shows at once on top of what the server took; the server's
 acceptance applies it as the contact's phone does, with its line and the
 time `now_ms`; a refusal for good drops it and changes nothing else, so
 what came from the contact meanwhile stands. Its envelope is listed in
 `changes`, as edits and deletions are.
+
+## Groups
+
+A group's `pin` (`{targets: [{id, author}], pinned}` or `{clear: true}`)
+carries no `stamp` and no `album`, and the author of a target is the
+member's identity. A body out of shape or out of bounds, also one with a
+field twice, is `invalid_group_plaintext`.
+
+- It is accepted, as a `profile` is, only from a confirmed author who was
+  administrator at the change the frame's `head` names
+  (`group_pin_refused`); one that names a head this phone has not read
+  waits for the chain ([groups](groups.md#plaintext)). Read from the stored
+  history it applies as a live one.
+- Its key is the frame's sequence on the server, the same on every
+  member's phone, then the target's place in the list. The group's record
+  (`pins`) keeps records, floor and lines as above, and keeps them when a
+  member who left joins again. The history holds a message when the record
+  has it or a deletion that waits for it (`tombstones`). A line keeps the
+  pin's sequence (`at`); its `after` is the message last in the chat, of
+  those the server took, up to that sequence, found each time the chat is
+  shown. A pin shows, and so does its line, only for a message written
+  before it (a smaller sequence): one that comes later under the ID it
+  names, perhaps from a former administrator, is not pinned by it. A `pin`
+  frame asks for no push wake.
+- The administrator's core takes `group_pin_v1 {group, targets: [{id,
+  author}], pinned, now_ms}` or `group_pin_v1 {group, clear: true}`, with
+  the refusals of `pin_v1` (`invalid_pin` for a request out of bounds) and
+  `group_change_refused` for a phone that is not the administrator's. It
+  shows at once above every sequence, in the order it was made, and is
+  applied under the sequence `group_sent_v1` gives (without one it goes as
+  if refused); refused for good it goes; on leaving the group one on its
+  way shows no more. No pin while a hand-over waits for the server
+  (`group_change_pending`), no hand-over while a pin is queued
+  (`group_pin_pending`).
+- The group's view gives `pins` as a dialog does, each pinned message
+  `{id, author, by, pending}`.
