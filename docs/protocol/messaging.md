@@ -430,7 +430,7 @@ ChaCha20-Poly1305 is not key-committing, and the protocol does not rely on
 it: a sender could make one ciphertext open under two keys, which shows
 different content to different recipients, as the sender can anyway. The
 engine names a local copy after both key and digest, so a descriptor never
-shows a file made with another key.
+shows a file made with another key. The engine copies the app's file, or links the app's own copy made for this send (`AttachmentDraft.take`) where the file system allows; the app's file stays either way.
 
 An app sends `capable` ([transport](transport.md#attachments)) to its server
 once per session; a sender's reservation for a recipient whose app has not
