@@ -553,7 +553,7 @@ reason: `hangup`, `reject`, `cancel`, `timeout`, `ended`, `full`, `busy`,
   `group_call_media_failed`, `group_call_decrypted` and
   `group_call_undecryptable`. An action names the call by its ID and the
   generation of the view it was taken from, so that it never reaches
-  another call. For the chat, `group_call_entries` gives the starts of a
+  another call; `group_call_mute` is taken while the call rings too, and its media starts with it. For the chat, `group_call_entries` gives the starts of a
   group's calls in the order the chat shows them, each with the message
   it stands after, as the core's view has them; `groups_shown` gives the
   groups and the starts of each from one reading of the state, so that a
