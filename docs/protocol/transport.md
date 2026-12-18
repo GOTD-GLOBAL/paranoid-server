@@ -38,7 +38,7 @@ engine).
   `https://registrar.paranoid.global:38444`, with its pin (ADR-0049). Only when
   the name cannot be reached (no address, no connection, or no TLS session
   with the pin under the name) does the engine send the request to the
-  registrar's old address, the shared server's, with the same pin
+  registrar's old address, its IP address, with the same pin
   (`net::Http::registrar`); a request that reached a server, also one it
   turned away with `429 ingress_limit`, is never sent to the other address.
 - JSON bodies are strict: unknown or duplicate fields are rejected.
