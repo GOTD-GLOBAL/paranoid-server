@@ -81,7 +81,14 @@ canonical decimal. `ServiceChallenge::from_link` reads exactly the form
 `ServiceChallenge::link` writes and nothing else: a link that does not read
 back to itself, of a non-canonical origin or of the website's origin, is
 refused. A website link (`/account/in?c=`, [site-login](site-login.md#challenge-link))
-is not one of these, and one of these is not a website link. The link holds
+is not one of these, and one of these is not a website link.
+
+On the phone that shows the page, the page's buttons hand the link to the
+app, since a browser keeps a link of the page's own origin, which the app
+cannot claim: on an iPhone `paranoid://service/in?link=<the link>`, on
+Android `intent://service/in?link=<the link>#Intent;scheme=paranoid;package=global.paranoid.messenger;end`,
+which names the app's package so that no other handler of the scheme gets
+it; the link is percent-encoded as a form value. The link holds
 no secret: what lets the browser that showed it take the session stays in
 that browser.
 
