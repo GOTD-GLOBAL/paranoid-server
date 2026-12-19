@@ -151,6 +151,6 @@ memory leaves it only once its record is written. `Engine::pin_messages`, `unpin
 `group_pin_v1` with the phone's clock and wake the message loop, which
 sends them as it sends edits. A build sends pins only with `SEND_PINS` in
 `crates/engine/src/lib.rs` (the apps read it as `pins_sending()`); it is
-off until the app versions that read pins reach testers, and each of
-those calls is then refused with `pins_off`. Reading pins does not depend
+on, the app versions that read pins (release 91 and later) having reached
+testers, and with it off each of those calls is refused with `pins_off`. Reading pins does not depend
 on it.
