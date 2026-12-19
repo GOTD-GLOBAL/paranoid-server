@@ -45,8 +45,9 @@ characters. A low-order ephemeral or relay key is refused.
 
 A 1:1 call's knock may come with a call hint
 (ADR-0056; an iPhone's
-engine registers its wake key and weighs a hint, but no app reports one to
-the system yet): `hint` in
+engine registers its wake key and weighs a hint, and the iPhone app reports
+a hint that counts as its contact's call, iOS client;
+Android does not use hints): `hint` in
 `POST /v2/messages` ([transport](transport.md#session-operations)), 80 bytes
 that only the callee's phone can open.
 
