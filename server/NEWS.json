@@ -123,5 +123,24 @@
         "Сервер, настроенный отвечать на порту 443, отвечает только на основном порту."
       ]
     }
+  },
+  {
+    "release": 36,
+    "new": {
+      "en": [
+        "The server keeps a signed list of its addresses, for apps that can reach it at another address when one is blocked."
+      ],
+      "ru": [
+        "Сервер хранит подписанный список адресов для приложений, умеющих зайти по другому адресу, если один заблокирован."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "Apps that can use another of the server's addresses reach it at its main address only."
+      ],
+      "ru": [
+        "Приложения, умеющие заходить по другому адресу сервера, заходят только по основному."
+      ]
+    }
   }
 ]

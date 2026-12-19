@@ -29,6 +29,7 @@ pub mod registrar_service;
 pub mod registry_feed;
 pub mod registry_service;
 pub mod reports;
+mod route_list;
 pub mod self_service;
 mod self_service_http;
 pub use self_service_http::request_seconds;

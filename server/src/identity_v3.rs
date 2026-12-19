@@ -608,6 +608,9 @@ pub async fn app_with_trial(
         network,
     };
     let s = service(pool, turn, push, Some(state), timing).await?;
+    // ADR-0055: the routes key and the first list exist before the first
+    // request is taken.
+    crate::route_list::ensure(&s.pool, &s.realm, &s.pin).await?;
     // ADR-0028: the reports that are there when the server starts are not
     // news to its administrator. Their table is ready now (also on a server
     // that was just updated), and no request has been taken yet: every
@@ -666,7 +669,9 @@ pub async fn app_with_trial(
         .route("/v3/admin/invitation/revoke", post(session_operation))
         .route("/v3/admin/member/list", post(session_operation))
         .route("/v3/admin/member/remove", post(session_operation))
-        .route("/v3/admin/trial", post(session_operation));
+        .route("/v3/admin/trial", post(session_operation))
+        .route("/v3/routes", post(session_operation))
+        .route("/v3/admin/routes", post(session_operation));
     let health = json!({"status":"ok","protocol":"paranoid-identity-v3","realtime":"signed-long-poll-v1","admission":admission,
         "wake":"submission-wake-v1","attachments":attachments,"groups":"group-v1",
         "group_calls": if s.calls.is_some() { "group-call-v1" } else { "off" },

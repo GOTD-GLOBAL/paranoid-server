@@ -633,7 +633,8 @@ pub(crate) fn uses_login_bucket(path: &str) -> bool {
         || (path.starts_with("/v3/")
             && !path.starts_with("/v3/directory/")
             && !path.starts_with("/v3/avatar")
-            && !path.starts_with("/v3/admin/"))
+            && !path.starts_with("/v3/admin/")
+            && path != "/v3/routes")
         || path == "/v2/session"
 }
 
@@ -1205,6 +1206,8 @@ fn session_proof(
                         | "/v3/admin/member/list"
                         | "/v3/admin/member/remove"
                         | "/v3/admin/trial"
+                        | "/v3/routes"
+                        | "/v3/admin/routes"
                         | "/v3/admin/server/status"
                         | "/v3/admin/server/history"
                         | "/v3/admin/server/command"
@@ -1533,11 +1536,27 @@ async fn session_query(
         tx.commit().await?;
         return result;
     }
+    if uri.path() == "/v3/routes" {
+        // ADR-0055: identity-v3 only; the route is not mounted in v2 mode.
+        if s.v3.is_none() {
+            return Err(denied());
+        }
+        let answer = crate::route_list::read(&mut tx, &s.realm, &s.pin, body).await?;
+        tx.commit().await?;
+        return Ok(answer);
+    }
     if uri.path().starts_with("/v3/admin/") {
         // ADR-0018: identity-v3 only; the route is not mounted in v2 mode.
         let Some(v3) = &s.v3 else {
             return Err(denied());
         };
+        if uri.path() == "/v3/admin/routes" {
+            // ADR-0055: the administrator names the server's routes.
+            crate::admission::caller(&mut tx, v3.admin.as_deref(), credential).await?;
+            let answer = crate::route_list::change(&mut tx, &s.realm, &s.pin, body).await?;
+            tx.commit().await?;
+            return Ok(answer);
+        }
         if uri.path().starts_with("/v3/admin/server/") {
             // ADR-0028: the host's state, for the administrator only. Read-only.
             let administrator =
@@ -2458,6 +2477,8 @@ mod tests {
             "/v3/admin/invitation/revoke",
             "/v3/admin/member/list",
             "/v3/admin/member/remove",
+            "/v3/routes",
+            "/v3/admin/routes",
             "/v3/admin/server/status",
             "/v3/admin/server/history",
             "/v3/admin/server/command",

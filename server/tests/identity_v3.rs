@@ -11196,3 +11196,173 @@ async fn an_account_is_deleted_before_the_album_table_exists() {
             .unwrap()
     );
 }
+
+/// ADR-0055: members read the server's routes signed by its routes key; the
+/// administrator names them; every new list raises the version; a list past
+/// a third of its lifetime is signed again when read; the key stays across
+/// a restart.
+#[tokio::test]
+async fn members_read_the_signed_routes_and_the_administrator_names_them() {
+    use paranoid_key_protocol::routes_v1::RouteList;
+    let admin_user = user("admin_routes");
+    let admin_address = record_of(&admin_user.name);
+    let s = closed_server(&admin_user).await;
+    let admin = administrator_of(&s, admin_user).await;
+    let (_, code) = invite(&s, &admin).await;
+    let bob = user("bob_routes");
+    s.registry.register(&bob);
+    let bob_device = device();
+    assert_eq!(enroll_invited(&s, &bob, &bob_device, &code).await.0, 200);
+    let bob_session = open_session(&s, &bob_device).await;
+    let pin = "a".repeat(64);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let read = |session: &paranoid_key_protocol::SessionV2| {
+        let (s, device, session) = (&s, &bob_device, session.clone());
+        async move {
+            let (status, v) = session_json(s, device, &session, "/v3/routes", &json!({})).await;
+            assert_eq!(status, 200, "{v}");
+            let list: RouteList = serde_json::from_value(v).unwrap();
+            list.verify(REALM, &"a".repeat(64)).unwrap();
+            list
+        }
+    };
+
+    // Nobody without a session learns the routes.
+    assert_ne!(post(&s, "/v3/routes", &json!({})).await.0, 200);
+    // Until the administrator names some, the realm's own route.
+    let first = read(&bob_session).await;
+    // The first version is the time the server signed it.
+    assert_eq!(first.routes, vec!["127.0.0.3:38444".to_owned()]);
+    assert!(
+        (now - 600..=now + 5).contains(&first.version),
+        "{}",
+        first.version
+    );
+    assert!((now + 89 * 86400..=now + 91 * 86400).contains(&first.expires));
+    assert_eq!(read(&bob_session).await, first, "read again, unchanged");
+    for body in [json!([]), json!({"x": 1}), json!(null)] {
+        assert_eq!(
+            session_json(&s, &bob_device, &bob_session, "/v3/routes", &body)
+                .await
+                .0,
+            400,
+            "{body}"
+        );
+    }
+
+    // A member who is not the administrator names nothing.
+    let routes = json!({"routes": ["198.51.100.2:443", "127.0.0.3:38444"], "days": 30, "held": first.version});
+    let (status, v) =
+        session_json(&s, &bob_device, &bob_session, "/v3/admin/routes", &routes).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (403, Some("not_administrator"))
+    );
+    for body in [
+        json!({}),
+        json!({"routes": ["198.51.100.2:443"]}),
+        json!({"routes": [], "held": 0}),
+        json!({"routes": ["example.com:443"], "held": 0}),
+        json!({"routes": ["198.51.100.2:443"], "days": 0, "held": 0}),
+        json!({"routes": ["198.51.100.2:443"], "days": 366, "held": 0}),
+        json!({"routes": ["198.51.100.2:443"], "x": 1, "held": 0}),
+        json!({"routes": ["198.51.100.2:443"], "days": null, "held": 0}),
+    ] {
+        assert_eq!(
+            session_json(&s, &admin.device, &admin.session, "/v3/admin/routes", &body)
+                .await
+                .0,
+            400,
+            "{body}"
+        );
+    }
+    let (status, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/routes",
+        &routes,
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let named: RouteList = serde_json::from_value(v).unwrap();
+    named.verify(REALM, &pin).unwrap();
+    assert!(named.version > first.version);
+    assert_eq!(
+        (named.routes.clone(), named.key.clone()),
+        (
+            vec!["198.51.100.2:443".to_owned(), "127.0.0.3:38444".to_owned()],
+            first.key.clone()
+        )
+    );
+    assert!((now + 29 * 86400..=now + 31 * 86400).contains(&named.expires));
+    assert_eq!(read(&bob_session).await, named);
+    // A save that names an older version than the server's is refused: the
+    // app reads the list first.
+    let (status, v) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/routes",
+        &json!({"routes": ["198.51.100.9:443"], "held": first.version}),
+    )
+    .await;
+    assert_eq!((status, v["error"].as_str()), (409, Some("routes_stale")));
+    // Nor does a save name a version more than a day ahead.
+    let (status, _) = session_json(
+        &s,
+        &admin.device,
+        &admin.session,
+        "/v3/admin/routes",
+        &json!({"routes": ["198.51.100.9:443"], "held": now + 3 * 86400}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(read(&bob_session).await, named);
+
+    // The server never signs a list on its own: a copy of the database
+    // put back with an older list, run out, gives that list as it is, and
+    // the administrator's app, which holds the newer list, saves its routes
+    // back above the version it holds.
+    let secret: String = sqlx::query_scalar("SELECT secret FROM public.id_routes")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    let older = paranoid_key_protocol::routes_v1::RoutesKey::from_base64(&secret)
+        .unwrap()
+        .sign(
+            REALM,
+            &pin,
+            first.version,
+            first.version + 1,
+            first.routes.clone(),
+        )
+        .unwrap();
+    sqlx::query("UPDATE public.id_routes SET version=$1, list=$2")
+        .bind(older.version as i64)
+        .bind(serde_json::to_string(&older).unwrap())
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(read(&bob_session).await, older);
+    assert_eq!(read(&bob_session).await, older);
+    let back = json!({"routes": named.routes, "days": 30, "held": named.version});
+    let (status, v) =
+        session_json(&s, &admin.device, &admin.session, "/v3/admin/routes", &back).await;
+    assert_eq!(status, 200, "{v}");
+    let renewed: RouteList = serde_json::from_value(v).unwrap();
+    assert!(renewed.version > named.version);
+    assert_eq!((&renewed.routes, &renewed.key), (&named.routes, &named.key));
+    assert!((now + 29 * 86400..=now + 31 * 86400).contains(&renewed.expires));
+    assert_eq!(read(&bob_session).await, renewed);
+
+    // A restart keeps the key and the list.
+    let s = restarted(s, Some(admin_address)).await;
+    let bob_session = open_session(&s, &bob_device).await;
+    let (status, v) = session_json(&s, &bob_device, &bob_session, "/v3/routes", &json!({})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(serde_json::from_value::<RouteList>(v).unwrap(), renewed);
+}

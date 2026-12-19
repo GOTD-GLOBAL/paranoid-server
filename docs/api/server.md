@@ -44,6 +44,8 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 | `POST /v3/admin/member/list` | session, administrator | List the members |
 | `POST /v3/admin/member/remove` | session, administrator | Remove a member for good |
 | `POST /v3/admin/trial` | session, administrator | Set, move or end the server's trial (#439) |
+| `POST /v3/routes` | session | The server's list of routes, signed by its routes key ([routes](../protocol/routes.md)) |
+| `POST /v3/admin/routes` | session, administrator | Name the server's routes and how many days the list lasts ([routes](../protocol/routes.md)) |
 | `POST /v3/admin/server/status` | session, administrator | The state of the server's host ([below](#the-host-for-its-administrator)) |
 | `POST /v3/admin/server/history` | session, administrator | Stored samples of the host for a day or a week |
 | `POST /v3/admin/server/command` | session, administrator, administration key | A signed command for the root helper of the host: restart, reboot, cleanup or report ([below](#the-root-helper)) |

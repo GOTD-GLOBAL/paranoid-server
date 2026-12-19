@@ -120,6 +120,7 @@ retired or banned binding gets `401`.
 | `POST /v2/push` | `{platform: "fcm", token}` (legacy FCM), or `{relay: {message, call}}` with [wake handles](push-wake.md); an empty token or handle unregisters it | `{registered}`; one transport per account: relay handles replace a direct FCM token (also one kept while direct FCM is off), and a direct token or direct opt-out replaces relay handles; the reply adds `relay` (the relay base URL) only while the relay's `GET /v1/address` (asked at start and every ten minutes) equals the realm's address and its last answer to a wake was not `refused`; `404 push_disabled` if the server has no FCM credentials, or its relay is `off` |
 | `POST /v3/directory/*` | see [identity](identity.md) | |
 | `POST /v3/admin/invitation/*`, `POST /v3/admin/member/*` | see [identity](identity.md#closed-servers-and-invitations) | |
+| `POST /v3/routes`, `POST /v3/admin/routes` | see [routes](routes.md) | the server's signed list of routes |
 
 Sequences are global and commit-ordered, so a cursor never skips a message.
 They grow with every message the server ever accepted, 1:1 and group, and
