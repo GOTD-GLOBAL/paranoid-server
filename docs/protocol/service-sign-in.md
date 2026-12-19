@@ -197,15 +197,22 @@ Each owner holds at most one consent, in the one place the owner keeps it.
   person has to confirm and a `ticket`, random, that names this one
   question. It signs and sends nothing. It starts the consent to this
   question, which lasts 60 seconds on a monotonic clock that counts while
-  the phone sleeps, and ends any
+  the phone sleeps, or less when the phone would stop signing the link
+  sooner (its expiry and the 300 seconds of tolerance, by the phone's
+  clock read after the nickname), and ends any
   consent before it, also when the new link is refused. Refusals:
   `sign_in_link_invalid` (not such a link, the website's or a
   non-canonical origin, a challenge the phone would not sign),
   `sign_in_link_expired`, `nickname_required` (no keys, no nickname the
-  registry confirmed for this phone, one known to have moved, or a joined
-  server that said it moved, whose account deletion is unfinished or whose
-  state could not be opened, unless no login was ever sent to it), `sign_in_replaced` (another link or a
-  withdrawal came while this one was read; that one stands).
+  registry confirmed for this phone, one known to have moved, a server's
+  engine writing down a move or an account deletion at that moment, or a
+  joined server that said it moved, whose account deletion is unfinished
+  or whose state could not be opened, unless no login was ever sent to it,
+  or, joined and not yet left, whose login is not complete, as when its
+  state was lost and no new login bound the phone again), `sign_in_replaced` (another link or a
+  withdrawal came while this one was read; that one stands). What a
+  server's engine says is checked against its entry under the list's lock:
+  a server left or abandoned while it was asked bars nothing.
 - `service_confirm_sign_in(link, ticket)`, called only after the person
   confirmed what the request answered, uses the consent up whatever happens
   next. It refuses with `sign_in_not_confirmed` without a live consent to
@@ -235,7 +242,10 @@ Each owner holds at most one consent, in the one place the owner keeps it.
   the creation, recovery or discarding of keys, a nickname registered or
   taken over, new recovery words requested, cancelled or finished, and a
   stop of the message loops. Each of them moves the consent's epoch at
-  once, before it waits for the consent's lock or writes anything. Up to
+  once, before it waits for the consent's lock or writes anything, and
+  ends only a consent given before that; a question answered after it
+  stands. A save of the owner's state is announced so only while the
+  consent of the last question may last. Up to
   the signature, which is made under that lock, a withdrawal or the end of
   the 60 seconds means nothing is signed. After it the statement is the
   answer the person gave: the engine drops the request before each next
