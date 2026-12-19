@@ -2,9 +2,10 @@
 
 A server's name is its realm and pin; a *route* is an address and a port
 that lead to it (ADR-0055).
-The server signs the list of its routes and gives it to its members. Code:
-`crates/key-protocol/src/routes_v1.rs`, `server/src/route_list.rs`. The
-client engine does not read the list yet.
+The server signs the list of its routes and gives it to its members; the
+client engine keeps it and goes by it. Code:
+`crates/key-protocol/src/routes_v1.rs`, `server/src/route_list.rs`,
+`crates/engine/src/server_routes.rs`.
 
 ## The list
 
@@ -51,15 +52,66 @@ the administrator saves, never on its own, and gives the list as it was last
 signed, run out or not. After an earlier copy of the database is put back,
 the server gives the copy's list, whose version is lower than one phones may
 hold; a save that names the newer version held gives a version above it.
-Under ADR-0055 the administrator's app keeps the list alive and saves its
-routes back after such a restore; the apps do not do that yet.
+The administrator's phone keeps the list alive and saves its routes back
+after such a restore ([below](#on-the-phone)).
+
+## On the phone
+
+The engine asks for the list (`routes_read`) after a login, once in every
+session it opens and again while connected when the list it holds is a day
+old; a server that answers `404` (none yet, or a server before routes, which
+keeps the session) is not asked again in that session, and a failure
+changes nothing held. A final `401` on it is a refusal like any other. A realm named by a domain has no routes and is not
+asked. The engine keeps, per server (slot `server_routes`), the list as the
+server signed it, when it last took a list, the route that worked last and,
+on the administrator's phone, the list saved there.
+
+- **Taking a list.** A slot that cannot be read, or whose list no longer
+  verifies, is an error, never taken for no list, also when the app reads
+  the list; meanwhile the realm alone is tried. The signature must hold for the server's realm and pin.
+  The first list's key is trusted from then on; a list signed by another key
+  is refused, since no server gives a statement of a new key yet. A list is
+  taken only with a higher version, or the same version unchanged; a lower
+  one is refused, and what is held stays.
+- **Trying routes.** The order is the route that worked last while the
+  list names it, then the list in its order, then the realm's own address if
+  the list leaves it out; an expired list starts at the realm. Until a route
+  answered in the present connection pool, or once it cannot be reached, the
+  routes race: each gets `GET /health`, the first in the order at once and
+  the next ones 250 ms apart, and the first to reach the server with the pin
+  wins (an answer that refuses counts; a connection that breaks after its TLS
+  session does not). The request is then sent once, to the
+  winner, and the next ones go there; a request that reached the server is
+  never sent on, and one no longer wanted is not sent at all. So a route that
+  does not answer costs a quarter of a second, not its connect timeout, and a
+  challenge and its proof go the same way. The pool is made again when the
+  network changes, when the list runs out and when a list with other routes
+  or another lifetime is taken. Every route runs the realm's TLS: its pin, the
+  certificate naming the realm's host, no SNI, and `Host` naming the realm
+  ([transport](transport.md#common-rules)). A newer list that leaves out the
+  route that worked last makes the phone forget it, and so does an answer
+  over the realm when the list leaves it out. Only an answer counts as the
+  route that worked; a broken connection changes nothing.
+- **Saving, as the administrator** (`routes_set`, «Пути до сервера»), only
+  for a realm named by its address, and only over the version the
+  administrator was shown (else `409 routes_stale` at once). The engine sends the routes, the days and as `held` the version it holds (0
+  for none), and takes the list the server signs as saved on this phone,
+  with its days. On `409 routes_stale` it reads the server's list, takes it,
+  and the save fails, so that the administrator sees that list before saving
+  again.
+- **Keeping the list alive.** On the phone that saved the list held, after
+  each read: with at most two thirds of its lifetime left by the server's
+  clock, the engine saves the same routes for the same days again; when the
+  server gives a lower version under the same key, it saves its own routes
+  back. A list saved elsewhere is held and tried but not kept alive here; a
+  `403` on a save stops this phone keeping the list alive.
 
 ## Security
 
 Only members read the list, through a signed session: whoever knows the
 realm and the pin learns no other address. A route is an IP literal and a
 port, so a list cannot send a phone to a name, a path or another server's
-key; under ADR-0055 a phone checks the pin on every route. A copy of the database
+key; the phone checks the pin on every route. A copy of the database
 gives the routes key, which can sign lists but cannot hand them to a phone
 without the TLS key; whoever holds the host holds both
 (threat model).

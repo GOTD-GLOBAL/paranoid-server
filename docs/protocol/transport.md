@@ -13,14 +13,14 @@ engine).
 - A server whose configuration names it has a second entrance on port 443 of its realm's address
   (ADR-0048):
   the same key, certificate, API and limits. The realm in everything signed
-  stays the one with the server's own port. The client engine does not use
-  the entrance yet.
+  stays the one with the server's own port. The engine goes there only as
+  a route the server lists ([routes](routes.md)).
 - The server presents exactly one self-signed certificate. A client accepts
   it only if its key matches the pin, it is within its validity period, it
   allows server authentication and it names the realm's host. Clients use no
   system trust store and no proxy, and follow no redirects. Implementations:
   `crates/engine/src/net.rs` (client engine, used by the Android and iOS
-  apps).
+  apps). Other routes to a realm: [routes](routes.md#on-the-phone).
 - IPv6-only networks. Most servers have only an IPv4 address. Before it
   connects to an IPv4 host, the engine asks the system resolver for the
   address as a name: on a network with only IPv6 and NAT64, iOS and macOS
@@ -585,10 +585,10 @@ for typing and online, [signals](signals.md#the-engine)):
   pooled connections and reconnects at once; a push wake ends a pause.
 - A `401` is followed by a login `status` round; a retired binding stops
   the loop for good, as does a failed local save.
-- The session is dropped on `401`, `session_exhausted` and a `404` without
-  an error code (a server without the route). `404 push_disabled` and
-  `404 turn_disabled` keep it; only these two codes mean that the server
-  has no push service or no TURN relay. Any other `404` is an error.
+- The session is dropped on `401`, `session_exhausted` and a `404` without an error code (a server
+  without the route), except on `POST /v3/routes` ([routes](routes.md#on-the-phone)). `404 push_disabled`
+  and `404 turn_disabled` keep it; only these two codes mean that the server has no push service or
+  no TURN relay. Any other `404` is an error.
 
 ## Health
 
