@@ -189,6 +189,27 @@ pub fn open(
     Hint::decode(&inner)
 }
 
+/// Length of a phone's wake key (ADR-0056 point 3).
+pub const WAKE_KEY: usize = 32;
+
+/// Takes the wake key's layer off the `h` of a call wake: standard base64
+/// with its padding of `nonce (24) | (hint or filler) XOR XChaCha20(wake
+/// key, nonce, block counter 0)`. What is under it is a sealed hint or 80
+/// random bytes, which `open` tells apart. `None` for anything not of that
+/// shape.
+pub fn unwrap_wake(wake_key: &[u8; WAKE_KEY], h: &str) -> Option<[u8; SEALED]> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use chacha20::cipher::{KeyIvInit, StreamCipher};
+    let bytes = STANDARD.decode(h).ok()?;
+    if bytes.len() != NONCE + SEALED || STANDARD.encode(&bytes) != h {
+        return None;
+    }
+    let mut body = [0u8; SEALED];
+    body.copy_from_slice(&bytes[NONCE..]);
+    chacha20::XChaCha20::new(wake_key.into(), bytes[..NONCE].into()).apply_keystream(&mut body);
+    Some(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,5 +294,29 @@ mod tests {
         let mut inner = hint().encode().unwrap();
         inner[32..40].copy_from_slice(&[0; 8]);
         assert!(Hint::decode(&inner).is_err());
+    }
+
+    #[test]
+    fn the_wake_layer_comes_off_as_the_protocol_vector_says() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        // docs/protocol/push-wake.md#call-hints
+        let mut h = vec![0u8; 24];
+        h.extend(
+            (0..80)
+                .map(|i| {
+                    u8::from_str_radix(
+                        &"6704965747c789779f80dc26b37217fb19155a8e7e76ca33c10311c961a8bc3d30b194b3413ab654037cc70709665ea7edeba0dab15ba049d7d837797ce61b8d3363edc1752e3d310e65a4261d26ee43"[2 * i..2 * i + 2],
+                        16,
+                    )
+                    .unwrap()
+                }),
+        );
+        let h = STANDARD.encode(&h);
+        assert_eq!(h.len(), 140);
+        assert_eq!(unwrap_wake(&[7u8; WAKE_KEY], &h), Some([3u8; SEALED]));
+        assert_ne!(unwrap_wake(&[8u8; WAKE_KEY], &h), Some([3u8; SEALED]));
+        // Not of the shape: none.
+        assert_eq!(unwrap_wake(&[7u8; WAKE_KEY], &h[..136]), None);
+        assert_eq!(unwrap_wake(&[7u8; WAKE_KEY], h.trim_end_matches('=')), None);
     }
 }

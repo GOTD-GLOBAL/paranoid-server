@@ -45,7 +45,8 @@ characters. A low-order ephemeral or relay key is refused.
 
 A 1:1 call's knock may come with a call hint
 (ADR-0056; an iPhone's
-engine registers its wake key, but no app weighs a hint yet): `hint` in
+engine registers its wake key and weighs a hint, but no app reports one to
+the system yet): `hint` in
 `POST /v2/messages` ([transport](transport.md#session-operations)), 80 bytes
 that only the callee's phone can open.
 
@@ -117,6 +118,51 @@ layer off with its wake key; what is under it is the hint the caller sealed
 filler that opens as no hint. For the wake key `07` repeated 32 times, the
 nonce of 24 zero bytes and the hint `03` repeated 80 times, the 80 bytes after
 the nonce are `6704965747c789779f80dc26b37217fb19155a8e7e76ca33c10311c961a8bc3d30b194b3413ab654037cc70709665ea7edeba0dab15ba049d7d837797ce61b8d3363edc1752e3d310e65a4261d26ee43`.
+
+The callee's engine weighs what is under the layer
+(`Servers::weigh_call_hint`, `call_hint_v1` in `crates/core`) against the
+signal key each contact of that server handed it, one AEAD check per contact,
+and asks the network nothing. A hint that opens for no contact (a filler,
+another phone's, a contact whose key the phone has not received) is
+`Unopened`, and the push is handled as before. One that opens counts only
+when all of these hold, else it is `Ignored`: the phone's account there is
+not being deleted and its nickname did not move; the contact is not blocked,
+in the core or by a block of its person not yet carried to this server, and
+is not known to be over (refused for good by the server, a replaced phone);
+its number is above the greatest number of a hint or `sent_ms` of a knock the
+phone took from that contact (`hint_taken`, written in the state write that
+weighs it or takes the knock, so it holds across a restart); the call is not
+known to the engine (its knock answered, refused or `busy`, rung, ended,
+declined, hinted before); and the app's one call is free, of calls and of
+another announced call. A hint that counts makes its call *announced*: it
+holds the one call against other hints only, and any call that takes the one
+call takes it from the announced call, whose own knock and offer are then
+answered `busy`. Only a knock whose whole `caller_nonce` has the hint's
+digest is its knock. Each announcement has a `serial` of its own, and an
+action names it with the call ID. «Answer» and the microphone switch given
+meanwhile (`announced_answer`, `announced_mute`) go with its offer, which
+rings with `answered_early` and the switch; a decline (`announced_decline`)
+answers its knock with `end` and `reject` in place of `ready`, or, when the
+knock was answered already, sends that `end` at once and answers an offer
+that still comes with `end` and `reject` bound to it; its knock sent again
+then gets no new readiness. Once its offer rang, the call's view names the
+announcement (`announced_serial`), and those three actions with that serial
+are the ringing call's. `announced_withdraw` lets the announced call lapse
+with no word to the caller (CallKit refused to show it), and its offer then
+rings as any offer. The hint is weighed, the blocks are read and its call
+is announced in one step under the calls' lock. `Servers::weigh_call_hint`
+returns within 1.5 seconds (`CALL_HINT_BOUND`): the work runs aside, and
+when it is not done by then the answer is `Unopened`, a hint not yet
+weighed is not taken (it counts when its push comes again), and a call
+announced later is taken back before any listener hears of it. While the
+list does not run, the blocks of linked conversations are carried to their
+people first, as a start does; what
+cannot be read (a block, a store) gives `Unopened`, the push handled as one
+without a hint. The apps weigh only through the list. An announced call
+lapses when its knock is dropped, when the readiness its knock got ends,
+when a read of the inbox to its end, asked with the hint, brings no knock of
+it, after 45 seconds by the monotonic clock, on a jump of the clocks and
+when its contact is blocked.
 
 ## What the platforms receive
 
