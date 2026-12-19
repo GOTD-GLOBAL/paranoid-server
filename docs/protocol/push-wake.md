@@ -44,8 +44,8 @@ characters. A low-order ephemeral or relay key is refused.
 ## Call hints
 
 A 1:1 call's knock may come with a call hint
-(ADR-0056; today's apps
-register no wake key yet, so no phone gets one): `hint` in
+(ADR-0056; an iPhone's
+engine registers its wake key, but no app weighs a hint yet): `hint` in
 `POST /v2/messages` ([transport](transport.md#session-operations)), 80 bytes
 that only the callee's phone can open.
 
@@ -90,7 +90,13 @@ dropped.
 
 A phone may register a wake key with its `call` handle (`wake_key` in
 `POST /v2/push`): 32 random bytes of its own making, for one server, which
-count only for the handle they came with. A call wake
+count only for the handle they came with. The engine of an iPhone (APNs
+handles), the one phone that uses hints, makes one for each server that
+announces `call-hint-v1` in `GET /health`, keeps it in the server's
+`call_hints` slot and sends it with every registration of a `call` handle
+there; while the slot cannot be read or written it registers nothing
+(the server keeps what it has) and tries again later. One that refuses the
+field (`400`) gets the handles again at once without it. A call wake
 that goes to such a `call` handle carries a hint field to the relay while the
 relay's `GET /v1/keys` announces `"call_hint":"call-hint-v1"` (asked with its
 address, at start and every ten minutes): the hint, or 80 random bytes in place
