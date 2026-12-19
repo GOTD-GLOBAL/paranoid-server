@@ -6,9 +6,10 @@ Code: `crates/key-protocol/src/service_sign_in.rs`,
 `solana/client/src/site_login.rs` (`sign_service`). Test vectors:
 `service-sign-in-v1-vectors.json`.
 
-The key library builds, checks and signs these messages. No sign-in
-service, engine call or app screen uses them yet; nothing on a phone can
-reach the signing operation.
+The key library builds, checks and signs these messages; the engine asks
+the person and posts the statement ([in the engine](#in-the-engine)); the
+sign-in service issues the challenges and checks
+the statements. No app screen uses them yet.
 
 ## Which key signs
 
@@ -117,7 +118,7 @@ the ones the person confirmed (ADR-0058).
 
 ## Signed statement
 
-The phone posts to the origin:
+The phone posts, as `application/json`, to `<origin>/paranoid/v1/statement`:
 
 ```json
 {"challenge":{"id":"...","nonce":"...","origin":"...","expires":1800000060},
@@ -134,6 +135,12 @@ length as a big-endian `u32`:
 "paranoid-service-sign-in-v1", id, nonce, origin, expires,
 genesis, program, identity, owner, name, record_generation
 ```
+
+The service answers `200` with `{"approved":true}` once it has checked the
+statement and admitted the nickname; the browser that showed the challenge
+then goes on. Any other status is a refusal, with `{"error":"<code>"}` where
+the service gives a reason. The phone follows no redirect: a `3xx` is a
+refusal like any other, and nothing goes to the address it names.
 
 ## Other statements
 
@@ -163,10 +170,70 @@ No signature of this kind stands for another, or the other way round:
 - `record_generation` is canonical and at least 1;
 - the signature is canonical and `owner` made it over the transcript.
 
-The verifier must also check, and the library cannot:
+The verifier must also check, and the library cannot (the
+sign-in service does):
 
 - the challenge is one it issued, has not expired and has not been used;
 - the finalized record at `identity` holds `owner` as its device key at
   exactly `record_generation`, and no higher generation has been seen.
 
 Unknown JSON fields are refused.
+
+## In the engine
+
+`crates/engine/src/service_sign_in.rs`; the apps call it through `Servers`.
+Each owner holds at most one consent, in the one place the owner keeps it.
+
+- `service_sign_in_request(link)` reads the link (`ServiceChallenge::from_link`,
+  then `acceptable` by the phone's clock) and the phone's nickname, and
+  answers the origin, the nickname, the comparison code, the seconds the
+  person has to confirm and a `ticket`, random, that names this one
+  question. It signs and sends nothing. It starts the consent to this
+  question, which lasts 60 seconds on a monotonic clock that counts while
+  the phone sleeps, and ends any
+  consent before it, also when the new link is refused. Refusals:
+  `sign_in_link_invalid` (not such a link, the website's or a
+  non-canonical origin, a challenge the phone would not sign),
+  `sign_in_link_expired`, `nickname_required` (no keys, no nickname the
+  registry confirmed for this phone, one known to have moved, or a joined
+  server that said it moved, whose account deletion is unfinished or whose
+  state could not be opened, unless no login was ever sent to it), `sign_in_replaced` (another link or a
+  withdrawal came while this one was read; that one stands).
+- `service_confirm_sign_in(link, ticket)`, called only after the person
+  confirmed what the request answered, uses the consent up whatever happens
+  next. It refuses with `sign_in_not_confirmed` without a live consent to
+  this very link and ticket (an answer to an earlier question of the same
+  link does not count), or when the nickname, its record generation or the
+  keys (kept only as a digest) differ from those of the question; with
+  `Storage` while a failed save keeps the owner's state frozen; with
+  `sign_in_consent_expired` once the 60 seconds are over; with the
+  refusals of the request when the link, the nickname or a server no
+  longer passes. Under the consent's lock it checks consent, link,
+  identity and time, then the key library signs the statement
+  (`service_sign_in_v1`, from the link alone); the seed and the state it
+  was read from are wiped. Changes of the owner's state run under the same
+  lock, so no confirmation signs across one. The
+  statement goes only to the link's origin, over the engine's public
+  client (fixed web roots, no proxy, no cookies, no redirects); a refusal
+  of the service comes back as `Rejected` with its status and code (an
+  empty code when its page is longer than the phone reads or breaks off).
+- The consent ends, also for a statement on its way, through
+  `service_cancel_sign_in()` (the app leaves the question or the phone
+  locks), another link (of a service or of the website), the end of the
+  60 seconds, and every change of what a sign-in signs as: the owner's
+  keys, nickname, record generation, pending request for new words,
+  confirmation or move, a server's engine that learns the nickname moved
+  or begins to delete the account (withdrawn before the note of it is
+  written and again after, with nothing signed in between),
+  the creation, recovery or discarding of keys, a nickname registered or
+  taken over, new recovery words requested, cancelled or finished, and a
+  stop of the message loops. Each of them moves the consent's epoch at
+  once, before it waits for the consent's lock or writes anything. Up to
+  the signature, which is made under that lock, a withdrawal or the end of
+  the 60 seconds means nothing is signed. After it the statement is the
+  answer the person gave: the engine drops the request before each next
+  step it would take (epoch and clock read again, also after the phone
+  woke) and confirmation ends with `sign_in_not_confirmed` or
+  `sign_in_consent_expired`, but what the HTTP client already took to send
+  cannot be called back; the service's own checks (the challenge's minute,
+  used once) bound it. The apps ask only on an unlocked phone.
