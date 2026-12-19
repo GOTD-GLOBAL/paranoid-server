@@ -142,5 +142,24 @@
         "Приложения, умеющие заходить по другому адресу сервера, заходят только по основному."
       ]
     }
+  },
+  {
+    "release": 37,
+    "new": {
+      "en": [
+        "Calls can ring with the caller's name on an iPhone with the app closed and connect sooner, once the apps support it."
+      ],
+      "ru": [
+        "Звонки смогут звонить с именем на iPhone с закрытым приложением и соединяться быстрее, когда это поддержат приложения."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "A call to an iPhone whose app is closed rings without a name first, and its sound starts later after the answer."
+      ],
+      "ru": [
+        "Звонок на iPhone с закрытым приложением сначала звонит без имени, а звук после ответа появляется позже."
+      ]
+    }
   }
 ]

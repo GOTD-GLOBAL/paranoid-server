@@ -107,17 +107,17 @@ retired or banned binding gets `401`.
 
 | Request | Body | Response |
 | --- | --- | --- |
-| `POST /v2/messages` | `{id, recipient, ciphertext, wake?}`; ciphertext 1..16384 bytes after base64 decoding; `wake` is `message` (default), `call` or `none` | `{id, sequence}`: durably stored, not yet delivered |
+| `POST /v2/messages` | `{id, recipient, ciphertext, wake?, hint?}`; ciphertext 1..16384 bytes after base64 decoding; `wake` is `message` (default), `call` or `none`; `hint`, with `wake: call` only, is a [call hint](push-wake.md#call-hints): 80 bytes in canonical standard base64 with padding, anything else refuses the submission (`400 invalid_envelope`) | `{id, sequence}`: durably stored, not yet delivered |
 | `GET /v2/messages?after=<cursor>&limit=<1..100>` | empty | `{messages: [{id, sender, sequence, ciphertext}], cursor}`; `after` acknowledges everything up to it, see below |
 | `GET /v2/events?after=<cursor>&limit=<1..100>` | empty | Same as `GET /v2/messages`, but waits until a message exists or the wait times out |
 | `POST /v2/signals` | `{signals?, ack?}`, see [signals](signals.md) | `{results}`; identity-v3 only |
-| `GET /v2/voice/turn` | empty | TURN credentials, see [calls](calls.md) |
+| `GET /v2/voice/turn`, `GET /v2/voice/turn?early=1` | empty | TURN credentials, see [calls](calls.md#turn-credentials); `early=1` is the only query, for a phone that rings |
 | `POST /v2/report` | `{id, account, reason, comment, messages}`, see below | `{id}`; `404 unknown_account` if `account` never was a member here; `410 account_deleted` if it deleted its account; `429 report_limit` |
 | `POST /v2/attachments` | `{op, id, ...}`, see [attachments](#attachments) | see there |
 | `POST /v2/groups` | `{op, ...}`, see [groups](#groups) | see there |
 | `PUT /v2/attachments/<id>/<index>` | the chunk's bytes (`application/octet-stream`) | `{id, index}` |
 | `GET /v2/attachments/<id>/<index>` | empty | the chunk's bytes |
-| `POST /v2/push` | `{platform: "fcm", token}` (legacy FCM), or `{relay: {message, call}}` with [wake handles](push-wake.md); an empty token or handle unregisters it | `{registered}`; one transport per account: relay handles replace a direct FCM token (also one kept while direct FCM is off), and a direct token or direct opt-out replaces relay handles; the reply adds `relay` (the relay base URL) only while the relay's `GET /v1/address` (asked at start and every ten minutes) equals the realm's address and its last answer to a wake was not `refused`; `404 push_disabled` if the server has no FCM credentials, or its relay is `off` |
+| `POST /v2/push` | `{platform: "fcm", token}` (legacy FCM), or `{relay: {message, call, wake_key?}}` with [wake handles](push-wake.md); an empty token or handle unregisters it; `wake_key`, with a `call` handle only, is the phone's [wake key](push-wake.md#call-hints), 32 bytes in canonical standard base64 with padding, and a registration without it removes the one before | `{registered}`; one transport per account: relay handles replace a direct FCM token (also one kept while direct FCM is off), and a direct token or direct opt-out replaces relay handles; the reply adds `relay` (the relay base URL) only while the relay's `GET /v1/address` (asked at start and every ten minutes) equals the realm's address and its last answer to a wake was not `refused`; `404 push_disabled` if the server has no FCM credentials, or its relay is `off` |
 | `POST /v3/directory/*` | see [identity](identity.md) | |
 | `POST /v3/admin/invitation/*`, `POST /v3/admin/member/*` | see [identity](identity.md#closed-servers-and-invitations) | |
 | `POST /v3/routes`, `POST /v3/admin/routes` | see [routes](routes.md) | the server's signed list of routes |
@@ -185,7 +185,7 @@ trailing wake when it ends, unless the phone holds a waiter and has fetched ever
 pending, one per account, and is sent again after 10, 20, 40 and then every
 80 seconds until the relay takes it, the phone holds a waiter and has fetched everything, its registration
 is removed (a replaced handle is woken instead), or an hour passes; the legacy FCM and the relay wakes run
-independently; `call` wakes are limited by the relay. A
+independently; `call` wakes are limited by the relay and may carry a [call hint](push-wake.md#call-hints). A
 handle the relay reports `gone` is deleted.
 
 ## Signals
@@ -592,9 +592,9 @@ for typing and online, [signals](signals.md#the-engine)):
 
 ## Health
 
-`GET /health` returns `{status, protocol, realtime, admission, wake, attachments, groups, group_calls, avatars, signals}`, for
+`GET /health` returns `{status, protocol, realtime, admission, wake, attachments, groups, group_calls, avatars, signals}`, and `call_hint` and `turn_early` where they apply, for
 example
 `{"status":"ok","protocol":"paranoid-identity-v3","realtime":"signed-long-poll-v1","admission":"open","wake":"submission-wake-v1","attachments":"attachment-v1","groups":"group-v1","group_calls":"off","avatars":"avatar-v1","signals":"signals-v1"}`.
 `admission` is `closed` on a server that admits only invited people
 ([identity](identity.md#closed-servers-and-invitations)); `wake` says the
-server accepts the `wake` field of a submission. A trial server adds `trial`, `{"until":<Unix seconds>}`, the time from which it admits nobody new ([identity](identity.md#closed-servers-and-invitations)).
+server accepts the `wake` field of a submission. A server that wakes through the push relay adds `"call_hint":"call-hint-v1"`: it accepts `hint` in a submission and `wake_key` in a relay registration ([call hints](push-wake.md#call-hints)); one with a TURN relay adds `"turn_early":1`: it gives early credentials to a phone that rings ([calls](calls.md#turn-credentials)). A trial server adds `trial`, `{"until":<Unix seconds>}`, the time from which it admits nobody new ([identity](identity.md#closed-servers-and-invitations)).

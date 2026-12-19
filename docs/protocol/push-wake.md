@@ -41,6 +41,41 @@ version (1 byte, 1) | key id (4 bytes, big endian) | ephemeral X25519 public key
 The key is used once, so the zero nonce is safe. A handle is at most 6000
 characters. A low-order ephemeral or relay key is refused.
 
+## Call hints
+
+A 1:1 call's knock may come with a call hint
+(ADR-0056; today's apps
+send none and register no wake key yet): `hint` in
+`POST /v2/messages` ([transport](transport.md#session-operations)), 80 bytes
+that only the callee's phone can open. The server checks their length and
+nothing else, keeps a hint in memory only, with its wake, and never stores it;
+a submission that is not stored (an exact retry) wakes nobody and its hint is
+dropped.
+
+A phone may register a wake key with its `call` handle (`wake_key` in
+`POST /v2/push`): 32 random bytes of its own making, for one server, which
+count only for the handle they came with. A call wake
+that goes to such a `call` handle carries a hint field to the relay while the
+relay's `GET /v1/keys` announces `"call_hint":"call-hint-v1"` (asked with its
+address, at start and every ten minutes): the hint, or 80 random bytes in place
+of a missing one, so every call wake to that phone has the field and the relay
+and the platforms never see the bytes a member chose. A call wake sent to the
+message handle, a message wake and a wake to a phone without a wake key have
+none. A relay that refuses the field (`422`, one taken back to a version
+without hints) gets the same wake again at once without it, and no hint until
+its keys announce hints again. The `h` of the call wake is
+
+```text
+nonce (24 random bytes) | (hint or 80 random bytes) XOR XChaCha20(wake key, nonce, block counter 0)
+```
+
+in standard base64 with its padding (140 characters). The phone takes the
+layer off with its wake key; what is under it is the hint the caller sealed
+(ADR-0056 point 2), or a
+filler that opens as no hint. For the wake key `07` repeated 32 times, the
+nonce of 24 zero bytes and the hint `03` repeated 80 times, the 80 bytes after
+the nonce are `6704965747c789779f80dc26b37217fb19155a8e7e76ca33c10311c961a8bc3d30b194b3413ab654037cc70709665ea7edeba0dab15ba049d7d837797ce61b8d3363edc1752e3d310e65a4261d26ee43`.
+
 ## What the platforms receive
 
 Every push carries the tag as `s`. A call wake may also carry `h`, a call

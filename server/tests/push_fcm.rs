@@ -1750,3 +1750,433 @@ async fn refused_switches_keep_and_opt_outs_clear() {
     assert_eq!(seen.lock().unwrap().len(), 1);
     assert!(fake.lock().unwrap().sends.is_empty());
 }
+
+/// Fake relay that takes call hints (ADR-0056): announces them in its keys,
+/// records every wake request whole, and, with `refuse`, answers a request
+/// with `hints` as a relay without them does (`422`), after recording it.
+async fn hint_relay(seen: Arc<Mutex<Vec<Value>>>, refuse: bool) -> String {
+    use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // The server asks the keys and the address at once. The address is
+    // answered only after the keys, and some time later, so that a relay the
+    // server names to phones is one whose hints it knows (`register_until_named`).
+    let keys_answered = Arc::new(AtomicBool::new(false));
+    let answered = keys_answered.clone();
+    let router = Router::new()
+        .route(
+            "/v1/address",
+            axum::routing::get(move || {
+                let keys_answered = keys_answered.clone();
+                async move {
+                    while !keys_answered.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    Json(json!({"address":"127.0.0.2"}))
+                }
+            }),
+        )
+        .route(
+            "/v1/keys",
+            axum::routing::get(move || {
+                let answered = answered.clone();
+                async move {
+                    answered.store(true, Ordering::SeqCst);
+                    Json(json!({"keys":[],"platforms":["apns"],"call_hint":"call-hint-v1"}))
+                }
+            }),
+        )
+        .route(
+            "/v1/wake",
+            post(
+                move |State(s): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
+                    let refused = refuse && body.get("hints").is_some();
+                    s.lock().unwrap().push(body);
+                    if refused {
+                        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+                    }
+                    Ok(Json(json!({"results":["sent"]})))
+                },
+            ),
+        )
+        .with_state(seen);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    url
+}
+
+/// Waits up to 15 seconds: a message wake after a call wake waits for the
+/// end of the account's 10-second interval.
+async fn hint_seen(seen: &Arc<Mutex<Vec<Value>>>, expected: usize) -> Vec<Value> {
+    for _ in 0..150 {
+        if seen.lock().unwrap().len() >= expected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    seen.lock().unwrap().clone()
+}
+
+/// What the phone does with a wake's `h`: takes the layer of its wake key off.
+fn unseal(key: &[u8; 32], sealed: &str) -> Vec<u8> {
+    use chacha20::cipher::{KeyIvInit, StreamCipher};
+    assert_eq!(sealed.len(), 140);
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(sealed)
+        .unwrap();
+    let (nonce, body) = raw.split_at(24);
+    let mut body = body.to_vec();
+    chacha20::XChaCha20::new(key.into(), nonce.into()).apply_keystream(&mut body);
+    body
+}
+
+/// Registers the relay handles until the server names its relay: it has
+/// then asked the relay's keys too.
+async fn register_until_named(
+    http: &reqwest::Client,
+    url: &str,
+    i: &Identity,
+    s: &Value,
+    body: &str,
+) {
+    for _ in 0..50 {
+        let answer = call(http, url, i, s, "POST", "/v2/push", body).await;
+        assert_eq!(answer.status(), 200, "{body}");
+        if answer.json::<Value>().await.unwrap().get("relay").is_some() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the relay was never named");
+}
+
+#[tokio::test]
+async fn a_call_wake_carries_the_hint_under_the_phones_wake_key() {
+    use paranoid_server::self_service::RelayConfig;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let db = database().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let relay_url = hint_relay(seen.clone(), false).await;
+    let relay = RelayConfig::from_option(Some(&relay_url), true).unwrap();
+    let url = serve(&db, PushConfig::with_relay(None, relay)).await;
+    let http = reqwest::Client::new();
+    let health: Value = http
+        .get(format!("{url}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["call_hint"], "call-hint-v1");
+    assert!(health.get("turn_early").is_none(), "no TURN relay here");
+    let (alice, bob) = (seed(&db).await, Arc::new(seed(&db).await));
+    let sa = session(&http, &url, &alice).await;
+    let sb = session(&http, &url, &bob).await;
+    let key = [9u8; 32];
+    let (message, call_handle) = (handle("msg"), handle("call"));
+    for bad in [
+        // A wake key with no call handle, or of another length or encoding.
+        json!({"relay":{"message":message,"call":"","wake_key":b64.encode(key)}}),
+        json!({"relay":{"message":message,"call":call_handle,"wake_key":b64.encode([9u8; 31])}}),
+        json!({"relay":{"message":message,"call":call_handle,"wake_key":b64.encode([9u8; 33])}}),
+        json!({"relay":{"message":message,"call":call_handle,
+            "wake_key":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)}}),
+        json!({"relay":{"message":message,"call":call_handle,"wake_key":null}}),
+    ] {
+        let status = call(&http, &url, &bob, &sb, "POST", "/v2/push", &bad.to_string())
+            .await
+            .status();
+        if bad["relay"]["wake_key"].is_null() {
+            // `null` is the field left out.
+            assert_eq!(status, 200, "{bad}");
+        } else {
+            assert_eq!(status, 400, "{bad}");
+        }
+    }
+    let with_key =
+        json!({"relay":{"message":message,"call":call_handle,"wake_key":b64.encode(key)}})
+            .to_string();
+    register_until_named(&http, &url, &bob, &sb, &with_key).await;
+
+    let submit = |wake: &str, hint: Option<String>| {
+        let mut body = json!({"id":uuid::Uuid::new_v4().to_string(),
+            "recipient":bob.credential.account,"ciphertext":"AQID","wake":wake});
+        if let Some(hint) = hint {
+            body["hint"] = hint.into();
+        }
+        body.to_string()
+    };
+    let hint = [5u8; 80];
+    for bad in [
+        submit("call", Some(b64.encode([5u8; 79]))),
+        submit("call", Some(b64.encode([5u8; 81]))),
+        submit(
+            "call",
+            Some(b64.encode(hint).trim_end_matches('=').to_owned()),
+        ),
+        submit("message", Some(b64.encode(hint))),
+        submit("none", Some(b64.encode(hint))),
+        // A present hint is a string, never null.
+        json!({"id":uuid::Uuid::new_v4().to_string(),"recipient":bob.credential.account,
+            "ciphertext":"AQID","wake":"call","hint":null})
+        .to_string(),
+    ] {
+        let status = call(&http, &url, &alice, &sa, "POST", "/v2/messages", &bad)
+            .await
+            .status();
+        assert_eq!(status, 400, "{bad}");
+    }
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "a refused submission wakes nobody"
+    );
+
+    // A call with a hint: the relay gets it under the phone's wake key only.
+    let post = |body: String| {
+        let (http, url, alice, sa) = (&http, &url, &alice, &sa);
+        async move {
+            assert_eq!(
+                call(http, url, alice, sa, "POST", "/v2/messages", &body)
+                    .await
+                    .status(),
+                200
+            );
+        }
+    };
+    post(submit("call", Some(b64.encode(hint)))).await;
+    let wakes = hint_seen(&seen, 1).await;
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0]["handles"], json!([call_handle]));
+    let sealed = wakes[0]["hints"][0].as_str().unwrap();
+    assert!(!sealed.contains(&b64.encode(hint)[..20]));
+    assert_eq!(unseal(&key, sealed), hint);
+
+    // A call without a hint gets a filler of the same length, which is not
+    // the hint and differs every time.
+    post(submit("call", None)).await;
+    post(submit("call", None)).await;
+    let wakes = hint_seen(&seen, 3).await;
+    assert_eq!(wakes.len(), 3);
+    let fillers: Vec<Vec<u8>> = wakes[1..]
+        .iter()
+        .map(|wake| {
+            assert_eq!(wake["handles"], json!([call_handle]));
+            unseal(&key, wake["hints"][0].as_str().unwrap())
+        })
+        .collect();
+    assert_eq!(fillers[0].len(), 80);
+    assert_ne!(fillers[0], hint);
+    assert_ne!(fillers[0], fillers[1]);
+
+    // A message wake never has the field.
+    post(submit("message", None)).await;
+    let wakes = hint_seen(&seen, 4).await;
+    assert_eq!(wakes[3], json!({"handles":[message]}));
+
+    // A binary without wake keys (a rollback) replaces the call handle and
+    // leaves the column: the key named the old handle and is not used.
+    let replaced = handle("call2");
+    sqlx::query("INSERT INTO ss_push_handles VALUES($1,'call',(SELECT device FROM ss_push_handles WHERE account=$1 AND kind='call'),$2,1) ON CONFLICT(account,kind) DO UPDATE SET device=EXCLUDED.device,handle=EXCLUDED.handle,updated=EXCLUDED.updated")
+        .bind(&bob.credential.account)
+        .bind(&replaced)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(sqlx::query_scalar::<_, Option<Vec<u8>>>(
+        "SELECT wake_key FROM ss_push_handles WHERE account=$1 AND kind='call'"
+    )
+    .bind(&bob.credential.account)
+    .fetch_one(&db)
+    .await
+    .unwrap()
+    .is_some());
+    post(submit("call", Some(b64.encode(hint)))).await;
+    let wakes = hint_seen(&seen, 5).await;
+    assert_eq!(wakes[4], json!({"handles":[replaced]}));
+
+    // Registered again without a wake key: the phone takes no hints now.
+    let without = json!({"relay":{"message":message,"call":call_handle}}).to_string();
+    register_until_named(&http, &url, &bob, &sb, &without).await;
+    post(submit("call", Some(b64.encode(hint)))).await;
+    let wakes = hint_seen(&seen, 6).await;
+    assert_eq!(wakes[5], json!({"handles":[call_handle]}));
+    assert!(sqlx::query_scalar::<_, Option<Vec<u8>>>(
+        "SELECT wake_key FROM ss_push_handles WHERE account=$1 AND kind='call'"
+    )
+    .bind(&bob.credential.account)
+    .fetch_one(&db)
+    .await
+    .unwrap()
+    .is_none());
+
+    // A phone with no call handle gets a message wake for a call, as it is.
+    let only_message = json!({"relay":{"message":message,"call":""}}).to_string();
+    register_until_named(&http, &url, &bob, &sb, &only_message).await;
+    post(submit("call", Some(b64.encode(hint)))).await;
+    let wakes = hint_seen(&seen, 7).await;
+    assert_eq!(wakes[6], json!({"handles":[message]}));
+}
+
+/// A relay taken back to a version without hints refuses the field: the
+/// wake goes again without it, and later ones carry none (ADR-0056 point 3).
+#[tokio::test]
+async fn a_relay_that_refuses_hints_still_gets_the_call_wake() {
+    use paranoid_server::self_service::RelayConfig;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let db = database().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let relay_url = hint_relay(seen.clone(), true).await;
+    let relay = RelayConfig::from_option(Some(&relay_url), true).unwrap();
+    let url = serve(&db, PushConfig::with_relay(None, relay)).await;
+    let http = reqwest::Client::new();
+    let (alice, bob) = (seed(&db).await, seed(&db).await);
+    let sa = session(&http, &url, &alice).await;
+    let sb = session(&http, &url, &bob).await;
+    let call_handle = handle("call");
+    register_until_named(
+        &http,
+        &url,
+        &bob,
+        &sb,
+        &json!({"relay":{"message":handle("msg"),"call":call_handle,
+            "wake_key":b64.encode([1u8; 32])}})
+        .to_string(),
+    )
+    .await;
+    for n in 0..2 {
+        let body = json!({"id":uuid::Uuid::new_v4().to_string(),
+            "recipient":bob.credential.account,"ciphertext":"AQID","wake":"call",
+            "hint":b64.encode([2u8; 80])});
+        assert_eq!(
+            call(
+                &http,
+                &url,
+                &alice,
+                &sa,
+                "POST",
+                "/v2/messages",
+                &body.to_string()
+            )
+            .await
+            .status(),
+            200
+        );
+        // The first call: one refused request with the hint, then the same
+        // wake without it. The second: without it at once.
+        hint_seen(&seen, n + 2).await;
+    }
+    let wakes = seen.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 3, "{wakes:?}");
+    assert_eq!(wakes[0]["handles"], json!([call_handle]));
+    assert_eq!(wakes[0]["hints"].as_array().unwrap().len(), 1);
+    assert_eq!(wakes[1], json!({"handles":[call_handle]}));
+    assert_eq!(wakes[2], json!({"handles":[call_handle]}));
+}
+
+/// A member removed while its call wake waited for its long poll
+/// (`Timing::heard`) gets the wake with a filler, not the caller's hint.
+#[tokio::test]
+async fn a_member_removed_while_its_wake_waits_gets_no_hint() {
+    use paranoid_server::self_service::RelayConfig;
+    static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let db = database().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let relay_url = hint_relay(seen.clone(), false).await;
+    let relay = RelayConfig::from_option(Some(&relay_url), true).unwrap();
+    let timing = paranoid_server::identity_v3::Timing {
+        looks: Some(&NOTES),
+        ..Default::default()
+    };
+    let router = paranoid_server::identity_v3::app_with_timing(
+        db.clone(),
+        None,
+        PushConfig::with_relay(None, relay),
+        Arc::new(common::NoRegistry),
+        timing,
+    )
+    .await
+    .unwrap();
+    let url = common::serve(&db, router).await.0;
+    let http = reqwest::Client::new();
+    let (alice, bob) = (seed(&db).await, Arc::new(seed(&db).await));
+    let sa = session(&http, &url, &alice).await;
+    let sb = session(&http, &url, &bob).await;
+    let key = [4u8; 32];
+    let call_handle = handle("call");
+    register_until_named(
+        &http,
+        &url,
+        &bob,
+        &sb,
+        &json!({"relay":{"message":handle("msg"),"call":call_handle,
+            "wake_key":b64.encode(key)}})
+        .to_string(),
+    )
+    .await;
+    // A long poll of Bob that is known to wait.
+    let waits = format!("wait {}", bob.credential.account);
+    let waited = || {
+        NOTES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|n| **n == waits)
+            .count()
+    };
+    let before = waited();
+    let poll = {
+        let (http, url, bob, sb) = (http.clone(), url.clone(), bob.clone(), sb.clone());
+        tokio::spawn(async move {
+            call(
+                &http,
+                &url,
+                &bob,
+                &sb,
+                "GET",
+                "/v2/events?after=0&limit=1",
+                "",
+            )
+            .await;
+        })
+    };
+    for _ in 0..500 {
+        if waited() > before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(waited() > before, "the long poll never started to wait");
+    let hint = [6u8; 80];
+    let knock = json!({"id":uuid::Uuid::new_v4().to_string(),
+        "recipient":bob.credential.account,"ciphertext":"AQID","wake":"call",
+        "hint":b64.encode(hint)});
+    assert_eq!(
+        call(
+            &http,
+            &url,
+            &alice,
+            &sa,
+            "POST",
+            "/v2/messages",
+            &knock.to_string()
+        )
+        .await
+        .status(),
+        200
+    );
+    sqlx::query("UPDATE ss_accounts SET mode='revoked' WHERE account=$1")
+        .bind(&bob.credential.account)
+        .execute(&db)
+        .await
+        .unwrap();
+    let wakes = hint_seen(&seen, 1).await;
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    assert_eq!(wakes[0]["handles"], json!([call_handle]));
+    let filler = unseal(&key, wakes[0]["hints"][0].as_str().unwrap());
+    assert_eq!(filler.len(), 80);
+    assert_ne!(filler, hint);
+    poll.abort();
+}

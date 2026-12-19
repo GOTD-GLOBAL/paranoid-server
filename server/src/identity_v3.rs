@@ -672,12 +672,20 @@ pub async fn app_with_trial(
         .route("/v3/admin/trial", post(session_operation))
         .route("/v3/routes", post(session_operation))
         .route("/v3/admin/routes", post(session_operation));
-    let health = json!({"status":"ok","protocol":"paranoid-identity-v3","realtime":"signed-long-poll-v1","admission":admission,
+    let mut health = json!({"status":"ok","protocol":"paranoid-identity-v3","realtime":"signed-long-poll-v1","admission":admission,
         "wake":"submission-wake-v1","attachments":attachments,"groups":"group-v1",
         "group_calls": if s.calls.is_some() { "group-call-v1" } else { "off" },
         "call_groups": if s.calls.is_some() { "call-group-v1" } else { "off" },
         "avatars": if s.avatars.server > 0 { "avatar-v1" } else { "off" },
         "signals": "signals-v1"});
+    // ADR-0056: hints in call wakes, and early relay credentials for a ring.
+    let (call_hint, turn_early) = s.call_announcements();
+    if call_hint {
+        health["call_hint"] = crate::push_relay::CALL_HINT.into();
+    }
+    if turn_early {
+        health["turn_early"] = 1.into();
+    }
     // The trial's end is added by the route itself: it changes while the
     // server runs (`self_service_http::routes`).
     Ok(routes(s, health, extra))

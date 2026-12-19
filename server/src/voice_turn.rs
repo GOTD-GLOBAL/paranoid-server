@@ -18,6 +18,9 @@ use std::{
 const WINDOW: Duration = Duration::from_secs(60);
 const BINDING_LIMIT: usize = 4;
 const TTL: u64 = 1200;
+/// Early credentials, for phones that ring (ADR-0056 point 8), take at most
+/// a quarter of what the server gives in a minute, and never more than this.
+const EARLY_LIMIT: usize = 32;
 
 // Deliberately neither Debug nor Serialize: this owns an issuer secret.
 pub struct TurnConfig {
@@ -153,6 +156,8 @@ struct Budget {
     global: VecDeque<(Instant, (String, String))>,
     /// Credentials the whole server gives out in one window.
     limit: usize,
+    /// When each early grant of the window was given, oldest first.
+    early: VecDeque<Instant>,
     /// Grants `allow` has looked at since the budget was made.
     #[cfg(test)]
     visited: usize,
@@ -164,6 +169,7 @@ impl Budget {
             bindings: HashMap::new(),
             global: VecDeque::new(),
             limit,
+            early: VecDeque::new(),
             #[cfg(test)]
             visited: 0,
         }
@@ -190,8 +196,25 @@ impl Budget {
         }
     }
 
-    fn allow(&mut self, account: &str, device: &str, now: Instant) -> bool {
+    /// `early`: for a phone that rings. It is a grant like any other, and is
+    /// given only while four times the early grants of the window, this one
+    /// counted, are no more than the limit, and they are no more than
+    /// `EARLY_LIMIT`: rings never take the rest from answers and restarts.
+    fn allow(&mut self, account: &str, device: &str, early: bool, now: Instant) -> bool {
         self.prune(now);
+        while self
+            .early
+            .front()
+            .is_some_and(|issued| now.saturating_duration_since(*issued) >= WINDOW)
+        {
+            self.early.pop_front();
+        }
+        if early {
+            let count = self.early.len() + 1;
+            if count > EARLY_LIMIT || count.saturating_mul(4) > self.limit {
+                return false;
+            }
+        }
         // Every live grant has its phone, so the phones are never more than
         // the grants, and the grants never more than the limit.
         if self.global.len() >= self.limit {
@@ -204,6 +227,9 @@ impl Budget {
         }
         self.bindings.insert(binding.clone(), live + 1);
         self.global.push_back((now, binding));
+        if early {
+            self.early.push_back(now);
+        }
         true
     }
 }
@@ -215,12 +241,17 @@ pub(crate) struct Issuer {
 }
 
 impl Issuer {
-    pub(crate) fn issue(&self, account: &str, device: &str) -> Result<serde_json::Value, Failure> {
+    pub(crate) fn issue(
+        &self,
+        account: &str,
+        device: &str,
+        early: bool,
+    ) -> Result<serde_json::Value, Failure> {
         if !self
             .budget
             .lock()
             .unwrap()
-            .allow(account, device, Instant::now())
+            .allow(account, device, early, Instant::now())
         {
             return Err(Failure(StatusCode::TOO_MANY_REQUESTS, "turn_rate"));
         }
@@ -249,14 +280,14 @@ mod tests {
     fn quota_is_sliding_and_rejecting_does_not_extend_or_erase_live_windows() {
         let t = Instant::now();
         let mut budget = Budget::new(32);
-        assert!(budget.allow("a", "d", t));
+        assert!(budget.allow("a", "d", false, t));
         for _ in 0..3 {
-            assert!(budget.allow("a", "d", t + Duration::from_secs(30)));
+            assert!(budget.allow("a", "d", false, t + Duration::from_secs(30)));
         }
-        assert!(!budget.allow("a", "d", t + Duration::from_secs(59)));
-        assert!(budget.allow("a", "d", t + Duration::from_secs(60)));
-        assert!(!budget.allow("a", "d", t + Duration::from_secs(89)));
-        assert!(budget.allow("a", "d", t + Duration::from_secs(90)));
+        assert!(!budget.allow("a", "d", false, t + Duration::from_secs(59)));
+        assert!(budget.allow("a", "d", false, t + Duration::from_secs(60)));
+        assert!(!budget.allow("a", "d", false, t + Duration::from_secs(89)));
+        assert!(budget.allow("a", "d", false, t + Duration::from_secs(90)));
         assert_eq!(budget.bindings.len(), 1);
         assert_eq!(budget.global.len(), 2);
     }
@@ -266,12 +297,12 @@ mod tests {
         let t = Instant::now();
         let mut budget = Budget::new(32);
         for n in 0..32 {
-            assert!(budget.allow(&n.to_string(), "d", t));
+            assert!(budget.allow(&n.to_string(), "d", false, t));
         }
-        assert!(!budget.allow("new", "d", t));
+        assert!(!budget.allow("new", "d", false, t));
         assert_eq!(budget.bindings.len(), 32);
         assert!(budget.bindings.contains_key(&("0".into(), "d".into())));
-        assert!(budget.allow("new", "d", t + WINDOW));
+        assert!(budget.allow("new", "d", false, t + WINDOW));
         assert_eq!(budget.bindings.len(), 1);
         assert_eq!(budget.global.len(), 1);
     }
@@ -284,7 +315,10 @@ mod tests {
         for limit in [32, 480, 1920, 15_000] {
             let mut budget = Budget::new(limit);
             for n in 0..limit {
-                assert!(budget.allow(&n.to_string(), "d", t), "{n} of {limit}");
+                assert!(
+                    budget.allow(&n.to_string(), "d", false, t),
+                    "{n} of {limit}"
+                );
             }
             assert_eq!(budget.bindings.len(), limit);
             // Filling the window looked at one grant for each decision, not
@@ -293,14 +327,14 @@ mod tests {
             // Refusals on the full window look at one grant each.
             let before = budget.visited;
             for n in 0..100 {
-                assert!(!budget.allow("one more", "d", t + Duration::from_secs(59)));
+                assert!(!budget.allow("one more", "d", false, t + Duration::from_secs(59)));
                 // A phone that holds a grant gets no further one either.
-                assert!(!budget.allow(&n.to_string(), "d", t + Duration::from_secs(59)));
+                assert!(!budget.allow(&n.to_string(), "d", false, t + Duration::from_secs(59)));
             }
             assert_eq!(budget.visited - before, 200, "{limit}");
             // Expiry gives the places back, and looks at what it takes away.
             let before = budget.visited;
-            assert!(budget.allow("one more", "d", t + WINDOW));
+            assert!(budget.allow("one more", "d", false, t + WINDOW));
             assert_eq!(budget.visited - before, limit, "{limit}");
             assert_eq!((budget.bindings.len(), budget.global.len()), (1, 1));
         }
@@ -309,10 +343,45 @@ mod tests {
         let mut budget = Budget::new(1920);
         for n in 0..5 {
             let now = t + Duration::from_secs(n);
-            assert_eq!(budget.allow("a", "d", now), n < 4, "{n}");
+            assert_eq!(budget.allow("a", "d", false, now), n < 4, "{n}");
         }
-        assert!(budget.allow("a", "d", t + WINDOW));
-        assert!(!budget.allow("a", "d", t + WINDOW));
-        assert!(budget.allow("a", "d", t + WINDOW + Duration::from_secs(1)));
+        assert!(budget.allow("a", "d", false, t + WINDOW));
+        assert!(!budget.allow("a", "d", false, t + WINDOW));
+        assert!(budget.allow("a", "d", false, t + WINDOW + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn early_grants_take_a_quarter_at_most_and_never_more_than_32() {
+        let t = Instant::now();
+        // The smallest server: 32 a minute, so 8 early ones.
+        let mut budget = Budget::new(32);
+        for n in 0..8 {
+            assert!(budget.allow(&n.to_string(), "d", true, t), "{n}");
+        }
+        assert!(!budget.allow("8", "d", true, t));
+        // A refused early request takes nothing; answers still get theirs.
+        assert_eq!(budget.global.len(), 8);
+        for n in 8..32 {
+            assert!(budget.allow(&n.to_string(), "d", false, t), "{n}");
+        }
+        assert!(!budget.allow("late", "d", false, t));
+        // The window frees early places as it frees the others.
+        assert!(budget.allow("next", "d", true, t + WINDOW));
+        assert_eq!(budget.early.len(), 1);
+        // A large server: never more than 32 early ones.
+        let mut budget = Budget::new(1920);
+        for n in 0..32 {
+            assert!(budget.allow(&n.to_string(), "d", true, t), "{n}");
+        }
+        assert!(!budget.allow("32", "d", true, t));
+        assert!(budget.allow("32", "d", false, t));
+        // An early grant counts against its phone's four.
+        let mut budget = Budget::new(1920);
+        for n in 0..4 {
+            assert!(budget.allow("a", "d", n % 2 == 0, t), "{n}");
+        }
+        assert!(!budget.allow("a", "d", false, t));
+        assert!(!budget.allow("a", "d", true, t));
+        assert_eq!(budget.early.len(), 2);
     }
 }

@@ -652,6 +652,74 @@ async fn turn_global_quota_limits_distinct_real_device_authorities() {
     db.close().await;
 }
 
+/// ADR-0056 point 8: a phone that rings asks early, and early credentials
+/// take at most a quarter of the server's minute (8 of the 32 here).
+#[tokio::test]
+async fn turn_early_grants_take_their_own_share() {
+    let db = database().await;
+    let secret = PrivateSecret::new();
+    let (url, task) = configured(&db, &secret).await;
+    let http = reqwest::Client::new();
+    let health: Value = http
+        .get(format!("{url}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["turn_early"], 1);
+    const EARLY: &str = "/v2/voice/turn?early=1";
+    let i = seed_registered(&db).await;
+    let s = session(&http, &url, &i).await;
+    for path in [
+        "/v2/voice/turn?early=0",
+        "/v2/voice/turn?early=1&early=1",
+        "/v2/voice/turn?early",
+        "/v2/voice/turn?",
+    ] {
+        assert_eq!(
+            operation(&http, &url, &i, &s, "GET", path, "")
+                .await
+                .status(),
+            401,
+            "{path}"
+        );
+    }
+    let early = operation(&http, &url, &i, &s, "GET", EARLY, "").await;
+    assert_eq!(early.status(), 200);
+    let early: Value = early.json().await.unwrap();
+    assert_eq!(early["v"], 1);
+    assert_eq!(early["ttl"], 1200);
+    for _ in 0..7 {
+        let i = seed_registered(&db).await;
+        let s = session(&http, &url, &i).await;
+        assert_eq!(
+            operation(&http, &url, &i, &s, "GET", EARLY, "")
+                .await
+                .status(),
+            200
+        );
+    }
+    let i = seed_registered(&db).await;
+    let s = session(&http, &url, &i).await;
+    assert_eq!(
+        operation(&http, &url, &i, &s, "GET", EARLY, "")
+            .await
+            .status(),
+        429
+    );
+    // The answer of that phone still gets its credentials.
+    assert_eq!(
+        operation(&http, &url, &i, &s, "GET", TURN_PATH, "")
+            .await
+            .status(),
+        200
+    );
+    task.abort();
+    db.close().await;
+}
+
 #[test]
 fn turn_secret_loader_rejects_unsafe_shape_permissions_links_and_fifo_without_hang() {
     let secret = PrivateSecret::new();

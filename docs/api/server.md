@@ -8,16 +8,16 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 
 | Route | Auth | Purpose |
 | --- | --- | --- |
-| `GET /health` | none | Liveness, protocol name, admission mode, and for a trial server until when it admits new members ([identity](../protocol/identity.md)); `503 unavailable` when the database cannot be read |
+| `GET /health` | none | Liveness, protocol name, admission mode, for a trial server until when it admits new members ([identity](../protocol/identity.md)), and whether it takes call hints and gives early TURN credentials ([transport](../protocol/transport.md#health)); `503 unavailable` when the database cannot be read |
 | `POST /v2/auth/challenge` | none | Challenge for a device proof |
 | `POST /v2/auth/verify` | proof | Device binding status |
 | `POST /v2/session` | proof | Open a signed session |
-| `POST /v2/messages` | session or proof | Store a ciphertext |
+| `POST /v2/messages` | session or proof | Store a ciphertext; a call's may carry a call hint for the recipient's wake ([transport](../protocol/push-wake.md#call-hints)) |
 | `GET /v2/messages` | session or proof | Read the inbox from a cursor |
 | `GET /v2/events` | session | Long-poll the inbox |
-| `GET /v2/voice/turn` | session | TURN credentials |
+| `GET /v2/voice/turn` | session | TURN credentials; `?early=1` for a phone that rings ([calls](../protocol/calls.md#turn-credentials)) |
 | `POST /v2/report` | session | Report another member to the operator |
-| `POST /v2/push` | session | Register or remove an FCM token or wake handles for the push relay |
+| `POST /v2/push` | session | Register or remove an FCM token or wake handles for the push relay, with the phone's wake key for call hints |
 | `POST /v2/attachments` | session | Create, complete, receive or cancel an attachment object; a `received` that names a `sender` frees only an object of that sender; `capable`, `albums_capable` and `large_capable` say that the caller's app takes attachments, reads albums and reads files over 100 MiB, and `create` answers with `albums` ([transport](../protocol/transport.md#attachments)) |
 | `PUT /v2/attachments/{id}/{index}`, `GET /v2/attachments/{id}/{index}` | session | Upload or fetch one encrypted chunk of an object |
 | `POST /v2/signals` | session | Forward sealed typing and online signals and last seen notes to contacts, and acknowledge notes received ([transport](../protocol/signals.md)) |

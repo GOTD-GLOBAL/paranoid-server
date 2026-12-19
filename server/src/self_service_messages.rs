@@ -51,6 +51,7 @@ pub(crate) async fn messages(
         return Err(invalid());
     }
     let i: Submission = serde_json::from_slice(body).map_err(|_| invalid())?;
+    i.hint()?;
     if !paranoid_key_protocol::hex32(&i.recipient)
         || i.recipient == sender
         || uuid::Uuid::parse_str(&i.id)

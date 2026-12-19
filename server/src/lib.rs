@@ -77,6 +77,32 @@ struct Submission {
     /// Which wake the recipient gets (ADR-0023); `message` when missing.
     #[serde(default)]
     wake: push_relay::WakeKind,
+    /// A call hint for the recipient's phone (ADR-0056 point 3): with a
+    /// `call` wake only, kept in memory until that wake is sent. Absent or a
+    /// string: `"hint":null` is refused with its submission.
+    #[serde(default, deserialize_with = "present")]
+    hint: Option<String>,
+}
+/// A field that, when it is there, has a value of its type, never null.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+impl Submission {
+    /// The hint's bytes; `Err` for one that is not 80 bytes in canonical
+    /// base64, or that comes with another wake than `call`.
+    fn hint(&self) -> Result<Option<[u8; push_relay::HINT_LEN]>, Failure> {
+        let Some(text) = &self.hint else {
+            return Ok(None);
+        };
+        if self.wake != push_relay::WakeKind::Call {
+            return Err(invalid());
+        }
+        push_relay::exact(text).map(Some).ok_or_else(invalid)
+    }
 }
 /// Query of `GET /v2/messages` and `GET /v2/events`.
 #[derive(serde::Deserialize)]

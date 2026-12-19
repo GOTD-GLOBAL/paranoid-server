@@ -597,4 +597,4 @@ secret. Usernames carry no identity. Limits per minute: 4 requests per device, a
 per server one for every 10 people who may connect, at least 32
 ([capacity](transport.md#capacity)): 32 on the smallest host, 480 where 4800
 may connect. The server returns `404 turn_disabled` when it has no TURN
-secret.
+secret. The server gives early credentials to a phone that rings, on `GET /v2/voice/turn?early=1` (ADR-0056 point 8; today's apps do not ask for them yet). Early credentials are the same credentials and count against the same limits; the server also gives them only while four times the early ones of the last minute, this one counted, are no more than its limit for all phones, and never more than 32 a minute: on the smallest host 8. Beyond that an early request is `429 turn_rate` and takes nothing from the minute's credentials. A server with a TURN secret announces `"turn_early":1` in `GET /health`.

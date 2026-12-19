@@ -221,6 +221,18 @@ pub(crate) struct Service {
     live: crate::signals::Live,
 }
 impl Service {
+    /// What `GET /health` says of calls prepared while they ring (ADR-0056):
+    /// `call_hint`, on a server that wakes through the push relay, and
+    /// `turn_early`, on one that gives relay credentials.
+    pub(crate) fn call_announcements(&self) -> (bool, bool) {
+        (
+            self.push
+                .as_ref()
+                .is_some_and(|gateway| gateway.relay.is_some()),
+            self.turn.is_some(),
+        )
+    }
+
     /// Accounts with a live session now: the people connected.
     pub(crate) fn online(&self) -> usize {
         let sessions = self
@@ -442,6 +454,14 @@ pub(crate) async fn service(
     if push.as_ref().is_some_and(|p| p.relay.is_some()) {
         // ADR-0023: wake handles sealed for the push relay, one per kind.
         sqlx::raw_sql("CREATE TABLE IF NOT EXISTS ss_push_handles(account TEXT NOT NULL REFERENCES ss_accounts(account),kind TEXT NOT NULL CHECK(kind IN ('message','call')),device TEXT NOT NULL REFERENCES ss_devices(device),handle TEXT NOT NULL CHECK(octet_length(handle) BETWEEN 1 AND 6000),updated BIGINT NOT NULL CHECK(updated>0),PRIMARY KEY(account,kind))")
+            .execute(&pool)
+            .await?;
+        // ADR-0056: the wake key of a `call` handle, additive: the key and
+        // the SHA-256 of the handle it was registered with. A binary without
+        // it writes its five columns by position and leaves this one, also
+        // when it replaces the handle: the key then names another handle and
+        // is not used.
+        sqlx::raw_sql("ALTER TABLE ss_push_handles ADD COLUMN IF NOT EXISTS wake_key BYTEA CHECK(wake_key IS NULL OR (octet_length(wake_key)=64 AND kind='call'))")
             .execute(&pool)
             .await?;
     }
@@ -1218,7 +1238,8 @@ fn session_proof(
                         | "/v3/admin/server/update"
                 ))
         || (method == Method::POST && uri.query().is_some())
-        || (route == "/v2/voice/turn" && (uri.query().is_some() || !body.is_empty()))
+        || (route == "/v2/voice/turn"
+            && (uri.query().is_some_and(|query| query != "early=1") || !body.is_empty()))
     {
         return Err(denied());
     }
@@ -1479,7 +1500,7 @@ async fn session_query(
             })
             .collect();
         let stored = done.answer["sequence"].as_i64().map(Stored::Group);
-        wake_stored(s, woken, done.wake_kind, stored);
+        wake_stored(s, woken, done.wake_kind, None, stored);
         return Ok(done.answer);
     }
     let mut tx = s.pool.begin().await?;
@@ -1684,7 +1705,9 @@ async fn session_query(
             tx.commit().await?;
             return Err(Failure(StatusCode::NOT_FOUND, "turn_disabled"));
         };
-        let result = issuer.issue(&credential.account, &credential.device)?;
+        // ADR-0056 point 8: a phone that rings asks early.
+        let early = uri.query() == Some("early=1");
+        let result = issuer.issue(&credential.account, &credential.device, early)?;
         tx.commit().await?;
         return Ok(result);
     }
@@ -1761,6 +1784,9 @@ async fn register_push(
     struct Handles {
         message: String,
         call: String,
+        /// The phone's wake key for call hints (ADR-0056 point 3), with a
+        /// `call` handle only.
+        wake_key: Option<String>,
     }
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -1810,6 +1836,15 @@ async fn register_push(
                     return Err(crate::invalid());
                 }
             }
+            let wake_key = match &h.wake_key {
+                None => None,
+                Some(_) if h.call.is_empty() => return Err(crate::invalid()),
+                Some(key) => Some(
+                    crate::push_relay::exact::<{ crate::push_relay::WAKE_KEY_LEN }>(key)
+                        .ok_or_else(crate::invalid)?
+                        .to_vec(),
+                ),
+            };
             let Some(relay) = s.push.as_ref().and_then(|g| g.relay.as_ref()) else {
                 // Relay off: an opt-out still clears every stored
                 // registration; a switch is refused and changes nothing.
@@ -1828,8 +1863,16 @@ async fn register_push(
                         .execute(&mut *tx)
                         .await?;
                 } else {
-                    sqlx::query("INSERT INTO ss_push_handles VALUES($1,$2,$3,$4,$5) ON CONFLICT(account,kind) DO UPDATE SET device=EXCLUDED.device,handle=EXCLUDED.handle,updated=EXCLUDED.updated")
-                        .bind(&credential.account).bind(kind).bind(&credential.device).bind(handle).bind(now())
+                    // A registration without a wake key drops the one
+                    // before it: that phone takes no hints now.
+                    use sha2::Digest as _;
+                    let key = wake_key.as_ref().filter(|_| kind == "call").map(|key| {
+                        let mut bound = key.clone();
+                        bound.extend_from_slice(&sha2::Sha256::digest(handle.as_bytes()));
+                        bound
+                    });
+                    sqlx::query("INSERT INTO ss_push_handles(account,kind,device,handle,updated,wake_key) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(account,kind) DO UPDATE SET device=EXCLUDED.device,handle=EXCLUDED.handle,updated=EXCLUDED.updated,wake_key=EXCLUDED.wake_key")
+                        .bind(&credential.account).bind(kind).bind(&credential.device).bind(handle).bind(now()).bind(key)
                         .execute(&mut *tx).await?;
                 }
             }
@@ -1887,11 +1930,14 @@ fn wake_for(s: &Arc<Service>, body: &[u8], stored: bool, sequence: Option<i64>) 
         return;
     }
     if let Ok(i) = serde_json::from_slice::<crate::Submission>(body) {
+        // The hint was checked when the submission was stored.
+        let hint = i.hint().ok().flatten();
         let waited = s.waiters.wake(&i.recipient);
         wake_stored(
             s,
             vec![(i.recipient, waited)],
             i.wake,
+            hint,
             sequence.map(Stored::Direct),
         );
     }
@@ -1922,10 +1968,14 @@ enum Stored {
 /// Each recipient comes with whether a long poll of it was there when the
 /// message woke it (`Waiters::wake`): asked later, a long poll that has
 /// answered meanwhile would look like a phone that is not connected.
+///
+/// `hint` is the call hint of a 1:1 call's wake (ADR-0056): held here, in
+/// memory only, until the wake is sent.
 fn wake_stored(
     s: &Arc<Service>,
     recipients: Vec<(String, bool)>,
     kind: crate::push_relay::WakeKind,
+    hint: Option<Hint>,
     stored: Option<Stored>,
 ) {
     if s.push.is_none() || kind.column().is_none() {
@@ -1936,7 +1986,7 @@ fn wake_stored(
         if waited {
             waiting.push(recipient);
         } else {
-            wake_absent(s, recipient, kind);
+            wake_absent(s, recipient, kind, hint);
         }
     }
     if waiting.is_empty() {
@@ -1961,7 +2011,7 @@ fn wake_stored(
                     .as_ref()
                     .is_some_and(|gateway| gateway.admitted_since(&recipient, stored_at));
             if !covered {
-                wake_absent(&s, recipient, kind);
+                wake_absent(&s, recipient, kind, hint);
             }
         }
     });
@@ -2019,12 +2069,22 @@ fn wake_recipient(s: &Arc<Service>, recipient: String, kind: crate::push_relay::
     if s.waiters.waits(&recipient) {
         return;
     }
-    wake_absent(s, recipient, kind);
+    wake_absent(s, recipient, kind, None);
 }
 
+/// A call hint as a member submitted it (ADR-0056 point 1).
+type Hint = [u8; crate::push_relay::HINT_LEN];
+
 /// The wake itself, through the legacy FCM gateway and/or the push relay.
-/// Failures never affect the sender.
-fn wake_absent(s: &Arc<Service>, recipient: String, kind: crate::push_relay::WakeKind) {
+/// Failures never affect the sender. A call wake to a phone's `call` handle
+/// that has a wake key carries `hint`, or a filler in its place, while the
+/// relay takes hints (ADR-0056 point 3); nothing else carries either.
+fn wake_absent(
+    s: &Arc<Service>,
+    recipient: String,
+    kind: crate::push_relay::WakeKind,
+    hint: Option<Hint>,
+) {
     let Some(gateway) = s.push.clone() else {
         return;
     };
@@ -2056,7 +2116,7 @@ fn wake_absent(s: &Arc<Service>, recipient: String, kind: crate::push_relay::Wak
                 // meanwhile, a message or an alert to the administrator:
                 // only a phone that is there and has everything needs none.
                 if gateway.take_trailing(&recipient) && !up_to_date(&s, &recipient).await {
-                    wake_absent(&s, recipient, kind);
+                    wake_absent(&s, recipient, kind, None);
                 }
             });
         }
@@ -2091,8 +2151,11 @@ fn wake_absent(s: &Arc<Service>, recipient: String, kind: crate::push_relay::Wak
     tokio::spawn(async move {
         let Some(relay) = &gateway.relay else { return };
         // A phone without a call handle gets a message wake for a call.
-        let handle: Option<(String, String)> = sqlx::query_as(
-            "SELECT kind,handle FROM ss_push_handles WHERE account=$1 AND kind IN ($2,'message') ORDER BY kind=$2 DESC LIMIT 1",
+        // Whether its account is still active: a member removed or replaced
+        // while a wake waited (`Timing::heard`) gets a filler in the place of
+        // the hint, never a hint it could open.
+        let handle: Option<(String, String, Option<Vec<u8>>, bool)> = sqlx::query_as(
+            "SELECT h.kind,h.handle,h.wake_key,a.mode='active' FROM ss_push_handles h JOIN ss_accounts a USING(account) WHERE h.account=$1 AND h.kind IN ($2,'message') ORDER BY h.kind=$2 DESC LIMIT 1",
         )
         .bind(&recipient)
         .bind(column)
@@ -2100,10 +2163,25 @@ fn wake_absent(s: &Arc<Service>, recipient: String, kind: crate::push_relay::Wak
         .await
         .ok()
         .flatten();
-        let Some((kind, mut handle)) = handle else {
+        let Some((kind, mut handle, wake_key, active)) = handle else {
             return;
         };
-        let mut outcome = relay.wake(&handle).await;
+        let hint = hint.filter(|_| active);
+        // Only a `call` handle with a wake key gets a hint, or a filler in
+        // the place of a missing one, so that every call wake to that phone
+        // looks the same to the relay and the platforms.
+        // The key counts only for the handle it was registered with.
+        use sha2::Digest as _;
+        let sealed = wake_key
+            .filter(|_| kind == "call" && relay.takes_hints())
+            .and_then(|bound| {
+                let (key, digest) = bound.split_at_checked(crate::push_relay::WAKE_KEY_LEN)?;
+                (digest == sha2::Sha256::digest(handle.as_bytes()).as_slice())
+                    .then(|| <[u8; crate::push_relay::WAKE_KEY_LEN]>::try_from(key).ok())
+                    .flatten()
+            })
+            .map(|key| crate::push_relay::seal_hint(&key, hint.as_ref()));
+        let mut outcome = relay.wake(&handle, sealed.as_deref()).await;
         // Network delays, or other servers using up the shared address
         // budget, can make the relay hold a message wake back. It stays
         // pending in one loop per account, tried again after 10, 20, 40 and
@@ -2150,7 +2228,8 @@ fn wake_absent(s: &Arc<Service>, recipient: String, kind: crate::push_relay::Wak
                         }
                     };
                     handle = current;
-                    outcome = relay.wake(&handle).await;
+                    // Only message wakes are tried again: none has a hint.
+                    outcome = relay.wake(&handle, None).await;
                 }
                 // A newer wake held back while this one was in flight: the
                 // phone may have fetched before that message came, so one
