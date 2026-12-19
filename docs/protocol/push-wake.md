@@ -43,7 +43,12 @@ characters. A low-order ephemeral or relay key is refused.
 
 ## What the platforms receive
 
-Every push carries the tag as `s` and nothing else that varies.
+Every push carries the tag as `s`. A call wake may also carry `h`, a call
+hint: 104 bytes in standard base64 with its padding, which the server gave the
+relay with the wake (ADR-0056
+point 3). The relay checks only their length and hands on its own encoding of
+them; a call wake without one is the wake below, and a message wake never
+carries one. Nothing else varies.
 
 | Kind | APNs | FCM `data` | Huawei Push `data` |
 | --- | --- | --- | --- |
@@ -88,7 +93,7 @@ identifier does not open it. The relay sees the secret, a server never does. Eve
 | --- | --- | --- |
 | phone | `{"v":1,"secret":"<64 hex>"}` | First frame, within 10 seconds. Anything else closes the connection |
 | relay | `{"t":"ready","idle":2100}` | The channel is open. `idle`: seconds of silence after which the relay closes it |
-| relay | `{"t":"wake","s":tag,"n":number}`, `{"t":"call","s":tag,"n":number}` | A message or a call wake for the server the tag names. `n` counts from 1 on this connection |
+| relay | `{"t":"wake","s":tag,"n":number}`, `{"t":"call","s":tag,"n":number}` | A message or a call wake for the server the tag names. `n` counts from 1 on this connection. A call wake may carry `"h"`, the call hint as in a push |
 | phone | `{"t":"ack","n":number}` | The wake arrived |
 | phone | `{"t":"ping"}` | Keepalive; the relay answers `{"t":"pong"}` |
 
