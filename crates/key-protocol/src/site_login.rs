@@ -91,14 +91,14 @@ pub fn valid_origin(origin: &str) -> bool {
         })
 }
 
-fn valid_port(port: &str) -> bool {
+pub(crate) fn valid_port(port: &str) -> bool {
     (1..=5).contains(&port.len())
         && !port.starts_with('0')
         && port.bytes().all(|b| b.is_ascii_digit())
         && port.parse::<u16>().is_ok()
 }
 
-fn uuid_v4(value: &str) -> bool {
+pub(crate) fn uuid_v4(value: &str) -> bool {
     uuid::Uuid::parse_str(value).is_ok_and(|u| {
         u.to_string() == value
             && u.get_version_num() == 4

@@ -99,7 +99,9 @@ genesis, program, identity, owner, name, record_generation
 
 The label is used by nothing else, and the bytes are neither an identity-v3
 transcript nor a Solana transaction message, so the signature cannot be
-presented to a messenger server or to the chain.
+presented to a messenger server or to the chain. Nor is it a
+[sign-in at a service](service-sign-in.md), which has a label of its own
+and never names the website's origin.
 
 ## Verification
 

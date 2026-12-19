@@ -15,6 +15,7 @@ pub mod push_handle;
 pub mod registry_tx;
 pub mod registry_v2;
 pub mod routes_v1;
+pub mod service_sign_in;
 mod session_v2;
 pub mod signal_v1;
 pub mod site_login;
