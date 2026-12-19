@@ -7,6 +7,7 @@ pub use proof_v2::ChallengeV2;
 pub mod account_photo_v1;
 pub mod admin_command;
 pub mod avatar_v1;
+pub mod call_hint_v1;
 pub mod group_v1;
 pub mod identity_v3;
 pub mod network;

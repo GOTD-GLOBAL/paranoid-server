@@ -50,8 +50,8 @@ machine without I/O (`crates/engine/src/calls.rs`).
 
 - A phone answers a `knock` with `ready` without ringing. It rings only for
   an `offer` that carries the nonce of that `ready` and arrives within the
-  knock's lifetime. Nothing about a call is stored: after a restart an old
-  offer cannot ring.
+  knock's lifetime. No call is stored (a caller keeps only its last
+  [hint](push-wake.md#call-hints) number per contact): after a restart an old offer cannot ring.
 - Every control after `knock` must match the call ID, both nonces and, after
   the offer, the offer digest, and carry a higher `seq` than the last one
   accepted. A control past its `expires_ms`, or sent more than 5 s in the

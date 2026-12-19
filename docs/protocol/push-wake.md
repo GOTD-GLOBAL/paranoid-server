@@ -45,9 +45,45 @@ characters. A low-order ephemeral or relay key is refused.
 
 A 1:1 call's knock may come with a call hint
 (ADR-0056; today's apps
-send none and register no wake key yet): `hint` in
+register no wake key yet, so no phone gets one): `hint` in
 `POST /v2/messages` ([transport](transport.md#session-operations)), 80 bytes
-that only the callee's phone can open. The server checks their length and
+that only the callee's phone can open.
+
+The caller's core seals it when the knock is queued for a server known to
+announce `"call_hint":"call-hint-v1"` in `GET /health`
+(`crates/key-protocol/src/call_hint_v1.rs`, `send_call_v1` in
+`crates/core/src/clean_service.rs`) under the key HKDF-SHA256 (no salt, info
+`paranoid call hint v1`) of the [signal key](signals.md) it handed that contact
+and the server took; with no such key it seals none. It is XChaCha20-Poly1305
+with a random nonce, `nonce (24) | ciphertext (40) | tag (16)`, the associated
+data the length-prefixed transcript of `paranoid-call-hint-v1`, the caller's
+account and the callee's. Inside, big-endian: `1 | call ID (16 bytes of the
+UUID) | the first 14 bytes of the SHA-256 of the knock's caller_nonce (its 64
+hex characters) | flags (video 1) | number (8)`, the number being the knock's
+`sent_ms`. The core keeps the last number it sealed for each contact and seals
+none that is not greater, and keeps the hint with the queued knock, all in the
+state write that queues it; a repeat of the same envelope carries the same
+bytes.
+
+Whether a knock still wakes is in that state too, and the send lane decides
+nothing beside it. The knock is queued with the run of the calls that place
+its call (one per start of the app). As soon as its call is no longer being
+placed (answered or ended), the calls take its wake back in the state
+(`quiet_knock_v1`, `Calls::quiet_knocks` in `crates/engine/src/voice.rs`), under
+the lock every input of the call machine runs under and before anything of
+that input is told or queued; a write that storage refuses ends the call. `sign_session_v2` gives a
+knock its `wake: call` only while the state keeps it, the run of the calls
+named with the signing is the one that queued it, and the clock named with it
+is before the knock's `expires_ms` and at most 5 s before its `sent_ms`; any
+other knock leaves with `wake: none`. A knock signed as waking and turned away
+by the server's ingress limit is signed again after the pause. The hint goes
+only with a knock that wakes, only to a server that announces
+`"call_hint":"call-hint-v1"` in `GET /health`, and only while it still opens
+under the key the contact holds now.
+
+A submission with a hint that the server refuses (`400`, a server taken back) is
+sent again at once without it, and no hint goes there until the next run of the
+message loop finds `call-hint-v1` again. The server checks their length and
 nothing else, keeps a hint in memory only, with its wake, and never stores it;
 a submission that is not stored (an exact retry) wakes nobody and its hint is
 dropped.
