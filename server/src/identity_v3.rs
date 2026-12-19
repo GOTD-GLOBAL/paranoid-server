@@ -581,7 +581,7 @@ pub async fn app_with_trial(
                     crate::status::TICK,
                 ),
             };
-            let monitor = crate::status::Monitor::new(read, turn.as_ref().map(|t| t.relay()));
+            let monitor = crate::status::Monitor::new(read, turn.as_ref().map(|t| t.machine()));
             monitor.run(pool.clone(), every);
             Some(monitor)
         }
@@ -1491,8 +1491,16 @@ fn loopback_fixture(url: &str) -> bool {
 /// the loader/ProgramData artifact (see `record`). Fails closed.
 pub struct SolanaRegistry {
     http: reqwest::Client,
-    /// The endpoints: the configured one first, then its mirrors (ADR-0045).
+    /// The endpoints: the configured one first, then its mirrors (ADR-0045),
+    /// then the instances of the project's registry service (ADR-0053).
     urls: Vec<String>,
+    /// The client of each endpoint, in the order of `urls`: each instance of
+    /// the service has its own, which accepts only its pinned key.
+    clients: Vec<reqwest::Client>,
+    /// Where the service's instances begin in `urls`. Together they are one
+    /// voice: an account reading one of them shows is taken when a public
+    /// endpoint shows the same, never on their word alone.
+    voice: usize,
     /// Endpoints that must agree on an account reading.
     quorum: usize,
     net: &'static Network,
@@ -1629,6 +1637,8 @@ impl SolanaRegistry {
         let feeder = Self {
             http: http.clone(),
             urls: vec![url.into()],
+            clients: vec![http.clone()],
+            voice: 1,
             quorum: 1,
             net,
             followed: true,
@@ -1642,6 +1652,8 @@ impl SolanaRegistry {
             profile: paranoid_key_protocol::network::profile(net),
         };
         Ok(Self {
+            clients: vec![http.clone()],
+            voice: 1,
             http,
             urls: vec![url.into()],
             quorum: 1,
@@ -1672,8 +1684,8 @@ impl SolanaRegistry {
     /// Reads also from `mirrors` (HTTPS), and accepts an account reading
     /// only when two endpoints agree on it (ADR-0045). Before `paced`.
     pub fn with_mirrors(mut self, mirrors: &[&str]) -> Result<Self, Box<dyn std::error::Error>> {
-        if self.dispatches.is_some() {
-            return Err("mirrors are added before pacing".into());
+        if self.dispatches.is_some() || self.voice < self.urls.len() {
+            return Err("mirrors are added before the service and pacing".into());
         }
         // A loopback fixture's mirrors are loopback fixtures too.
         let fixture = loopback_fixture(&self.urls[0]);
@@ -1682,11 +1694,48 @@ impl SolanaRegistry {
                 return Err("registry RPC must be HTTPS".into());
             }
             self.urls.push((*url).into());
+            self.clients.push(self.http.clone());
         }
+        self.voice = self.urls.len();
         self.quorum = self.urls.len().min(2);
         if let Some(feeder) = self.feeder.as_mut() {
             feeder.urls = self.urls.clone();
+            feeder.clients = self.clients.clone();
+            feeder.voice = self.voice;
             feeder.quorum = self.quorum;
+        }
+        Ok(self)
+    }
+
+    /// Reads also from the instances of the project's registry service
+    /// (ADR-0053, step 6 of #1093), each reached by its name with its pinned
+    /// TLS key, as one voice beside the endpoints: an account reading is
+    /// taken when one public endpoint shows what the service shows, the
+    /// service's `binary` standing for the bytes of a program's ProgramData
+    /// (`registry_service::as_answered`), and the public endpoint's own
+    /// answer is the one checked and used. Two public endpoints still
+    /// suffice without it; the service alone never does, and with a single
+    /// public endpoint, which is taken alone, it adds nothing. Only a
+    /// login's reader asks it: the feed follows the endpoints as before.
+    /// After `with_mirrors`, before `paced`.
+    pub fn with_service(
+        mut self,
+        instances: &[paranoid_key_protocol::network::RegistryService],
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        if self.dispatches.is_some() {
+            return Err("the service is added before pacing".into());
+        }
+        if self.urls.len() < 2 {
+            return Ok(self);
+        }
+        for instance in instances {
+            let url = reqwest::Url::parse(instance.url)?;
+            if url.scheme() != "https" || url.host_str().is_none() {
+                return Err("the registry service is HTTPS".into());
+            }
+            self.clients
+                .push(crate::pinned_tls::client(instance.pin, FEED_BUDGET)?);
+            self.urls.push(instance.url.into());
         }
         Ok(self)
     }
@@ -1756,7 +1805,12 @@ impl SolanaRegistry {
     }
 
     /// One JSON-RPC call to every endpoint at once; `accept` is handed each
-    /// answer as it comes and returns the outcome when it has one. `Busy`
+    /// answer as it comes, with the endpoint's place in `urls`, and returns
+    /// the outcome when it has one. With `public_kept`, which `accept` sets
+    /// when it keeps a public endpoint's answer that the service may still
+    /// agree with, the service's instances are not waited for once every
+    /// public endpoint is done and none was kept: no outcome can rest on
+    /// them alone. `Busy`
     /// when there is none and pacing held back a request, `Unavailable`
     /// otherwise.
     async fn ask_all<T>(
@@ -1764,30 +1818,51 @@ impl SolanaRegistry {
         method: &str,
         params: Value,
         cap: usize,
-        mut accept: impl FnMut(Value) -> Option<T>,
+        public_kept: Option<&std::sync::atomic::AtomicBool>,
+        mut accept: impl FnMut(usize, Value) -> Option<T>,
     ) -> Result<T, RegistryFailure> {
+        let voice = self.voice;
         let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
         let request = &request;
-        let mut calls: Vec<RegistryCall<'_>> = (0..self.urls.len())
+        // Whether pacing let a request to a public endpoint go. Where the
+        // service cannot decide alone, its instances spend nothing of
+        // their own pacing until one did.
+        let public_sent = std::sync::atomic::AtomicBool::new(false);
+        let public_sent = &public_sent;
+        let gated = public_kept.is_some();
+        let mut calls: Vec<(usize, RegistryCall<'_>)> = (0..self.urls.len())
             .map(|endpoint| {
-                Box::pin(async move {
+                let call = Box::pin(async move {
+                    if gated && endpoint >= voice {
+                        // Every public endpoint is asked on the first poll,
+                        // before this one goes on.
+                        tokio::task::yield_now().await;
+                        if !public_sent.load(std::sync::atomic::Ordering::Relaxed) {
+                            return Err(RegistryFailure::Busy);
+                        }
+                    }
                     self.dispatch(endpoint, method).await?;
+                    if endpoint < voice {
+                        public_sent.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     tokio::time::timeout(self.budget, self.ask(endpoint, request, cap))
                         .await
                         .map_err(|_| RegistryFailure::Unavailable)?
-                }) as RegistryCall<'_>
+                }) as RegistryCall<'_>;
+                (endpoint, call)
             })
             .collect();
         let mut busy = false;
         std::future::poll_fn(move |cx| {
             let mut i = 0;
             while i < calls.len() {
-                match calls[i].as_mut().poll(cx) {
+                match calls[i].1.as_mut().poll(cx) {
                     std::task::Poll::Ready(answer) => {
-                        drop(calls.swap_remove(i));
+                        let (endpoint, call) = calls.swap_remove(i);
+                        drop(call);
                         match answer {
                             Ok(value) => {
-                                if let Some(outcome) = accept(value) {
+                                if let Some(outcome) = accept(endpoint, value) {
                                     return std::task::Poll::Ready(Ok(outcome));
                                 }
                             }
@@ -1798,7 +1873,11 @@ impl SolanaRegistry {
                     std::task::Poll::Pending => i += 1,
                 }
             }
-            if calls.is_empty() {
+            let public_done = !calls.iter().any(|(endpoint, _)| *endpoint < voice);
+            let hopeless = public_kept.is_some_and(|kept| {
+                public_done && !kept.load(std::sync::atomic::Ordering::Relaxed)
+            });
+            if calls.is_empty() || hopeless {
                 std::task::Poll::Ready(Err(if busy {
                     RegistryFailure::Busy
                 } else {
@@ -1819,8 +1898,8 @@ impl SolanaRegistry {
     ) -> Result<Value, RegistryFailure> {
         use RegistryFailure::Unavailable;
         let url = self.urls.get(endpoint).ok_or(Unavailable)?;
-        let mut response = self
-            .http
+        let http = self.clients.get(endpoint).ok_or(Unavailable)?;
+        let mut response = http
             .post(url)
             .timeout(self.budget)
             .json(request)
@@ -1851,7 +1930,9 @@ impl SolanaRegistry {
 
     /// The accounts at `keys` in one finalized bank, not older than
     /// `min_slot`, as `quorum` endpoints show them alike (each from its own
-    /// bank). One endpoint's word alone is not taken where there are more.
+    /// bank), or as one public endpoint and the service show them
+    /// (`with_service`). One endpoint's word alone is not taken where there
+    /// are more, and what is taken is always a public endpoint's answer.
     async fn accounts<const N: usize>(
         &self,
         keys: [&str; N],
@@ -1863,16 +1944,22 @@ impl SolanaRegistry {
             config["minContextSlot"] = json!(slot);
         }
         let quorum = self.quorum.max(1);
+        let programs = crate::registry_service::programs(self.net);
         let mut attempt = 1;
         loop {
-            // Agreement is sought among the answers of one round.
-            let mut seen: Vec<Vec<Value>> = Vec::new();
+            // Agreement is sought among the answers of one round: the public
+            // endpoints' answers, each with the form the service would give
+            // it, and the service's own answers.
+            let mut seen: Vec<(Vec<Value>, Option<Vec<Value>>)> = Vec::new();
+            let mut voiced: Vec<Vec<Value>> = Vec::new();
+            let kept = std::sync::atomic::AtomicBool::new(false);
             let reading = self
                 .ask_all(
                     "getMultipleAccounts",
                     json!([keys.as_slice(), config.clone()]),
                     cap,
-                    |result| {
+                    Some(&kept),
+                    |endpoint, result| {
                         let values = result["value"]
                             .as_array()
                             .filter(|values| values.len() == N)?;
@@ -1884,11 +1971,39 @@ impl SolanaRegistry {
                         }) {
                             return None;
                         }
-                        let agreeing = seen.iter().filter(|other| *other == values).count();
+                        if endpoint >= self.voice {
+                            // The service: one voice for all its instances,
+                            // taken only beside a public endpoint's answer.
+                            let shown = seen
+                                .iter()
+                                .find(|(_, shaped)| shaped.as_ref() == Some(values));
+                            if let Some((raw, _)) = shown {
+                                return Some(raw.clone());
+                            }
+                            voiced.push(values.clone());
+                            return None;
+                        }
+                        let agreeing = seen.iter().filter(|(other, _)| other == values).count();
                         if agreeing + 1 >= quorum {
                             return Some(values.clone());
                         }
-                        seen.push(values.clone());
+                        // Put in the service's shape only when there is a
+                        // service to compare it with.
+                        let shaped = (self.voice < self.urls.len())
+                            .then(|| crate::registry_service::as_answered(&keys, values, &programs))
+                            .flatten();
+                        if shaped
+                            .as_ref()
+                            .is_some_and(|shaped| voiced.contains(shaped))
+                        {
+                            return Some(values.clone());
+                        }
+                        // Only an answer in the service's shape may still
+                        // be agreed with by the service.
+                        if shaped.is_some() {
+                            kept.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        seen.push((values.clone(), shaped));
                         None
                     },
                 )
@@ -2083,9 +2198,13 @@ impl SolanaRegistry {
         loop {
             let pinned = self.net.genesis;
             let found = self
-                .ask_all("getGenesisHash", json!([]), RESPONSE_CAP, |genesis| {
-                    (genesis == pinned).then_some(())
-                })
+                .ask_all(
+                    "getGenesisHash",
+                    json!([]),
+                    RESPONSE_CAP,
+                    None,
+                    |_, genesis| (genesis == pinned).then_some(()),
+                )
                 .await;
             match found {
                 Err(RegistryFailure::Unavailable) if attempt < self.attempts => {

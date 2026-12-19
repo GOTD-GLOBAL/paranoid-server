@@ -13,6 +13,8 @@ libc = "=0.2.189"
 paranoid-key-protocol = { path = "../crates/key-protocol" }
 axum-server = { version = "=0.8.0", default-features = false, features = ["tls-rustls-no-provider"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+# The pinned key of the registry service (ADR-0053): the SubjectPublicKeyInfo of its leaf.
+rustls-webpki = { version = "=0.103.17", default-features = false, features = ["ring", "std"] }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "tokio", "query"] }
 hyper-util = { version = "=0.1.20", default-features = false, features = ["tokio"] }
 # The socket limiter wraps the service and the response body of a socket.
@@ -41,6 +43,8 @@ paranoid-key-protocol = { path = "../crates/key-protocol", features = ["test-net
 vodozemac = "=0.10.0"
 # The relay's long-term credentials (RFC 8489), for the phones of the group call load test.
 md-5 = "=0.11.0"
+# A self-signed key for the pinned registry service in the reader's tests.
+rcgen = { version = "=0.14.12", default-features = false, features = ["ring"] }
 
 # The tests run the server and the clients in one process and spend their time
 # in cryptography: with unoptimised dependencies they take many times longer.

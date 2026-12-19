@@ -161,5 +161,24 @@
         "Звонок на iPhone с закрытым приложением сначала звонит без имени, а звук после ответа появляется позже."
       ]
     }
+  },
+  {
+    "release": 38,
+    "new": {
+      "en": [
+        "The server can run on a machine whose address is not its own name's, as after a move to another machine."
+      ],
+      "ru": [
+        "Сервер может работать на машине, адрес которой отличается от его имени, как после переезда на другую машину."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "The server cannot move to another machine under its name."
+      ],
+      "ru": [
+        "Сервер не может переехать на другую машину под своим именем."
+      ]
+    }
   }
 ]

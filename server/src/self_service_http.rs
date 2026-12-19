@@ -396,13 +396,14 @@ pub(crate) async fn service(
         crate::groups::sweep(&pool).await?;
         crate::group_calls::prepare(&pool).await?;
     }
-    // ADR-0038: the forwarder of group calls, on the relay's own address,
+    // ADR-0038: the forwarder of group calls, on the relay's own address on
+    // this machine (ADR-0057 point 3),
     // where only the relay reaches it. Without a relay, or when the address
     // cannot be bound (it is not this host's, or the port is taken), the
     // server holds no group calls and says so.
     let calls = match turn.as_ref().filter(|_| v3.is_some()) {
         Some(config) => {
-            let relay = std::net::IpAddr::V4(config.relay());
+            let relay = std::net::IpAddr::V4(config.machine());
             let address = std::net::SocketAddr::new(relay, timing.forwarder_port);
             let relays = [relay];
             let started =

@@ -21,6 +21,7 @@ pub mod ingress;
 pub mod limited_accept;
 mod message_store;
 mod pending;
+mod pinned_tls;
 mod protected_names;
 pub mod push_fcm;
 pub mod push_relay;

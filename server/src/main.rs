@@ -273,11 +273,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .map(|value| value.to_str().ok_or("invalid TURN configuration"))
         .transpose()?;
+    // ADR-0057 point 3: on a machine whose address is not the realm's, the
+    // relay runs on the machine's address and credentials still name the
+    // realm's.
+    let turn_machine = env::var_os("PARANOID_TURN_MACHINE_IP");
+    let turn_machine = turn_machine
+        .as_ref()
+        .map(|value| value.to_str().ok_or("invalid TURN configuration"))
+        .transpose()?;
     let turn = paranoid_server::self_service::TurnConfig::from_options(
         turn_secret.as_deref(),
         turn_relay,
         local,
-    )?;
+    )?
+    .map(|turn| turn.on_machine(turn_machine, local))
+    .transpose()?;
+    if turn.is_none() && turn_machine.is_some() {
+        return Err("incomplete TURN configuration".into());
+    }
     // Push gateway: the service-account JSON path only (systemd credential); the
     // endpoint override exists for local tests and is refused in public mode.
     let push_credential =
@@ -354,11 +367,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     // An endpoint the operator names is read alone; the network's public
     // endpoint is read with its public mirrors, two agreeing (ADR-0045).
-    let (rpc, mirrors) = match env::var("PARANOID_REGISTRY_RPC") {
-        Ok(rpc) => (rpc, &[][..]),
+    // With them, a login also asks the project's registry service as one
+    // voice (ADR-0053, step 6 of #1093), unless `PARANOID_REGISTRY_SERVICE`
+    // is `off`.
+    let services = match env::var("PARANOID_REGISTRY_SERVICE").as_deref() {
+        Err(env::VarError::NotPresent) => paranoid_key_protocol::network::services(network),
+        Ok("off") => &[][..],
+        _ => return Err("PARANOID_REGISTRY_SERVICE is off or unset".into()),
+    };
+    let (rpc, mirrors, services) = match env::var("PARANOID_REGISTRY_RPC") {
+        Ok(rpc) => (rpc, &[][..], &[][..]),
         Err(_) => (
             network.rpc.to_owned(),
             paranoid_key_protocol::network::mirrors(network),
+            services,
         ),
     };
     let registry: std::sync::Arc<dyn paranoid_server::identity_v3::RegistryVerifier> =
@@ -373,6 +395,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             None => {
                 let registry = paranoid_server::identity_v3::SolanaRegistry::new(network, &rpc)?
                     .with_mirrors(mirrors)?
+                    .with_service(services)?
                     .paced(timing.verification_burst);
                 // The loopback test mode proves logins but does not follow the
                 // registry: it must work without reaching a cluster.

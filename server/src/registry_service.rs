@@ -530,6 +530,42 @@ fn programdata_answer(value: &Value, pins: &ProgramPins) -> Value {
     })
 }
 
+/// The account at `address` as the service answers it, from `value` in the
+/// form `account` gives: a program's ProgramData as `binary`, a program
+/// account and an account of a program as they are, and anything else as
+/// absent: no account of the registry's programs is there.
+fn answered(address: &str, value: &Value, programs: &[ProgramPins]) -> Value {
+    if let Some(p) = programs.iter().find(|p| p.programdata == address) {
+        programdata_answer(value, p)
+    } else if programs.iter().any(|p| p.program == address)
+        || programs.iter().any(|p| value["owner"] == p.program)
+    {
+        value.clone()
+    } else {
+        Value::Null
+    }
+}
+
+/// A public endpoint's accounts at `addresses` as the service would answer
+/// them, so that a chat server can tell whether the service's answer shows
+/// the same (ADR-0053, step 6 of #1093). `None` when one of them is no
+/// account in the form an RPC node gives: such an answer agrees with no
+/// answer of the service.
+pub(crate) fn as_answered(
+    addresses: &[&str],
+    values: &[Value],
+    programs: &[ProgramPins],
+) -> Option<Vec<Value>> {
+    if addresses.len() != values.len() {
+        return None;
+    }
+    addresses
+        .iter()
+        .zip(values)
+        .map(|(address, value)| Some(answered(address, &account(value)?, programs)))
+        .collect()
+}
+
 /// The copy as of one bank.
 pub struct Snapshot {
     pub slot: u64,
@@ -1163,16 +1199,7 @@ impl Service {
             .iter()
             .map(|address| {
                 let value = found.get(address.as_str()).copied().unwrap_or(&Value::Null);
-                if let Some(p) = self.programs.iter().find(|p| p.programdata == address) {
-                    programdata_answer(value, p)
-                } else if self.programs.iter().any(|p| p.program == address)
-                    || self.programs.iter().any(|p| value["owner"] == p.program)
-                {
-                    value.clone()
-                } else {
-                    // Not an account of the registry's programs.
-                    Value::Null
-                }
+                answered(address, value, &self.programs)
             })
             .collect();
         let program_of: HashMap<String, String> = self

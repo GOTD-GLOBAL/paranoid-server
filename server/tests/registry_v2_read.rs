@@ -60,6 +60,8 @@ struct Chain {
     programdata: Value,
     /// Milliseconds before the genesis is answered.
     genesis_delay: u64,
+    /// Milliseconds before the registry service answers (`service_rpc`).
+    service_delay: u64,
 }
 
 fn record_bytes(net: &Network, generation: u64) -> Vec<u8> {
@@ -95,6 +97,7 @@ fn honest() -> Chain {
         program: account(LOADER, true, &code),
         programdata: account(LOADER, false, &meta),
         genesis_delay: 0,
+        service_delay: 0,
     }
 }
 
@@ -772,4 +775,282 @@ async fn mirrors_must_be_https_unless_the_registry_is_a_loopback_fixture() {
         .unwrap()
         .with_mirrors(&["https://example.net/"])
         .is_ok());
+}
+
+/// The answer of the project's registry service (ADR-0053) to the reading
+/// `chain` answers: no lamports, and the ProgramData as `binary`.
+async fn service_rpc(State(chain): State<Chain>, Json(request): Json<Value>) -> String {
+    tokio::time::sleep(std::time::Duration::from_millis(chain.service_delay)).await;
+    let answer: Value =
+        serde_json::from_str(&rpc(State(chain.clone()), Json(request)).await).unwrap();
+    let mut result = answer["result"].clone();
+    // The genesis is answered as it is.
+    if let Some(values) = result.get_mut("value").and_then(Value::as_array_mut) {
+        let last = values.len() - 1;
+        for (at, value) in values.iter_mut().enumerate() {
+            if value.is_null() {
+                continue;
+            }
+            let data = STANDARD.decode(value["data"][0].as_str().unwrap()).unwrap();
+            *value = if at == last {
+                let v2 = chain.net.v2.as_ref().unwrap();
+                let code = &data[45..];
+                json!({"owner": value["owner"], "executable": value["executable"],
+                "binary": {
+                    "sha256": format!("{:x}", Sha256::digest(&code[..ELF.min(code.len())])),
+                    "size": ELF.min(code.len()),
+                    "padding": code.len() - ELF.min(code.len()),
+                    "authority": v2.authority,
+                    "deployed": 7,
+                }})
+            } else {
+                json!({"owner": value["owner"], "executable": value["executable"],
+                    "data": value["data"]})
+            };
+        }
+    }
+    json!({"jsonrpc": "2.0", "id": answer["id"], "result": result}).to_string()
+}
+
+/// Serves `chain` as the registry service on a loopback port over TLS with
+/// a throwaway self-signed key: its instance (URL and pin) and its task.
+async fn serve_service(
+    chain: Chain,
+) -> (
+    paranoid_key_protocol::network::RegistryService,
+    tokio::task::JoinHandle<()>,
+) {
+    use rcgen::{
+        CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, PublicKeyData,
+        SanType,
+    };
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.subject_alt_names = vec![SanType::IpAddress(std::net::Ipv4Addr::LOCALHOST.into())];
+    params.is_ca = IsCa::ExplicitNoCa;
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let cert = params.self_signed(&key).unwrap();
+    let pin: String = Sha256::digest(key.subject_public_key_info())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![cert.der().clone()],
+        rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+    )
+    .unwrap();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let router = Router::new()
+        .route("/", post(service_rpc))
+        .with_state(chain);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap());
+    let config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls));
+    let task = tokio::spawn(async move {
+        axum_server::from_tcp_rustls(listener, config)
+            .unwrap()
+            .serve(router.into_make_service())
+            .await
+            .unwrap()
+    });
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    (
+        paranoid_key_protocol::network::RegistryService {
+            url: leak(url),
+            pin: leak(pin),
+        },
+        task,
+    )
+}
+
+/// ADR-0053, step 6 of #1093: a login takes a record that one public
+/// endpoint and the project's registry service show alike, the service
+/// alone never, and the service never stands for a second public endpoint
+/// that lies.
+#[tokio::test]
+async fn the_registry_service_is_one_voice_beside_the_endpoints() {
+    let read = |publics: Vec<Chain>, services: Vec<Chain>, wrong_pin: bool| async move {
+        let net = honest().net;
+        let mut urls = Vec::new();
+        let mut tasks = Vec::new();
+        for chain in publics {
+            let (url, task) = serve(chain).await;
+            urls.push(url);
+            tasks.push(task);
+        }
+        // A public endpoint nobody listens at: two public endpoints in all
+        // where only one answers.
+        while urls.len() < 2 {
+            urls.push("http://127.0.0.1:9/".into());
+        }
+        let mut instances = Vec::new();
+        // Each instance with a key of its own.
+        for chain in services {
+            let (mut instance, task) = serve_service(chain).await;
+            if wrong_pin {
+                instance.pin = "00".repeat(32).leak();
+            }
+            instances.push(instance);
+            tasks.push(task);
+        }
+        let mirrors: Vec<&str> = urls[1..].iter().map(String::as_str).collect();
+        let registry = SolanaRegistry::new_loopback_fixture(net, &urls[0])
+            .unwrap()
+            .with_mirrors(&mirrors)
+            .unwrap()
+            .with_service(&instances)
+            .unwrap();
+        let result = registry.record(NAME).await.map(|r| r.generation);
+        let ready = registry.deployment().await;
+        for task in tasks {
+            task.abort();
+        }
+        (result, ready)
+    };
+    let liar = || {
+        let mut chain = honest();
+        chain.record = account(
+            chain.net.v2.as_ref().unwrap().program,
+            false,
+            &record_bytes(chain.net, 9),
+        );
+        chain
+    };
+    use RegistryFailure::Unavailable;
+    // One public endpoint and the service agree.
+    assert_eq!(
+        read(vec![honest()], vec![honest()], false).await,
+        (Ok(3), Ok(()))
+    );
+    // Without the service one public endpoint proves nothing.
+    assert_eq!(
+        read(vec![honest()], vec![], false).await.0,
+        Err(Unavailable)
+    );
+    // The service alone proves nothing, nor do its two instances together.
+    assert_eq!(
+        read(vec![], vec![honest()], false).await.0,
+        Err(Unavailable)
+    );
+    assert_eq!(
+        read(vec![], vec![honest(), honest()], false).await.0,
+        Err(Unavailable)
+    );
+    // Two instances that agree with each other against a public endpoint
+    // are still one voice.
+    assert_eq!(
+        read(vec![liar()], vec![honest(), honest()], false).await.0,
+        Err(Unavailable)
+    );
+    // Either instance may be the one that agrees.
+    assert_eq!(
+        read(vec![honest()], vec![liar(), honest()], false).await.0,
+        Ok(3)
+    );
+    // The service answers the genesis as an endpoint does: the first
+    // answer that is the pinned one.
+    let mut foreign = honest();
+    foreign.genesis = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d".into();
+    assert_eq!(read(vec![foreign], vec![honest()], false).await.0, Ok(3));
+    // The service against a lying endpoint, and a lying service against an
+    // honest one: no agreement.
+    assert_eq!(
+        read(vec![liar()], vec![honest()], false).await.0,
+        Err(Unavailable)
+    );
+    assert_eq!(
+        read(vec![honest()], vec![liar()], false).await.0,
+        Err(Unavailable)
+    );
+    // A lying service does not stop two honest endpoints.
+    assert_eq!(
+        read(vec![honest(), honest()], vec![liar()], false).await.0,
+        Ok(3)
+    );
+    // An instance whose key is not the pinned one is not heard.
+    assert_eq!(
+        read(vec![honest()], vec![honest()], true).await.0,
+        Err(Unavailable)
+    );
+    // A public endpoint whose binary is not the pinned one agrees with the
+    // service's summary of the pinned binary in nothing.
+    let mut patched = honest();
+    let mut meta = STANDARD
+        .decode(patched.programdata["data"][0].as_str().unwrap())
+        .unwrap();
+    *meta.last_mut().unwrap() ^= 1;
+    patched.programdata = account(LOADER, false, &meta);
+    assert_eq!(
+        read(vec![patched], vec![honest()], false).await.0,
+        Err(Unavailable)
+    );
+}
+
+#[tokio::test]
+async fn the_service_is_https_and_added_after_the_mirrors() {
+    let net = network();
+    let instance = |url: &'static str| paranoid_key_protocol::network::RegistryService {
+        url,
+        pin: "ab".repeat(32).leak(),
+    };
+    let reader = || {
+        SolanaRegistry::new(net, "https://example.org/")
+            .unwrap()
+            .with_mirrors(&["https://example.net/"])
+            .unwrap()
+    };
+    assert!(reader()
+        .with_service(&[instance("http://127.0.0.1:9")])
+        .is_err());
+    assert!(reader()
+        .with_service(&[paranoid_key_protocol::network::RegistryService {
+            url: "https://example.com",
+            pin: "AB",
+        }])
+        .is_err());
+    let with_service = reader()
+        .with_service(&[instance("https://example.com")])
+        .unwrap();
+    assert!(with_service
+        .with_mirrors(&["https://example.edu/"])
+        .is_err());
+}
+
+/// A login whose public endpoints are all refused by pacing does not wait for
+/// the service, whose word alone could prove nothing.
+#[tokio::test]
+async fn a_login_does_not_wait_for_the_service_alone() {
+    let mut slow = honest();
+    slow.service_delay = 3000;
+    let net = slow.net;
+    let (instance, service) = serve_service(slow).await;
+    let (first, a) = serve(honest()).await;
+    let (second, b) = serve(honest()).await;
+    let registry = SolanaRegistry::new_loopback_fixture(net, &first)
+        .unwrap()
+        .with_mirrors(&[&second])
+        .unwrap()
+        .with_service(&[instance])
+        .unwrap()
+        .paced(1);
+    // The feed spends what a login may send to each public endpoint.
+    let feed = registry.feed().expect("a followed registry has a feed");
+    assert_eq!(feed.current(NAME, None).await.map(|r| r.generation), Ok(3));
+    let started = std::time::Instant::now();
+    assert_eq!(
+        registry.record(NAME).await.map(|r| r.generation),
+        Err(RegistryFailure::Busy)
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    for task in [service, a, b] {
+        task.abort();
+    }
 }

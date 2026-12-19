@@ -786,10 +786,14 @@ pub fn diagnose(config: &Config, now: i64) -> Value {
             _ => "unknown",
         }
     };
-    let listening = config
-        .realm
-        .strip_prefix("https://")
-        .and_then(|address| address.parse::<std::net::SocketAddr>().ok())
+    // The server on this machine, at the address it listens on: on a server
+    // moved under its name the realm's address is another machine's.
+    let listening = machine_address(config)
+        .and_then(|address| {
+            format!("{address}:38444")
+                .parse::<std::net::SocketAddr>()
+                .ok()
+        })
         .is_some_and(|address| {
             std::net::TcpStream::connect_timeout(&address, Duration::from_secs(3)).is_ok()
         });
@@ -1336,6 +1340,45 @@ fn realm_address(realm: &str) -> Option<String> {
         .map(|address| address.to_string())
 }
 
+/// The machine's address for the installer's `--ip`: the address the
+/// server's configuration binds to (ADR-0057 point 3), which on a server
+/// moved to another machine under its name is not the realm's. A
+/// configuration that names none leaves the realm's; one whose bind address
+/// is not `<IPv4>:38444` gives none.
+fn machine_address(config: &Config) -> Option<String> {
+    let text = std::fs::read_to_string(config.root.join("etc/paranoid/identity.env")).ok();
+    let bind = text.as_deref().and_then(|text| {
+        text.lines()
+            .filter_map(|line| line.strip_prefix("PARANOID_BIND="))
+            .next_back()
+    });
+    match bind {
+        None => realm_address(&config.realm),
+        Some(bind) => bind
+            .parse::<std::net::SocketAddrV4>()
+            .ok()
+            .filter(|address| address.port() == 38444 && address.to_string() == bind)
+            .map(|address| address.ip().to_string()),
+    }
+}
+
+/// What the installer is given as `--ip`: nothing when the configuration
+/// names the address the server listens on, which the installer then reads
+/// itself under its lock (a run that changes it meanwhile is not undone);
+/// the realm's address for a configuration that names none. `None` when
+/// neither is of the installer's form.
+fn installer_address(config: &Config) -> Option<Option<String>> {
+    let text = std::fs::read_to_string(config.root.join("etc/paranoid/identity.env")).ok();
+    let named = text
+        .as_deref()
+        .is_some_and(|text| text.lines().any(|line| line.starts_with("PARANOID_BIND=")));
+    if named {
+        machine_address(config).map(|_| None)
+    } else {
+        realm_address(&config.realm).map(Some)
+    }
+}
+
 fn install_payload(
     payload: &Path,
     release: u32,
@@ -1386,11 +1429,13 @@ fn install_payload(
     {
         return false;
     }
-    // The address the server has, not the one the installer would find by
-    // itself: on a host with several addresses those differ, and the
-    // installer writes the realm, the bind address and the relay's address
-    // from it. The order was signed for this realm; the server keeps it.
-    let Some(address) = realm_address(&config.realm) else {
+    // The address the server listens on, not the one the installer would
+    // find by itself from the default route: on a host with several
+    // addresses those differ. A configuration that names it leaves it to the
+    // installer, which reads it under its lock; on a server moved under its
+    // name it is not the realm's. The order was signed for this realm; the
+    // server keeps it.
+    let Some(address) = installer_address(config) else {
         return false;
     };
     // What runs now, kept until the new build has proved itself.
@@ -1420,13 +1465,16 @@ fn install_payload(
         .open(config.state.join("update.log"))
         .ok();
     let mut installer = config.tool("bash");
-    installer.current_dir(&run).args([
-        "./install.sh",
-        "--binary",
-        "./paranoid-server",
-        "--ip",
-        &address,
-    ]);
+    installer
+        .current_dir(&run)
+        .args(["./install.sh", "--binary", "./paranoid-server"]);
+    if let Some(address) = &address {
+        installer.args(["--ip", address]);
+    }
+    // The installer writes here whether it came to change the server.
+    let changes = dir.join("changes");
+    let _ = std::fs::remove_file(&changes);
+    installer.env("PARANOID_INSTALL_CHANGES", &changes);
     if let Some(log) = log {
         if let Ok(copy) = log.try_clone() {
             installer.stdout(log).stderr(copy);
@@ -1438,6 +1486,17 @@ fn install_payload(
             let _ = std::fs::remove_file(previous);
         }
         return true;
+    }
+    // An installer that says it refused before it changed anything left the
+    // server running as it was. It is not restarted: one that lost a file it
+    // needs to start (its key, say) still serves, and would not come back.
+    // Anything else, also a file that cannot be read or an installer that
+    // writes none, is a server that may have changed.
+    if std::fs::read_to_string(&changes).is_ok_and(|said| said == "unchanged\n") {
+        for (_, previous) in &kept {
+            let _ = std::fs::remove_file(previous);
+        }
+        return false;
     }
     // The new build did not come up: back to the binaries that ran before,
     // each moved into place whole, and the server restarted on them.
@@ -1817,7 +1876,9 @@ mod tests {
         }
         // An update unpacks with the real tar and runs the payload's installer
         // with `bash`: the stand-in installer replaces the binaries, as the
-        // real one does, and fails while `install-fails` exists.
+        // real one does, and fails while `install-fails` exists; while
+        // `install-refuses` exists it stops before it changes anything, and
+        // while `install-silent` exists it does not say what it came to.
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         for (tool, script) in [
@@ -1829,9 +1890,11 @@ mod tests {
             (
                 "bash",
                 format!(
-                    "#!/bin/sh\necho \"bash $* in $(basename \"$PWD\")\" >> '{calls}'\necho new-server > '{bin}/paranoid-server'\necho new-helper > '{bin}/paranoid-helper'\n[ -e '{fails}' ] && exit 1\nexit 0\n",
+                    "#!/bin/sh\necho \"bash $* in $(basename \"$PWD\")\" >> '{calls}'\n[ -e '{silent}' ] || echo unchanged > \"$PARANOID_INSTALL_CHANGES\"\n[ -e '{refuses}' ] && exit 2\n[ -e '{silent}' ] || echo changed > \"$PARANOID_INSTALL_CHANGES\"\necho new-server > '{bin}/paranoid-server'\necho new-helper > '{bin}/paranoid-helper'\n[ -e '{fails}' ] && exit 1\nexit 0\n",
                     calls = dir.join("calls").display(),
                     bin = bin.display(),
+                    refuses = dir.join("install-refuses").display(),
+                    silent = dir.join("install-silent").display(),
                     fails = dir.join("install-fails").display()
                 ),
             ),
@@ -2802,6 +2865,49 @@ mod tests {
     }
 
     #[test]
+    fn an_update_the_installer_refuses_leaves_the_server_running() {
+        let stand = stand(&[]);
+        std::fs::write(stand.dir.join("install-refuses"), "").unwrap();
+        let result = update(&stand, '1');
+        assert_eq!(
+            (&result["command"], &result["state"]),
+            (&json!("update"), &json!("failed"))
+        );
+        // Nothing was changed, so nothing is put back and nothing restarts: a
+        // server that could not start again goes on serving.
+        assert_eq!(
+            calls(&stand),
+            ["bash ./install.sh --binary ./paranoid-server --ip 203.0.113.7 in run"]
+        );
+        assert_eq!(
+            binaries(&stand),
+            ("old-server".to_owned(), "old-helper".to_owned())
+        );
+        assert!(!stand
+            .config
+            .bin
+            .join("paranoid-server.before-update")
+            .exists());
+        assert!(!stand.config.state.join("update").exists());
+    }
+
+    #[test]
+    fn an_installer_that_does_not_say_it_changed_nothing_is_rolled_back() {
+        let stand = stand(&[]);
+        std::fs::write(stand.dir.join("install-fails"), "").unwrap();
+        std::fs::write(stand.dir.join("install-silent"), "").unwrap();
+        assert_eq!(update(&stand, '1')["state"], "failed");
+        assert_eq!(
+            binaries(&stand),
+            ("old-server".to_owned(), "old-helper".to_owned())
+        );
+        assert_eq!(
+            calls(&stand).last().map(String::as_str),
+            Some("systemctl restart paranoid-server.service")
+        );
+    }
+
+    #[test]
     fn an_update_does_not_run_beside_an_installation() {
         let stand = stand(&[]);
         std::fs::create_dir_all(&stand.config.install_state).unwrap();
@@ -2985,6 +3091,50 @@ mod tests {
         perform_update(&order, &path, &stand.config, now());
         assert_eq!(record_of(&stand.config.state)["state"], "failed");
         assert_eq!(calls(&stand), Vec::<String>::new());
+    }
+
+    /// On a server moved to another machine under its name (ADR-0057 point
+    /// 3) the installer takes the address the server listens on from the
+    /// configuration, not the realm's from `--ip`; a bind address that is not
+    /// the installer's form stops the update before anything runs.
+    #[test]
+    fn the_installer_is_given_the_address_the_server_listens_on() {
+        let moved = stand(&[]);
+        let etc = moved.dir.join("etc/paranoid");
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::write(
+            etc.join("identity.env"),
+            "PARANOID_KEY_REALM=https://203.0.113.7:38444\nPARANOID_BIND=198.51.100.4:38444\n",
+        )
+        .unwrap();
+        assert_eq!(
+            machine_address(&moved.config).as_deref(),
+            Some("198.51.100.4")
+        );
+        assert_eq!(update(&moved, '1')["state"], "done");
+        assert_eq!(
+            calls(&moved),
+            ["bash ./install.sh --binary ./paranoid-server in run"]
+        );
+        for bad in [
+            "198.51.100.4",
+            "198.51.100.4:443",
+            "server.example:38444",
+            "[2001:db8::7]:38444",
+        ] {
+            std::fs::write(
+                etc.join("identity.env"),
+                format!("PARANOID_KEY_REALM=https://203.0.113.7:38444\nPARANOID_BIND={bad}\n"),
+            )
+            .unwrap();
+            assert_eq!(machine_address(&moved.config), None, "{bad}");
+        }
+        let broken = stand(&[]);
+        let etc = broken.dir.join("etc/paranoid");
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::write(etc.join("identity.env"), "PARANOID_BIND=198.51.100.4:443\n").unwrap();
+        assert_eq!(update(&broken, '1')["state"], "failed");
+        assert_eq!(calls(&broken), Vec::<String>::new());
     }
 
     /// A helper's side of the socket that reads the whole request and

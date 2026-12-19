@@ -24,7 +24,11 @@ const EARLY_LIMIT: usize = 32;
 
 // Deliberately neither Debug nor Serialize: this owns an issuer secret.
 pub struct TurnConfig {
+    /// The address that credentials name: the realm's (ADR-0057 point 4).
     relay: Ipv4Addr,
+    /// Where the relay runs on this machine: the realm's address too, unless
+    /// the server moved to another machine under its name (ADR-0057 point 3).
+    machine: Ipv4Addr,
     key: hmac::Key,
 }
 
@@ -46,9 +50,29 @@ fn public_address(ip: Ipv4Addr) -> bool {
 }
 
 impl TurnConfig {
-    /// The relay's address.
-    pub(crate) fn relay(&self) -> Ipv4Addr {
-        self.relay
+    /// The relay's address on this machine: where it listens and sends from.
+    pub(crate) fn machine(&self) -> Ipv4Addr {
+        self.machine
+    }
+
+    /// The relay runs on this machine's address `raw`
+    /// (`PARANOID_TURN_MACHINE_IP`), not on the realm's; `None` keeps the
+    /// realm's. The same address rules as for the realm's address apply.
+    pub fn on_machine(mut self, raw: Option<&str>, local_mode: bool) -> Result<Self, &'static str> {
+        let Some(raw) = raw else { return Ok(self) };
+        let invalid = "invalid TURN configuration";
+        let machine: Ipv4Addr = raw.parse().map_err(|_| invalid)?;
+        if machine.to_string() != raw
+            || if local_mode {
+                !machine.is_loopback()
+            } else {
+                !public_address(machine)
+            }
+        {
+            return Err(invalid);
+        }
+        self.machine = machine;
+        Ok(self)
     }
 
     /// Explicit configuration; environment values are paths/IP only, never keys.
@@ -110,6 +134,7 @@ impl TurnConfig {
         // not hex-decoded bytes. Identity/media cryptography does not use SHA1.
         Ok(Self {
             relay,
+            machine: relay,
             key: hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &bytes),
         })
     }
@@ -275,6 +300,41 @@ impl Issuer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn config(relay: Ipv4Addr) -> TurnConfig {
+        TurnConfig {
+            relay,
+            machine: relay,
+            key: hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &[0; 64]),
+        }
+    }
+
+    /// ADR-0057 point 3: credentials name the realm's address; the relay
+    /// runs on the machine's, which is the realm's unless named.
+    #[test]
+    fn the_relay_runs_on_the_machine_and_credentials_name_the_realm() {
+        let realm = Ipv4Addr::new(192, 0, 2, 10);
+        let kept = config(realm).on_machine(None, false).unwrap();
+        assert_eq!((kept.relay, kept.machine()), (realm, realm));
+        let moved = config(realm).on_machine(Some("8.8.4.4"), false).unwrap();
+        assert_eq!(
+            (moved.relay, moved.machine()),
+            (realm, Ipv4Addr::new(8, 8, 4, 4))
+        );
+        let issuer = moved.issuer("https://192.0.2.10:38444/", 32).unwrap();
+        assert!(issuer
+            .urls
+            .iter()
+            .all(|url| url.starts_with("turn:192.0.2.10:")));
+        // The same address rules as for the realm's: public, or loopback in
+        // the loopback mode, and written as it reads.
+        for bad in ["10.0.0.1", "127.0.0.2", "8.8.4.04", "8.8.4", ""] {
+            assert!(config(realm).on_machine(Some(bad), false).is_err(), "{bad}");
+        }
+        let local = Ipv4Addr::new(127, 0, 0, 2);
+        assert!(config(local).on_machine(Some("127.0.0.3"), true).is_ok());
+        assert!(config(local).on_machine(Some("8.8.4.4"), true).is_err());
+    }
 
     #[test]
     fn quota_is_sliding_and_rejecting_does_not_extend_or_erase_live_windows() {

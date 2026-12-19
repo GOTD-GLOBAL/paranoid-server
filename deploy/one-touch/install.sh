@@ -78,22 +78,72 @@ if [ -n "$ADMIN_MODE" ]; then
 fi
 # <<< arguments
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 2; }
-if [ -z "$IP" ]; then
-  ROUTE=$(ip -4 route get 1.1.1.1)
-  IP=$(awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}' <<<"$ROUTE")
-fi
-[[ "$IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "cannot determine public IPv4; pass --ip" >&2; exit 2; }
-# Capture first: `cmd | grep -q` under pipefail fails with SIGPIPE when grep exits early.
-ADDRS=$(ip -4 -o addr show)
-grep -q " $IP/" <<<"$ADDRS" || { echo "$IP is not assigned to a local interface (NAT is unsupported)" >&2; exit 2; }
-case "$IP" in 10.*|127.*|169.254.*|172.1[6-9].*|172.2?.*|172.3[01].*|192.168.*|100.6[4-9].*|100.[7-9]?.*|100.1[01]?.*|100.12[0-7].*)
-  echo "$IP is not a public address" >&2; exit 2 ;; esac
-
+# Whoever started the run (the helper's update) may name a file that tells it whether the
+# run came to change the server: `unchanged` from here, `changed` from the line below
+# that replaces the binary. A starter that reads neither word takes the server for changed.
+[ -z "${PARANOID_INSTALL_CHANGES:-}" ] || echo unchanged > "$PARANOID_INSTALL_CHANGES"
 PORT=38444
 BASE=/var/lib/paranoid
 RUN="$BASE/paranoid-run"      # name must start with "paranoid-" (server guard)
 SOCK="$RUN/socket"
 ETC=/etc/paranoid
+# One run at a time reads the server's configuration and changes the server, whoever
+# started it (the app's installer job, the helper's update or an operator at a shell): an
+# installed server's lock is taken before its addresses are read and held to the end of
+# the run, so that no run writes back an older choice over another's. A first installation
+# has nothing to read; its configuration block takes the lock itself.
+IDENTITY_LOCKED=""
+if [ -d "$ETC" ]; then
+  exec 7>>"$ETC/identity.lock"
+  flock 7
+  IDENTITY_LOCKED=1
+fi
+# >>> addresses (crates/engine/tests/install.rs runs this block with a stand-in ip)
+# Two addresses (ADR-0057 point 3). The realm's, REALM_IP, is the server's name: phones
+# pin it with the key, the certificate names it and so does the voice relay's answer. The
+# machine's, IP, is where the server and the relay listen. They differ on a server moved
+# to another machine under its name. A server installed here before keeps the realm its
+# configuration names, whatever address this run is given: the name never changes. The
+# machine's address is --ip, else the one the configuration binds to, else the address
+# of the default route; it must be on a local interface, never only the realm's.
+REALM_IP="" KEPT_REALM="" KEPT_BIND=""
+IPV4='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}'
+# An installed server's configuration names its realm, or the run stops before anything
+# changes: a realm made up from this machine's address would rename the server.
+if [ -f "$ETC/identity.env" ]; then
+  KEPT_REALM=$(sed -n 's/^PARANOID_KEY_REALM=//p' "$ETC/identity.env" | tail -n 1)
+  KEPT_BIND=$(sed -n 's/^PARANOID_BIND=//p' "$ETC/identity.env" | tail -n 1)
+  # A bind address that is named must be one; only a configuration that names none
+  # leaves the choice to --ip or the default route.
+  if [ -z "$IP" ] && [ -z "$KEPT_BIND" ] && grep -q '^PARANOID_BIND=' "$ETC/identity.env"; then
+    echo "PARANOID_BIND in $ETC/identity.env is empty; pass --ip or fix it" >&2; exit 2
+  fi
+  [[ "$KEPT_REALM" =~ ^https://($IPV4):$PORT$ ]] \
+    || { echo "PARANOID_KEY_REALM in $ETC/identity.env is not https://<IPv4>:$PORT" >&2; exit 2; }
+  REALM_IP=${KEPT_REALM#https://}; REALM_IP=${REALM_IP%:$PORT}
+fi
+if [ -z "$IP" ] && [ -n "$KEPT_BIND" ]; then
+  [[ "$KEPT_BIND" =~ ^($IPV4):$PORT$ ]] \
+    || { echo "PARANOID_BIND in $ETC/identity.env is not <IPv4>:$PORT; pass --ip" >&2; exit 2; }
+  IP=${KEPT_BIND%:$PORT}
+fi
+if [ -z "$IP" ]; then
+  ROUTE=$(ip -4 route get 1.1.1.1)
+  IP=$(awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}' <<<"$ROUTE")
+fi
+[[ "$IP" =~ ^$IPV4$ ]] || { echo "cannot determine public IPv4; pass --ip" >&2; exit 2; }
+REALM_IP=${REALM_IP:-$IP}
+# Capture first: `cmd | grep -q` under pipefail fails with SIGPIPE when grep exits early.
+ADDRS=$(ip -4 -o addr show)
+grep -q " $IP/" <<<"$ADDRS" || { echo "$IP is not assigned to a local interface (NAT is unsupported)" >&2; exit 2; }
+# The addresses the server takes for the voice relay's (public_address in
+# server/src/voice_turn.rs): the run stops here, not the server after it.
+for address in "$IP" "$REALM_IP"; do
+  case "$address" in 0.*|10.*|127.*|169.254.*|172.1[6-9].*|172.2?.*|172.3[01].*|192.168.*|100.6[4-9].*|100.[7-9]?.*|100.1[01]?.*|100.12[0-7].*|\
+      22[4-9].*|23[0-9].*|24[0-9].*|25[0-5].*|192.0.0.*|192.0.2.*|192.88.99.*|198.1[89].*|198.51.100.*|203.0.113.*)
+    echo "$address is not a public address" >&2; exit 2 ;; esac
+done
+# <<< addresses
 OPT=/opt/paranoid
 PGETC=/etc/postgresql
 # A trial (#439), named now or kept in the configuration from an earlier run, needs a
@@ -118,6 +168,19 @@ if [ -n "$TRIAL" ] || grep -q '^PARANOID_TRIAL_UNTIL=' "$ETC/identity.env" 2>/de
   if [ "${TRIAL:-${KEPT_END:-}}" = off ]; then NEEDED=25; fi
   [[ "$TRIAL_RELEASE" =~ ^[0-9]{1,9}$ ]] && [ "$TRIAL_RELEASE" -ge "$NEEDED" ] \
     || { echo "a trial server needs server release $NEEDED or later" >&2; exit 2; }
+fi
+# A machine whose address is not the realm's needs a server that tells the two apart
+# (release 38 or later): an older one would hold its voice relay's port on the realm's.
+if [ "$IP" != "$REALM_IP" ]; then
+  MOVE_CHECK="$BINARY"
+  if [ ! -x "$BINARY" ]; then
+    MOVE_CHECK=$(mktemp -p "$(dirname "$BINARY")" .paranoid-server-check.XXXXXX)
+    cp "$BINARY" "$MOVE_CHECK"; chmod 0700 "$MOVE_CHECK"
+  fi
+  MOVE_RELEASE=$("$MOVE_CHECK" release 2>/dev/null || true)
+  if [ "$MOVE_CHECK" != "$BINARY" ]; then rm -f "$MOVE_CHECK"; fi
+  [[ "$MOVE_RELEASE" =~ ^[0-9]{1,9}$ ]] && [ "$MOVE_RELEASE" -ge 38 ] \
+    || { echo "a server on a machine whose address is not its realm's needs server release 38 or later" >&2; exit 2; }
 fi
 SSHD=$(sshd -T 2>/dev/null || true); SSH_PORT=$(awk '/^port /{print $2; exit}' <<<"$SSHD"); SSH_PORT=${SSH_PORT:-22}
 log(){ printf '[paranoid] %s\n' "$*" >&2; }
@@ -200,6 +263,35 @@ done
 [ -s "$PENDING" ] || rm -f "$PENDING"
 [ -z "$STUCK" ] || { log "cannot switch off the distribution's service of:$STUCK; run the installer again"; exit 1; }
 # <<< package setup
+# >>> kept key (crates/engine/tests/install.rs runs this block with a real openssl)
+# The server keeps its key. An installed server whose configuration names no pin, whose key
+# or certificate is missing, whose key is not its certificate's, whose certificate is
+# not the key the pin names (a move that brought the configuration without the keys) or
+# does not name the realm's address
+# stops here, before the server or its configuration changes: a new key would answer
+# under the server's name and every phone would refuse it. After the packages, which
+# bring openssl to a new machine.
+if [ -n "$KEPT_REALM" ]; then
+  KEPT_PIN=$(sed -n 's/^PARANOID_KEY_PIN=//p' "$ETC/identity.env" | tail -n 1)
+  [[ "$KEPT_PIN" =~ ^[0-9a-f]{64}$ ]] \
+    || { log "PARANOID_KEY_PIN in $ETC/identity.env is not a pin"; exit 2; }
+  { [ -f "$ETC/tls/server.key" ] && [ -f "$ETC/tls/server.crt" ]; } \
+    || { log "$ETC/tls/server.key or server.crt is missing: the server's key moves with it"; exit 2; }
+  CERT_PIN=$(openssl x509 -in "$ETC/tls/server.crt" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum | cut -d' ' -f1) \
+    || CERT_PIN=""
+  KEY_PIN=$(openssl pkey -in "$ETC/tls/server.key" -pubout -outform DER | sha256sum | cut -d' ' -f1) \
+    || KEY_PIN=""
+  [ "$CERT_PIN" = "$KEPT_PIN" ] && [ "$KEY_PIN" = "$KEPT_PIN" ] \
+    || { log "$ETC/tls/server.key and server.crt are not the key PARANOID_KEY_PIN names"; exit 2; }
+  # The certificate names the realm's address, as the one made here does: one issued for
+  # this machine's address would pass every check until phones, and this run's health
+  # check, refuse it under the server's name, with the server already changed.
+  KEPT_IP=${KEPT_REALM#https://}; KEPT_IP=${KEPT_IP%:*}
+  NAMED=$(openssl x509 -in "$ETC/tls/server.crt" -noout -checkip "$KEPT_IP" 2>/dev/null) || NAMED=""
+  [[ "$NAMED" == *"does match certificate"* ]] \
+    || { log "$ETC/tls/server.crt does not name the realm's address $KEPT_IP"; exit 2; }
+fi
+# <<< kept key
 PGBINS=$(ls -d /usr/lib/postgresql/*/bin); PGBIN=$(sort -V <<<"$PGBINS" | tail -n 1)
 
 log "users and directories"
@@ -209,6 +301,10 @@ install -d -m 0700 -o paranoid -g paranoid "$BASE" "$RUN" "$SOCK"
 install -d -m 0750 -o root -g paranoid "$ETC"
 install -d -m 0755 /opt/paranoid /opt/paranoid/bin
 
+# From here the run changes the server: the file named by whoever started it (the helper's
+# update) says so from this line on. A run refused above left the running server as it
+# was, and nothing has to be put back or restarted.
+[ -z "${PARANOID_INSTALL_CHANGES:-}" ] || echo changed > "$PARANOID_INSTALL_CHANGES"
 log "server binary"
 install -m 0755 -o root -g root "$BINARY" /opt/paranoid/bin/paranoid-server.new
 mv -f /opt/paranoid/bin/paranoid-server.new /opt/paranoid/bin/paranoid-server
@@ -222,11 +318,14 @@ log "TLS identity (kept across runs; the app pins its public key)"
 if [ ! -f "$ETC/tls/server.key" ]; then
   install -d -m 0750 -o root -g paranoid "$ETC/tls"
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -sha256 -days 825 \
-    -subj "/CN=ParanoID server" -addext "subjectAltName=IP:$IP" -addext "basicConstraints=critical,CA:FALSE" \
+    -subj "/CN=ParanoID server" -addext "subjectAltName=IP:$REALM_IP" -addext "basicConstraints=critical,CA:FALSE" \
     -addext "keyUsage=critical,digitalSignature" -addext "extendedKeyUsage=serverAuth" \
     -keyout "$ETC/tls/server.key" -out "$ETC/tls/server.crt" >/dev/null 2>&1
-  chown root:paranoid "$ETC/tls/server.key" "$ETC/tls/server.crt"; chmod 0640 "$ETC/tls/server.key" "$ETC/tls/server.crt"
 fi
+# Kept files get the same owner and modes as new ones: a key and certificate brought from
+# another machine may carry its owners or root's alone, which the server cannot read.
+chown root:paranoid "$ETC/tls" "$ETC/tls/server.key" "$ETC/tls/server.crt"
+chmod 0750 "$ETC/tls"; chmod 0640 "$ETC/tls/server.key" "$ETC/tls/server.crt"
 # >>> certificate (crates/engine/tests/install.rs runs this block with a real openssl)
 # The certificate lasts 825 days and the apps check its dates, so it is renewed before it
 # ends: a new certificate for the same key, which is what the apps pin, so nobody has to do
@@ -236,8 +335,8 @@ RENEW="$OPT/bin/renew-certificate"
 cat > "$RENEW.new" <<'EOF'
 #!/bin/sh
 # Renew the ParanoID server certificate when it has less than 60 days left: the same key,
-# the same name and address, 825 days more. Written by install.sh.
-#   renew-certificate ETC IP [restart]
+# the same name and the realm's address, also on a machine with another one, 825 days more. Written by install.sh.
+#   renew-certificate ETC REALM-IP [restart]
 # With `restart` the server is restarted to load a renewed certificate. Until a restart
 # has succeeded it is owed: the mark below stays, and the next run with `restart` pays it,
 # whether the restart failed or the run that renewed (the installer's) never came to it.
@@ -269,10 +368,11 @@ fi
 EOF
 chmod 0755 "$RENEW.new"
 mv -f "$RENEW.new" "$RENEW"
-"$RENEW" "$ETC" "$IP"
+# The realm's address: the certificate names the server, not the machine it runs on.
+"$RENEW" "$ETC" "$REALM_IP"
 # <<< certificate
 PIN=$(openssl x509 -in "$ETC/tls/server.crt" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum | cut -d' ' -f1)
-REALM="https://$IP:$PORT"
+REALM="https://$REALM_IP:$PORT"
 
 log "TURN secret (kept across runs)"
 if [ ! -f "$ETC/turn.secret" ]; then
@@ -318,6 +418,25 @@ if [ "$(runuser -u paranoid -- "$PGBIN/psql" -h "$SOCK" -d postgres -Atqc "SELEC
   runuser -u paranoid -- "$PGBIN/createdb" -h "$SOCK" paranoid
 fi
 
+# A server on a machine whose address is not its realm's, or whose configuration listened
+# on another address (also one moved back to its realm's), was moved here: its database
+# comes with it, holding the same realm and pin. Without it the run stops before the
+# configuration or a schema is written, rather than start an empty server under the name.
+if [ "$IP" != "$REALM_IP" ] || { [ -n "$KEPT_BIND" ] && [ "$KEPT_BIND" != "$IP:$PORT" ]; }; then
+  # A failed question is told apart from an answer: a database that cannot be read here
+  # is not one that is missing.
+  held() { runuser -u paranoid -- "$PGBIN/psql" -h "$SOCK" -d paranoid -v ON_ERROR_STOP=1 -Atqc "$1"; }
+  HELD_TABLE=$(held "SELECT to_regclass('public.ss_meta') IS NOT NULL") \
+    || { log "cannot read the database of the server $REALM; its configuration and schema were not written"; exit 1; }
+  [ "$HELD_TABLE" = t ] \
+    || { log "the database of the server $REALM is not here: restore it before this run"; exit 2; }
+  HELD_NAME=$(held "SELECT realm || ' ' || pin FROM ss_meta WHERE id=1") \
+    || { log "cannot read the server's name in its database; its configuration and schema were not written"; exit 1; }
+  [ -n "$HELD_NAME" ] \
+    || { log "the database here holds no server: restore the database of $REALM before this run"; exit 2; }
+  [ "$HELD_NAME" = "$REALM $PIN" ] \
+    || { log "the database here is another server's, not $REALM with this key"; exit 2; }
+fi
 # >>> configuration (crates/engine/tests/install.rs runs this block)
 # The administrator of a closed server (ADR-0018). --admin names one, also in place of
 # another. --admin-if-none names one only for a server that has none, so an update from
@@ -327,8 +446,10 @@ fi
 # One run at a time reads the administrator and replaces the file, whoever started it
 # (the app's installer job or an operator at a shell): otherwise an update that read the
 # old administrator could write it back over a handover that finished meanwhile.
-exec 7>>"$ETC/identity.lock"
-flock 7
+if [ -z "${IDENTITY_LOCKED:-}" ]; then
+  exec 7>>"$ETC/identity.lock"
+  flock 7
+fi
 KEPT="" KEPT_KEY="" ADMIN_KEY="${ADMIN_KEY:-}"
 # The administrator this run names, before the server's own is read.
 NAMED="$ADMIN"
@@ -338,12 +459,16 @@ PUSH_RELAY=""
 KEPT_TRIAL=""
 # The operator's limit for profile photos (ADR-0034), 0 for none, survives too.
 AVATAR_MB=""
+# So does the operator's word that logins leave the registry service out (ADR-0053).
+REGISTRY_SERVICE=""
 if [ -f "$ETC/identity.env" ]; then
   KEPT=$(sed -n 's/^PARANOID_ADMIN_OWNER=//p' "$ETC/identity.env" | head -n 1)
   PUSH_RELAY=$(sed -n 's/^PARANOID_PUSH_RELAY=//p' "$ETC/identity.env" | tail -n 1)
   KEPT_KEY=$(sed -n 's/^PARANOID_ADMIN_KEY=//p' "$ETC/identity.env" | head -n 1)
   KEPT_TRIAL=$(sed -n 's/^PARANOID_TRIAL_UNTIL=//p' "$ETC/identity.env" | tail -n 1)
   AVATAR_MB=$(sed -n 's/^PARANOID_AVATAR_SERVER_MB=\([0-9]\{1,8\}\)$/\1/p' "$ETC/identity.env" | tail -n 1)
+  # As systemd reads the line: `off` plain or in matching quotes, blanks around it.
+  REGISTRY_SERVICE=$(sed -nE "s/^[[:space:]]*PARANOID_REGISTRY_SERVICE=[[:space:]]*(off|\"off\"|'off')[[:space:]]*$/off/p" "$ETC/identity.env" | tail -n 1)
 fi
 TRIAL="${TRIAL:-$KEPT_TRIAL}"
 case "$ADMIN_MODE" in
@@ -375,8 +500,11 @@ PARANOID_REVIEWED_IDENTITY_V3_IP=$IP
 PARANOID_TLS_CERT=$ETC/tls/server.crt
 PARANOID_TLS_KEY=$ETC/tls/server.key
 PARANOID_TURN_SECRET_FILE=$ETC/turn.secret
-PARANOID_TURN_RELAY_IP=$IP
+PARANOID_TURN_RELAY_IP=$REALM_IP
 EOF
+# On a machine whose address is not the realm's, the voice relay runs on the machine's
+# and its credentials still name the realm's (ADR-0057 points 3 and 4).
+if [ "$IP" != "$REALM_IP" ]; then echo "PARANOID_TURN_MACHINE_IP=$IP"; fi
 # A closed server is no registrar: a registrar key left by an earlier
 # installation stays on the disk unused.
 if [ -n "$ADMIN" ]; then
@@ -387,6 +515,7 @@ fi
 if [ -n "$PUSH_RELAY" ]; then echo "PARANOID_PUSH_RELAY=$PUSH_RELAY"; fi
 if [ -n "$TRIAL" ]; then echo "PARANOID_TRIAL_UNTIL=$TRIAL"; fi
 if [ -n "$AVATAR_MB" ]; then echo "PARANOID_AVATAR_SERVER_MB=$AVATAR_MB"; fi
+if [ -n "$REGISTRY_SERVICE" ]; then echo "PARANOID_REGISTRY_SERVICE=$REGISTRY_SERVICE"; fi
 # With an administration key the server hands the administrator's signed commands to
 # the root helper below; without one it has no helper.
 if [ -n "$ADMIN" ] && [ -n "$ADMIN_KEY" ]; then
@@ -396,8 +525,10 @@ fi
 } > "$ETC/identity.env.new"
 chown root:paranoid "$ETC/identity.env.new"; chmod 0640 "$ETC/identity.env.new"
 mv -f "$ETC/identity.env.new" "$ETC/identity.env"
-flock -u 7
-exec 7>&-
+if [ -z "${IDENTITY_LOCKED:-}" ]; then
+  flock -u 7
+  exec 7>&-
+fi
 # <<< configuration
 
 INITIALIZED=$(runuser -u paranoid -- "$PGBIN/psql" -h "$SOCK" -d paranoid -Atqc "SELECT to_regclass('public.id_meta') IS NOT NULL")
@@ -675,7 +806,7 @@ cat > /etc/systemd/system/paranoid-certificate.service <<EOF
 Description=ParanoID server certificate renewal
 [Service]
 Type=oneshot
-ExecStart=$RENEW $ETC $IP restart
+ExecStart=$RENEW $ETC $REALM_IP restart
 EOF
 cat > /etc/systemd/system/paranoid-certificate.timer <<EOF
 [Unit]
@@ -722,11 +853,14 @@ ufw delete allow 40000:40015/udp >/dev/null 2>&1 || true   # earlier, narrower r
 ufw --force enable >/dev/null
 
 log "health check"
+# This machine's server, under the realm's name: the realm's address may be another
+# machine's.
+HERE=(--connect-to "$REALM_IP:$PORT:$IP:$PORT")
 for _ in $(seq 1 60); do
-  if curl -fsS --max-time 3 --cacert "$ETC/tls/server.crt" "$REALM/health" >/dev/null 2>&1; then break; fi
+  if curl -fsS --max-time 3 "${HERE[@]}" --cacert "$ETC/tls/server.crt" "$REALM/health" >/dev/null 2>&1; then break; fi
   sleep 1
 done
-curl -fsS --max-time 5 --cacert "$ETC/tls/server.crt" "$REALM/health" >/dev/null || { log "server did not become healthy"; systemctl --no-pager status paranoid-server.service | tail -5 >&2; exit 1; }
+curl -fsS --max-time 5 "${HERE[@]}" --cacert "$ETC/tls/server.crt" "$REALM/health" >/dev/null || { log "server did not become healthy"; systemctl --no-pager status paranoid-server.service | tail -5 >&2; exit 1; }
 # coturn silently falls back to defaults (port 3478, all interfaces) if it cannot read
 # its config, so check the actual listener rather than the unit state.
 for _ in $(seq 1 30); do
