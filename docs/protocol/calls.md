@@ -23,7 +23,7 @@ The `body` has exactly these 15 fields, and a `move`, `joined` or `stay` those o
 | `sdp` | full SDP for `offer`/`answer`/`reoffer`/`reanswer`, empty otherwise |
 | `fingerprint`, `ice_ufrag`, `ice_pwd` | DTLS SHA-256 fingerprint and ICE credentials copied from the SDP |
 | `offer_digest` | SHA-256 of the offer SDP, carried by every control after the offer; a `reanswer` carries the SHA-256 of the `reoffer` it answers |
-| `video` | camera support (`knock` to `answer`, `reoffer`, `reanswer`) or current camera state (`media`) |
+| `video` | of the caller's `knock` and `offer`: the person placed a video call (ADR-0056 point 7; a caller of an earlier build says `true` of every call); camera support (`ready`, `answer`, `reoffer`, `reanswer`) or current camera state (`media`) |
 | `reason` | for `end`: `hangup`, `reject`, `cancel`, `busy`, `timeout`, `failed`, `unavailable`, after the offer also `moved` |
 
 ## Call flow
@@ -41,9 +41,7 @@ sequenceDiagram
   A->>B: end (reason)
 ```
 
-The phone rings only after a valid `knock`; the microphone and camera start
-only after an explicit user action. A `media` message only reports the peer's
-camera state; it never grants media access.
+The phone rings only after a valid `knock`; the microphone and camera start only after an explicit user action. The engine's view says whether a call was placed as a video call (`video_call`, from the caller's offer); answering one never turns the callee's camera on. A `media` message only reports the peer's camera state; it never grants media access.
 
 ## Call rules
 
