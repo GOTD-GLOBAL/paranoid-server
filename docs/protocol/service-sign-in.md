@@ -88,7 +88,9 @@ app, since a browser keeps a link of the page's own origin, which the app
 cannot claim: on an iPhone `paranoid://service/in?link=<the link>`, on
 Android `intent://service/in?link=<the link>#Intent;scheme=paranoid;package=global.paranoid.messenger;end`,
 which names the app's package so that no other handler of the scheme gets
-it; the link is percent-encoded as a form value. The link holds
+it; the link is percent-encoded as a form value. The link's own page, which a phone's
+camera opens in the browser when it reads the QR code, has the same two
+buttons for that link. The link holds
 no secret: what lets the browser that showed it take the session stays in
 that browser.
 
@@ -233,7 +235,9 @@ Each owner holds at most one consent, in the one place the owner keeps it.
   empty code when its page is longer than the phone reads or breaks off).
 - The consent ends, also for a statement on its way, through
   `service_cancel_sign_in()` (the app leaves the question or the phone
-  locks), another link (of a service or of the website), the end of the
+  locks; it returns at once, from any thread: it moves the epoch and
+  clears the consent only if its lock is free, since a consent of a past
+  epoch signs nothing), another link (of a service or of the website), the end of the
   60 seconds, and every change of what a sign-in signs as: the owner's
   keys, nickname, record generation, pending request for new words,
   confirmation or move, a server's engine that learns the nickname moved
@@ -246,8 +250,12 @@ Each owner holds at most one consent, in the one place the owner keeps it.
   ends only a consent given before that; a question answered after it
   stands. A save of the owner's state is announced so only while the
   consent of the last question may last. Up to
-  the signature, which is made under that lock, a withdrawal or the end of
-  the 60 seconds means nothing is signed. After it the statement is the
+  the last check of the epoch before the signature, both made under that
+  lock, a withdrawal or the end of the 60 seconds means nothing is signed;
+  `service_cancel_sign_in()`, which does not wait for that lock, may
+  return while a confirmation that passed that check signs, and that
+  statement is then never posted, since the epoch is read again before it
+  leaves. After it the statement is the
   answer the person gave: the engine drops the request before each next
   step it would take (epoch and clock read again, also after the phone
   woke) and confirmation ends with `sign_in_not_confirmed` or
