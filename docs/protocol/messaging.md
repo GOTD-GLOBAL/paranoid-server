@@ -366,8 +366,8 @@ a key already waits in the outbox, the outbox is full or the snapshot is
 within 8 KiB of its growth limit: it then stays owed, and goes with the
 next own message, when the block is lifted, when the contact's key comes,
 or when the server takes any envelope of that contact. `signals_v1 {on: false}` takes a queued key back out of the outbox
-and leaves it owed. A contact that does not know this phone yet refuses a
-call and the key behind it (`unknown_call_peer`, `unknown_signal_peer`), so
+and leaves it owed. A contact that does not know this phone yet takes a call's `knock` on a hidden channel, which its own answer to the knock makes a conversation (ADR-0060) and refuses any other call control (`unknown_call_peer`); a phone of an earlier build
+refuses the call and the key behind it (`unknown_call_peer`, `unknown_signal_peer`), so
 a key that went before the person's first text or attachment to the
 contact (with calls or reactions) is owed again, the same key, with that
 first one while no key of the contact came: queued after it, or once a copy

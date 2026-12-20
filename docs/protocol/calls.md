@@ -41,7 +41,7 @@ sequenceDiagram
   A->>B: end (reason)
 ```
 
-The phone rings only after a valid `knock`; the microphone and camera start only after an explicit user action. The engine's view says whether a call was placed as a video call (`video_call`, from the caller's offer); answering one never turns the callee's camera on. A `media` message only reports the peer's camera state; it never grants media access.
+The phone rings only after a valid `knock`, also one from an account it had no channel with, which becomes a conversation when the phone answers the knock (one past its time by the clock below is answered nothing, and its channel stays hidden) (ADR-0060); the microphone and camera start only after an explicit user action. The engine's view says whether a call was placed as a video call (`video_call`, from the caller's offer); answering one never turns the callee's camera on. A `media` message only reports the peer's camera state; it never grants media access.
 
 ## Call rules
 
