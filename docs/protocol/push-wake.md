@@ -150,7 +150,9 @@ then gets no new readiness. Once its offer rang, the call's view names the
 announcement (`announced_serial`), and those three actions with that serial
 are the ringing call's. `announced_withdraw` lets the announced call lapse
 with no word to the caller (CallKit refused to show it), and its offer then
-rings as any offer. The hint is weighed, the blocks are read and its call
+rings as any offer. `announced_lapse` says why the announced call of a given
+`serial` lapsed, while it is the last one that did, in a few fixed words with nothing of a person or a call in them,
+for an app's debug log. The hint is weighed, the blocks are read and its call
 is announced in one step under the calls' lock. `Servers::weigh_call_hint`
 returns within 1.5 seconds (`CALL_HINT_BOUND`): the work runs aside, and
 when it is not done by then the answer is `Unopened`, a hint not yet
