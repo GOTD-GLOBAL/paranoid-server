@@ -684,7 +684,9 @@ pub async fn app_with_trial(
         health["call_hint"] = crate::push_relay::CALL_HINT.into();
     }
     if turn_early {
-        health["turn_early"] = 1.into();
+        // 2: an early grant leaves two of the phone's four of the minute
+        // free (`voice_turn`).
+        health["turn_early"] = 2.into();
     }
     // The trial's end is added by the route itself: it changes while the
     // server runs (`self_service_http::routes`).

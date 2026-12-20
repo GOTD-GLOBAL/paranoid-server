@@ -668,7 +668,7 @@ async fn turn_early_grants_take_their_own_share() {
         .json()
         .await
         .unwrap();
-    assert_eq!(health["turn_early"], 1);
+    assert_eq!(health["turn_early"], 2);
     const EARLY: &str = "/v2/voice/turn?early=1";
     let i = seed_registered(&db).await;
     let s = session(&http, &url, &i).await;

@@ -21,6 +21,9 @@ const TTL: u64 = 1200;
 /// Early credentials, for phones that ring (ADR-0056 point 8), take at most
 /// a quarter of what the server gives in a minute, and never more than this.
 const EARLY_LIMIT: usize = 32;
+/// The grants of a phone's minute that stay free after an early one: its
+/// answer and an ICE restart need them.
+const EARLY_KEEPS: usize = 2;
 
 // Deliberately neither Debug nor Serialize: this owns an issuer secret.
 pub struct TurnConfig {
@@ -225,6 +228,8 @@ impl Budget {
     /// given only while four times the early grants of the window, this one
     /// counted, are no more than the limit, and they are no more than
     /// `EARLY_LIMIT`: rings never take the rest from answers and restarts.
+    /// Nor from the phone's own: after an early grant `EARLY_KEEPS` of its
+    /// `BINDING_LIMIT` are still free.
     fn allow(&mut self, account: &str, device: &str, early: bool, now: Instant) -> bool {
         self.prune(now);
         while self
@@ -247,7 +252,7 @@ impl Budget {
         }
         let binding = (account.to_owned(), device.to_owned());
         let live = self.bindings.get(&binding).copied().unwrap_or(0);
-        if live >= BINDING_LIMIT {
+        if live >= BINDING_LIMIT || (early && live + 1 + EARLY_KEEPS > BINDING_LIMIT) {
             return false;
         }
         self.bindings.insert(binding.clone(), live + 1);
@@ -435,13 +440,20 @@ mod tests {
         }
         assert!(!budget.allow("32", "d", true, t));
         assert!(budget.allow("32", "d", false, t));
-        // An early grant counts against its phone's four.
+        // An early grant counts against its phone's four, and is given
+        // only while two of them stay free after it.
         let mut budget = Budget::new(1920);
-        for n in 0..4 {
-            assert!(budget.allow("a", "d", n % 2 == 0, t), "{n}");
-        }
-        assert!(!budget.allow("a", "d", false, t));
+        assert!(budget.allow("a", "d", true, t));
+        assert!(budget.allow("a", "d", true, t));
         assert!(!budget.allow("a", "d", true, t));
         assert_eq!(budget.early.len(), 2);
+        assert!(budget.allow("a", "d", false, t));
+        assert!(budget.allow("a", "d", false, t));
+        assert!(!budget.allow("a", "d", false, t));
+        // Grants of any kind count: after two answers no ring is early.
+        assert!(budget.allow("b", "d", false, t));
+        assert!(budget.allow("b", "d", true, t));
+        assert!(!budget.allow("b", "d", true, t));
+        assert!(budget.allow("b", "d", true, t + WINDOW));
     }
 }
