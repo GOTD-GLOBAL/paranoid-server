@@ -150,10 +150,8 @@ machine without I/O (`crates/engine/src/calls.rs`).
   ends nothing either, also while an earlier refusal by the messaging
   server is still on record: such an error is returned to the application
   as it is.
-- A control received over a connection that has since been stopped or
-  replaced is not applied. What a control or a user action sets off (the
-  TURN request and its one repeat) belongs to the connection that accepted
-  it, also when the connection changes while the screen is being told.
+- A control received over a connection that has since been stopped or replaced is not applied in that connection's name. The server delivers a stored message once, so the engine keeps it (the last eight, for 45 seconds at most; none of a contact blocked meanwhile, until the block is lifted, and none while the server refuses the phone) and applies it once the connection that replaced it has heard from the server: a control it received, or a page of its inbox read. Until then it counts as a call that awaits its offer. The knock of an announced call taken that way is its knock all the same.
+  What a control or a user action sets off (the TURN request and its one repeat) belongs to the connection that accepted it, also when the connection changes while the screen is being told.
 - A short loss of the connection to the server does not end a call. While
   the connection is down a phone places no call, answers none and sends no
   heartbeat; every other control, the final `end` included, waits in the
