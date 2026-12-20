@@ -9,7 +9,7 @@ Code: `crates/key-protocol/src/service_sign_in.rs`,
 The key library builds, checks and signs these messages; the engine asks
 the person and posts the statement ([in the engine](#in-the-engine)); the
 sign-in service issues the challenges and checks
-the statements. The Android app asks the question (Android).
+the statements. The Android and iOS apps ask the question (Android, iOS).
 
 ## Which key signs
 
