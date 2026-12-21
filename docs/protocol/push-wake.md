@@ -136,9 +136,14 @@ weighs it or takes the knock, so it holds across a restart); the call is not
 known to the engine (its knock answered, refused or `busy`, rung, ended,
 declined, hinted before); and the app's one call is free, of calls and of
 another announced call. A hint that counts makes its call *announced*: it
-holds the one call against other hints only, and any call that takes the one
-call takes it from the announced call, whose own knock and offer are then
-answered `busy`. Only a knock whose whole `caller_nonce` has the hint's
+holds the one call against other hints and against calls of anyone else
+(ADR-0062):
+their knock, or their offer when the knock was answered before, is answered
+`busy` (on the announced call's own server at most eight knocks of new
+calls for each announced call, later ones get no answer; a call taken over
+before is answered `busy` as ever), and a group call does not ring. A call the person places, starts or
+joins takes the one call from the announced call, whose own knock and offer
+are then answered `busy`. Only a knock whose whole `caller_nonce` has the hint's
 digest is its knock. Each announcement has a `serial` of its own, and an
 action names it with the call ID. «Answer» and the microphone switch given
 meanwhile (`announced_answer`, `announced_mute`) go with its offer, which
@@ -157,7 +162,10 @@ is announced in one step under the calls' lock. `Servers::weigh_call_hint`
 returns within 1.5 seconds (`CALL_HINT_BOUND`): the work runs aside, and
 when it is not done by then the answer is `Unopened`, a hint not yet
 weighed is not taken (it counts when its push comes again), and a call
-announced later is taken back before any listener hears of it. While the
+weighed later is not announced: the bound is checked in the same step of
+the one call that announces it, so no other caller was answered `busy` for
+it (its number may be kept already, and its push again then counts no
+more). While the
 list does not run, the blocks of linked conversations are carried to their
 people first, as a start does; what
 cannot be read (a block, a store) gives `Unopened`, the push handled as one
