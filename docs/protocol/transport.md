@@ -198,8 +198,8 @@ Typing, online and last seen between two contacts go through
 
 An attachment (ADR-0019)
 is an object of encrypted chunks that the server stores for one recipient.
-The server knows its ID, sender, recipient and padded size `size`, nothing
-else. A chunk holds `min(1 MiB, size - index * 1 MiB)` bytes of plaintext plus
+The server knows its ID, sender, recipient, padded size `size` and its fact,
+nothing else. A chunk holds `min(1 MiB, size - index * 1 MiB)` bytes of plaintext plus
 the 16-byte tag; an object has `ceil(size / 1 MiB)` chunks, at most 1024.
 An object whose `size` is above 104857600 (the padded size of a file of
 100 MiB; a larger file pads to at least 109051904) is *large* (ADR-0050).
@@ -213,7 +213,7 @@ without leading zeros.
 | `capable` | any member | none | The caller's app takes attachments; recorded for the account until it is deleted; `{capable: true}` |
 | `albums_capable` | any member | none | The caller's app reads albums (ADR-0042); recorded for the account, so for its current phone; deleted with the account, and for an account no longer active (a replaced phone, a banned member) no longer used at once and deleted at the server's next cleanup (at start and hourly); `{albums_capable: true}` |
 | `large_capable` | any member | none | The caller's app reads large objects (ADR-0050); recorded, kept and deleted as `albums_capable`; `{large_capable: true}` |
-| `create` | sender | `id`, `recipient` (an account), `size` (a multiple of 4096 from 4096 to 1073741824: a padded size), `large` (`true`, present exactly when `size` is large; `400` otherwise) | Reserves the object; `{id, chunks, completed, albums}`, where `albums` says whether the recipient's app had sent `albums_capable` when the object was reserved. An exact retry answers the same, `albums` as stored with the reservation; different fields are `409 idempotency_conflict`. A recipient that can no longer read is `409 recipient_retired` or `recipient_removed`; one whose app never sent `capable` is `409 recipient_unsupported`, and a large object for one whose current phone's app never sent `large_capable` is `409 recipient_large_unsupported`, both before any quota is used |
+| `create` | sender | `id`, `recipient` (an account), `size` (a multiple of 4096 from 4096 to 1073741824: a padded size), `large` (`true`, present exactly when `size` is large; `400` otherwise), optional `fact` (`"transient"`, ADR-0065; any other value and `null` are `400`) | Reserves the object, with its fact; `{id, chunks, completed, albums}`, where `albums` says whether the recipient's app had sent `albums_capable` when the object was reserved. An exact retry answers the same, `albums` as stored with the reservation; different fields, a `fact` added or left out included, are `409 idempotency_conflict`. A recipient that can no longer read is `409 recipient_retired` or `recipient_removed`; one whose app never sent `capable` is `409 recipient_unsupported`, and a large object for one whose current phone's app never sent `large_capable` is `409 recipient_large_unsupported`, both before any quota is used |
 | `complete` | sender | `id` | Every chunk is stored: the recipient may read from now on; `{id, completed: true}`, `409 attachment_incomplete` otherwise |
 | `received` | recipient | `id`, optional `sender` (an account) | The recipient needs the object no more: it has the file, or deleted the message without downloading it ([messaging](messaging.md)); for the latter the engine names the message's author as `sender`, and an object of another sender is `404` as for a stranger. The object is deleted; `{id, deleted: true}`, also when it is already gone. It proves no delivery: the end-to-end receipt does |
 | `cancel` | sender | `id` | The sender gives the object up: deleted as above |
@@ -226,9 +226,8 @@ object that does not exist, gets `404 attachment_unknown`. A chunk request
 is signed like every session request; its body digest is the SHA-256 of the
 raw chunk bytes.
 
-The server knows the object ID, uploader, recipient, padded size and the
-times of upload, download and acknowledgement; nothing about the file
-itself.
+The server knows the object ID, uploader, recipient, padded size, its fact and the times of upload, download and acknowledgement; nothing about the file itself. ADR-0065 has the phone reserve every object to ParanoID Team with `transient` where the server announces it, whatever the file is, so the fact tells nothing about the file; no engine sends it yet.
+A `transient` object is never kept beyond delivery: it goes when it is received or by the times below, as every object does today; the stored fact keeps it so whatever the server keeps later.
 
 The server deletes an unfinished object seven days after `create`, a finished
 one 7 days after `complete` when its sender's current phone had sent
@@ -242,7 +241,7 @@ per sender and per server that `PARANOID_ATTACHMENT_MEMBER_MB` and
 `PARANOID_ATTACHMENT_SERVER_MB` set (`507 quota_exceeded`). With either set
 to `0` a `create` is `404 attachments_disabled`. `GET /health` announces
 `"attachments":"attachment-v1"` while attachments are on, `"off"` otherwise;
-the client engine uploads only to a server that announces them.
+the client engine uploads only to a server that announces them. While they are on it also announces the facts `create` takes, `"attachment_facts":["transient"]`; an older server announces none.
 
 ## Groups
 
@@ -592,9 +591,9 @@ for typing and online, [signals](signals.md#the-engine)):
 
 ## Health
 
-`GET /health` returns `{status, protocol, realtime, admission, wake, attachments, groups, group_calls, avatars, signals}`, and `call_hint` and `turn_early` where they apply, for
+`GET /health` returns `{status, protocol, realtime, admission, wake, attachments, groups, group_calls, avatars, signals}`, and `attachment_facts` ([attachments](#attachments)), `call_hint` and `turn_early` where they apply, for
 example
-`{"status":"ok","protocol":"paranoid-identity-v3","realtime":"signed-long-poll-v1","admission":"open","wake":"submission-wake-v1","attachments":"attachment-v1","groups":"group-v1","group_calls":"off","avatars":"avatar-v1","signals":"signals-v1"}`.
+`{"status":"ok","protocol":"paranoid-identity-v3","realtime":"signed-long-poll-v1","admission":"open","wake":"submission-wake-v1","attachments":"attachment-v1","attachment_facts":["transient"],"groups":"group-v1","group_calls":"off","avatars":"avatar-v1","signals":"signals-v1"}`.
 `admission` is `closed` on a server that admits only invited people
 ([identity](identity.md#closed-servers-and-invitations)); `wake` says the
 server accepts the `wake` field of a submission. A server that wakes through the push relay adds `"call_hint":"call-hint-v1"`: it accepts `hint` in a submission and `wake_key` in a relay registration ([call hints](push-wake.md#call-hints)); one with a TURN relay adds `"turn_early":2`: it gives early credentials to a phone that rings, keeping two of the phone's four of the minute free ([calls](calls.md#turn-credentials)). A trial server adds `trial`, `{"until":<Unix seconds>}`, the time from which it admits nobody new ([identity](identity.md#closed-servers-and-invitations)).

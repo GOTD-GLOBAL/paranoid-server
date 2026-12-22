@@ -2,7 +2,8 @@
 //!
 //! An object is the ciphertext of one file, stored in chunks of at most
 //! [`CHUNK`] plaintext bytes plus the 16-byte tag. The server knows only the
-//! sender, the recipient and the padded size. It keeps a finished object
+//! sender, the recipient, the padded size and whether the phone said the
+//! object is `transient` (ADR-0065). It keeps a finished object
 //! until the recipient says it has it, at most the time stored with it
 //! ([`KEEP_SECONDS`] or [`KEEP_LONG_SECONDS`]), and an
 //! unfinished one for [`OPEN_SECONDS`]. Every function runs inside the
@@ -48,13 +49,14 @@ pub(crate) const OBJECTS_PER_SERVER: i64 = 100_000;
 /// Request body limit of a chunk upload.
 pub(crate) const BODY_LIMIT: usize = (CHUNK + TAG) as usize + 1024;
 
-/// The columns `albums` and `keep` (seconds a finished object is kept,
-/// 30 days for one reserved before ADR-0050) are added only when missing: `ALTER TABLE`
+/// The columns `albums`, `keep` (seconds a finished object is kept,
+/// 30 days for one reserved before ADR-0050) and `transient` (the fact of
+/// ADR-0065, false for one reserved before it) are added only when missing: `ALTER TABLE`
 /// takes the table's exclusive lock even when the column is there, and a
 /// start would then deadlock with work a running instance does on it. The
 /// checks of `size` and `chunks` of a table made before ADR-0050 are
 /// replaced the same way, only when they differ ([`LIFT`]).
-pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS ss_attachments(id TEXT PRIMARY KEY,sender TEXT NOT NULL REFERENCES ss_accounts(account),recipient TEXT NOT NULL REFERENCES ss_accounts(account),size BIGINT NOT NULL CHECK(size BETWEEN 1 AND 1073741824),chunks INTEGER NOT NULL CHECK(chunks BETWEEN 1 AND 1024),created BIGINT NOT NULL CHECK(created>0),completed BIGINT); CREATE INDEX IF NOT EXISTS ss_attachments_sender ON ss_attachments(sender); CREATE INDEX IF NOT EXISTS ss_attachments_recipient ON ss_attachments(recipient); CREATE TABLE IF NOT EXISTS ss_attachment_chunks(id TEXT NOT NULL REFERENCES ss_attachments(id) ON DELETE CASCADE,chunk INTEGER NOT NULL CHECK(chunk>=0),bytes BYTEA NOT NULL,PRIMARY KEY(id,chunk)); CREATE TABLE IF NOT EXISTS ss_attachment_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account),since BIGINT NOT NULL CHECK(since>0)); CREATE TABLE IF NOT EXISTS ss_album_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account)); CREATE TABLE IF NOT EXISTS ss_large_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account)); DO $$BEGIN IF NOT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='ss_attachments'::regclass AND attname='albums' AND NOT attisdropped) THEN ALTER TABLE ss_attachments ADD COLUMN albums BOOLEAN NOT NULL DEFAULT false; END IF; IF NOT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='ss_attachments'::regclass AND attname='keep' AND NOT attisdropped) THEN ALTER TABLE ss_attachments ADD COLUMN keep BIGINT NOT NULL DEFAULT 2592000 CHECK(keep>0); END IF; END$$";
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS ss_attachments(id TEXT PRIMARY KEY,sender TEXT NOT NULL REFERENCES ss_accounts(account),recipient TEXT NOT NULL REFERENCES ss_accounts(account),size BIGINT NOT NULL CHECK(size BETWEEN 1 AND 1073741824),chunks INTEGER NOT NULL CHECK(chunks BETWEEN 1 AND 1024),created BIGINT NOT NULL CHECK(created>0),completed BIGINT); CREATE INDEX IF NOT EXISTS ss_attachments_sender ON ss_attachments(sender); CREATE INDEX IF NOT EXISTS ss_attachments_recipient ON ss_attachments(recipient); CREATE TABLE IF NOT EXISTS ss_attachment_chunks(id TEXT NOT NULL REFERENCES ss_attachments(id) ON DELETE CASCADE,chunk INTEGER NOT NULL CHECK(chunk>=0),bytes BYTEA NOT NULL,PRIMARY KEY(id,chunk)); CREATE TABLE IF NOT EXISTS ss_attachment_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account),since BIGINT NOT NULL CHECK(since>0)); CREATE TABLE IF NOT EXISTS ss_album_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account)); CREATE TABLE IF NOT EXISTS ss_large_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account)); DO $$BEGIN IF NOT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='ss_attachments'::regclass AND attname='albums' AND NOT attisdropped) THEN ALTER TABLE ss_attachments ADD COLUMN albums BOOLEAN NOT NULL DEFAULT false; END IF; IF NOT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='ss_attachments'::regclass AND attname='keep' AND NOT attisdropped) THEN ALTER TABLE ss_attachments ADD COLUMN keep BIGINT NOT NULL DEFAULT 2592000 CHECK(keep>0); END IF; IF NOT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='ss_attachments'::regclass AND attname='transient' AND NOT attisdropped) THEN ALTER TABLE ss_attachments ADD COLUMN transient BOOLEAN NOT NULL DEFAULT false; END IF; END$$";
 
 /// Replaces the checks of `size` and `chunks` that a table made before
 /// ADR-0050 has (100 MiB, 105 chunks) with those of [`SCHEMA`], each only
@@ -142,6 +144,13 @@ enum Request {
         /// is `None`; `null` is refused.
         #[serde(default, deserialize_with = "present")]
         large: Option<bool>,
+        /// The one fact the phone tells about the object (ADR-0065 point
+        /// 1): `transient` says that it is never kept beyond delivery,
+        /// whatever this server keeps. An older server refuses the field,
+        /// so a phone sends it only where `GET /health` names the fact.
+        /// Absent is `None`; `null` and any other value are refused.
+        #[serde(default, deserialize_with = "present")]
+        fact: Option<Fact>,
     },
     /// Every chunk is stored; the recipient may read it from now on.
     Complete { id: String },
@@ -166,10 +175,34 @@ enum Request {
     LargeCapable {},
 }
 
+/// A fact told about an object when it is reserved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fact {
+    /// Not kept beyond delivery (ADR-0065): it goes when it is received or
+    /// its delivery time ends.
+    Transient,
+}
+
+/// Only the string `"transient"`: serde's derived form of a unit variant
+/// would also take `{"transient":null}`.
+impl<'de> serde::Deserialize<'de> for Fact {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match String::deserialize(d)?.as_str() {
+            "transient" => Ok(Self::Transient),
+            other => Err(serde::de::Error::unknown_variant(other, &FACTS)),
+        }
+    }
+}
+
+/// The facts this server takes, as `GET /health` announces them.
+pub(crate) const FACTS: [&str; 1] = ["transient"];
+
 /// A field that may be absent (`#[serde(default)]` gives `None`) but, when
-/// present, is a boolean: `null` is refused.
-fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
-    <bool as serde::Deserialize>::deserialize(d).map(Some)
+/// present, has a value of its type: `null` is refused.
+fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 /// `(sender, recipient, size, chunks, completed)` of an object.
@@ -205,7 +238,9 @@ pub(crate) async fn control(
             recipient,
             size,
             large,
+            fact,
         } => {
+            let transient = fact == Some(Fact::Transient);
             if !canonical_id(&id)
                 || !paranoid_key_protocol::hex32(&recipient)
                 || recipient == caller
@@ -215,16 +250,24 @@ pub(crate) async fn control(
             {
                 return Err(invalid());
             }
-            let earlier: Option<(String, String, i64, Option<i64>, bool)> = sqlx::query_as(
-                "SELECT sender,recipient,size,completed,albums FROM ss_attachments WHERE id=$1",
+            let earlier: Option<(String, String, i64, Option<i64>, bool, bool)> = sqlx::query_as(
+                "SELECT sender,recipient,size,completed,albums,transient FROM ss_attachments WHERE id=$1",
             )
             .bind(&id)
             .fetch_optional(&mut *conn)
             .await?;
-            if let Some((sender, old_recipient, old_size, completed, albums)) = earlier {
+            if let Some((sender, old_recipient, old_size, completed, albums, old_transient)) =
+                earlier
+            {
                 // An exact retry answers as the first request did; `albums`
-                // is the one stored with the reservation (ADR-0042).
-                if sender != caller || old_recipient != recipient || old_size != size {
+                // is the one stored with the reservation (ADR-0042). A
+                // retry repeats the fact too (ADR-0065): the stored one is
+                // never changed.
+                if sender != caller
+                    || old_recipient != recipient
+                    || old_size != size
+                    || old_transient != transient
+                {
                     return Err(Failure(StatusCode::CONFLICT, "idempotency_conflict"));
                 }
                 return Ok(
@@ -289,8 +332,9 @@ pub(crate) async fn control(
             }
             // Whether the recipient's app reads albums, decided now and kept
             // with the reservation (ADR-0042), in the same statement, and
-            // how long it is kept, from the sender's app (ADR-0050).
-            let albums: bool = sqlx::query_scalar("INSERT INTO ss_attachments(id,sender,recipient,size,chunks,created,albums,keep) VALUES($1,$2,$3,$4,$5,$6,EXISTS(SELECT 1 FROM ss_album_clients WHERE account=$3),CASE WHEN EXISTS(SELECT 1 FROM ss_large_clients WHERE account=$2) THEN $7 ELSE $8 END) RETURNING albums")
+            // how long it is kept, from the sender's app (ADR-0050), and
+            // the fact the phone told (ADR-0065).
+            let albums: bool = sqlx::query_scalar("INSERT INTO ss_attachments(id,sender,recipient,size,chunks,created,albums,keep,transient) VALUES($1,$2,$3,$4,$5,$6,EXISTS(SELECT 1 FROM ss_album_clients WHERE account=$3),CASE WHEN EXISTS(SELECT 1 FROM ss_large_clients WHERE account=$2) THEN $7 ELSE $8 END,$9) RETURNING albums")
                 .bind(&id)
                 .bind(caller)
                 .bind(&recipient)
@@ -299,6 +343,7 @@ pub(crate) async fn control(
                 .bind(now())
                 .bind(KEEP_SECONDS)
                 .bind(KEEP_LONG_SECONDS)
+                .bind(transient)
                 .fetch_one(&mut *conn)
                 .await?;
             Ok(json!({"id":id,"chunks":chunks(size),"completed":false,"albums":albums}))
@@ -622,6 +667,40 @@ mod tests {
         let null =
             format!(r#"{{"op":"create","id":"{id}","recipient":"r","size":4096,"large":null}}"#);
         assert!(serde_json::from_str::<Request>(&null).is_err());
+    }
+
+    #[test]
+    fn the_fact_is_transient_or_absent() {
+        let id = "abcdef11-1111-4111-8111-111111111111";
+        let body = |fact: &str| {
+            format!(r#"{{"op":"create","id":"{id}","recipient":"r","size":4096{fact}}}"#)
+        };
+        let parsed: Request = serde_json::from_str(&body("")).unwrap();
+        assert!(matches!(parsed, Request::Create { fact: None, .. }));
+        let parsed: Request = serde_json::from_str(&body(r#","fact":"transient""#)).unwrap();
+        assert!(matches!(
+            parsed,
+            Request::Create {
+                fact: Some(Fact::Transient),
+                ..
+            }
+        ));
+        // ADR-0051's `media` and `file` are not taken (yet), nor anything else.
+        for bad in [
+            r#","fact":null"#,
+            r#","fact":"media""#,
+            r#","fact":"file""#,
+            r#","fact":"Transient""#,
+            r#","fact":true"#,
+            r#","fact":["transient"]"#,
+            r#","fact":{"transient":null}"#,
+            r#","transient":true"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Request>(&body(bad)).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

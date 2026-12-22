@@ -8,7 +8,7 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 
 | Route | Auth | Purpose |
 | --- | --- | --- |
-| `GET /health` | none | Liveness, protocol name, admission mode, for a trial server until when it admits new members ([identity](../protocol/identity.md)), and whether it takes call hints and gives early TURN credentials ([transport](../protocol/transport.md#health)); `503 unavailable` when the database cannot be read |
+| `GET /health` | none | Liveness, protocol name, admission mode, for a trial server until when it admits new members ([identity](../protocol/identity.md)), whether it takes call hints and gives early TURN credentials, and the facts an attachment reservation may carry (`attachment_facts`) ([transport](../protocol/transport.md#health)); `503 unavailable` when the database cannot be read |
 | `POST /v2/auth/challenge` | none | Challenge for a device proof |
 | `POST /v2/auth/verify` | proof | Device binding status |
 | `POST /v2/session` | proof | Open a signed session |
@@ -18,7 +18,7 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 | `GET /v2/voice/turn` | session | TURN credentials; `?early=1` for a phone that rings, given only while two of the phone's four of the minute stay free after it, which `"turn_early":2` in `GET /health` announces ([calls](../protocol/calls.md#turn-credentials)) |
 | `POST /v2/report` | session | Report another member to the operator |
 | `POST /v2/push` | session | Register or remove an FCM token or wake handles for the push relay, with the phone's wake key for call hints |
-| `POST /v2/attachments` | session | Create, complete, receive or cancel an attachment object; a `received` that names a `sender` frees only an object of that sender; `capable`, `albums_capable` and `large_capable` say that the caller's app takes attachments, reads albums and reads files over 100 MiB, and `create` answers with `albums` ([transport](../protocol/transport.md#attachments)) |
+| `POST /v2/attachments` | session | Create, complete, receive or cancel an attachment object; a `received` that names a `sender` frees only an object of that sender; `capable`, `albums_capable` and `large_capable` say that the caller's app takes attachments, reads albums and reads files over 100 MiB, `create` takes an optional `fact` (`transient`, ADR-0065) and answers with `albums` ([transport](../protocol/transport.md#attachments)) |
 | `PUT /v2/attachments/{id}/{index}`, `GET /v2/attachments/{id}/{index}` | session | Upload or fetch one encrypted chunk of an object |
 | `POST /v2/signals` | session | Forward sealed typing and online signals and last seen notes to contacts, and acknowledge notes received ([transport](../protocol/signals.md)) |
 | `POST /v2/groups` | session | Group chats: create a group, change its members, read its chain, send and read group messages ([transport](../protocol/transport.md#groups)); group calls on a server with a voice relay: start, join, leave, see and end a call ([transport](../protocol/transport.md#group-calls)); call groups that exist for one call ([call groups](../protocol/call-groups.md)) |

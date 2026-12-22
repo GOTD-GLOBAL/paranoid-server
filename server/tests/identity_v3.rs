@@ -880,6 +880,7 @@ async fn legacy_registration_and_unknown_routes_are_absent() {
     assert_eq!(health["admission"], "open");
     assert_eq!(health["wake"], "submission-wake-v1");
     assert_eq!(health["attachments"], "attachment-v1");
+    assert_eq!(health["attachment_facts"], json!(["transient"]));
     assert_eq!(health["groups"], "group-v1");
     // Without a relay there is no forwarder: no group calls.
     assert_eq!(health["group_calls"], "off");
@@ -897,6 +898,7 @@ async fn legacy_registration_and_unknown_routes_are_absent() {
         fields,
         [
             "admission",
+            "attachment_facts",
             "attachments",
             "avatars",
             "call_groups",
@@ -11178,6 +11180,92 @@ async fn an_object_keeps_the_time_it_was_reserved_with() {
     let mut kept = vec![old, older];
     kept.sort();
     assert_eq!(left, kept);
+}
+
+/// ADR-0065: a reservation keeps the fact `transient` the phone told, a
+/// retry must repeat it, and such an object goes as soon as it is received.
+#[tokio::test]
+async fn a_transient_object_keeps_its_fact_and_goes_when_received() {
+    let s = server().await;
+    let alice = member(&s, "alice_transient").await;
+    let bob = member(&s, "bob_transient").await;
+    for m in [&alice, &bob] {
+        let (status, v) = attachments(&s, m, json!({"op":"capable"})).await;
+        assert_eq!(status, 200, "{v}");
+    }
+    let transient = |id: &str| json!({"op":"create","id":id,"recipient":account(&bob),"size":4096,"fact":"transient"});
+    let stored = |id: String| {
+        let db = s.db.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>("SELECT transient FROM ss_attachments WHERE id=$1")
+                .bind(id)
+                .fetch_optional(&db)
+                .await
+                .unwrap()
+        }
+    };
+    // Any other fact, or `null`, is refused and reserves nothing.
+    let refused = uuid::Uuid::new_v4().to_string();
+    for fact in [
+        json!(null),
+        json!("media"),
+        json!("file"),
+        json!(true),
+        json!({"transient": null}),
+    ] {
+        let (status, v) = attachments(
+            &s,
+            &alice,
+            json!({"op":"create","id":refused,"recipient":account(&bob),"size":4096,"fact":fact}),
+        )
+        .await;
+        assert_eq!(status, 400, "{fact}: {v}");
+    }
+    assert_eq!(stored(refused).await, None);
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let (status, v) = attachments(&s, &alice, transient(&id)).await;
+    assert_eq!(
+        (status, v),
+        (
+            200,
+            json!({"id":id,"chunks":1,"completed":false,"albums":false})
+        )
+    );
+    assert_eq!(stored(id.clone()).await, Some(true));
+    // An exact retry answers the same; one without the fact is another
+    // request, and changes nothing stored.
+    let (status, v) = attachments(&s, &alice, transient(&id)).await;
+    assert_eq!((status, &v["chunks"]), (200, &json!(1)), "{v}");
+    let (status, v) = reserve(&s, &alice, &id, account(&bob)).await;
+    assert_eq!((status, v), (409, json!({"error":"idempotency_conflict"})));
+    assert_eq!(stored(id.clone()).await, Some(true));
+    // And the other way round: an ordinary reservation is not made
+    // transient by a retry.
+    let ordinary = uuid::Uuid::new_v4().to_string();
+    let (status, v) = reserve(&s, &alice, &ordinary, account(&bob)).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(stored(ordinary.clone()).await, Some(false));
+    let (status, v) = attachments(&s, &alice, transient(&ordinary)).await;
+    assert_eq!((status, v), (409, json!({"error":"idempotency_conflict"})));
+    assert_eq!(stored(ordinary).await, Some(false));
+
+    // Uploaded, finished and received: it is gone.
+    let chunk = vec![7u8; 4096 + 16];
+    let (status, v) = session_put(
+        &s,
+        &alice.device,
+        &alice.session,
+        &format!("/v2/attachments/{id}/0"),
+        &chunk,
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = attachments(&s, &alice, json!({"op":"complete","id":id})).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = attachments(&s, &bob, json!({"op":"received","id":id})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(stored(id).await, None);
 }
 
 /// ADR-0042: `account-delete` on a database the server with albums has not

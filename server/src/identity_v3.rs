@@ -679,6 +679,10 @@ pub async fn app_with_trial(
         "avatars": if s.avatars.server > 0 { "avatar-v1" } else { "off" },
         "signals": "signals-v1"});
     // ADR-0056: hints in call wakes, and early relay credentials for a ring.
+    // ADR-0065: the facts a reservation may carry, while attachments are on.
+    if attachments != "off" {
+        health["attachment_facts"] = json!(crate::attachments::FACTS);
+    }
     let (call_hint, turn_early) = s.call_announcements();
     if call_hint {
         health["call_hint"] = crate::push_relay::CALL_HINT.into();
