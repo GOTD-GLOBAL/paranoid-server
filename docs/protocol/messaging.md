@@ -457,7 +457,7 @@ The body of an `attachment` message, strict JSON:
 The receiver stores the descriptor in its history with the caption as the
 entry's text. An attachment of up to 20 MiB downloads by itself, a larger one on a tap
 (`Engine::set_auto_download`, or `Servers::set_auto_download` for every server, changes the limit; the team bot of ADR-0035
-sets 0 and fetches only what it accepted).
+sets 0 and fetches only what it accepted). A tap is kept across restarts until the file is here or fails or its message is deleted. `Servers::downloads` (`DownloadSummary`) counts in `files` the requests that can come now, names in `held` those of a blocked chat, whose download stops until the block goes, and in `failed` those that ended without their file since the engine was opened.
 It fetches every chunk, opens each one, checks `digest` over
 the sealed chunks, cuts the padding, stores the file, queues the held-back
 receipt and tells the server `received`. A chunk that fails to open or a
