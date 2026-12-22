@@ -13,6 +13,7 @@ mod admission;
 pub mod android_updates;
 pub mod call_media;
 pub mod capacity;
+mod device_messages;
 mod devices;
 pub mod entrance;
 pub mod helper;
@@ -96,14 +97,37 @@ where
 impl Submission {
     /// The hint's bytes; `Err` for one that is not 80 bytes in canonical
     /// base64, or that comes with another wake than `call`.
-    fn hint(&self) -> Result<Option<[u8; push_relay::HINT_LEN]>, Failure> {
-        let Some(text) = &self.hint else {
-            return Ok(None);
-        };
-        if self.wake != push_relay::WakeKind::Call {
-            return Err(invalid());
-        }
-        push_relay::exact(text).map(Some).ok_or_else(invalid)
+    fn hint(&self) -> Result<Option<Hint>, Failure> {
+        call_hint(self.wake, self.hint.as_deref())
+    }
+}
+/// A call hint as a member submitted it (ADR-0056 point 1).
+type Hint = [u8; push_relay::HINT_LEN];
+fn call_hint(wake: push_relay::WakeKind, hint: Option<&str>) -> Result<Option<Hint>, Failure> {
+    let Some(text) = hint else {
+        return Ok(None);
+    };
+    if wake != push_relay::WakeKind::Call {
+        return Err(invalid());
+    }
+    push_relay::exact(text).map(Some).ok_or_else(invalid)
+}
+/// The decoded ciphertext of a 1:1 message: 1 to 16384 bytes in canonical
+/// base64.
+fn envelope(ciphertext: &str) -> Result<Vec<u8>, Failure> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let bytes = STANDARD.decode(ciphertext).map_err(|_| invalid())?;
+    if bytes.is_empty() || bytes.len() > 16384 || STANDARD.encode(&bytes) != ciphertext {
+        return Err(invalid());
+    }
+    Ok(bytes)
+}
+/// Refuses a body that is not exactly an empty JSON object: serde's form of
+/// a struct without fields would also take `[]`.
+fn empty_object(body: &[u8]) -> Result<(), Failure> {
+    match serde_json::from_slice(body) {
+        Ok(serde_json::Value::Object(fields)) if fields.is_empty() => Ok(()),
+        _ => Err(invalid()),
     }
 }
 /// Query of `GET /v2/messages` and `GET /v2/events`.

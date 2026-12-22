@@ -902,6 +902,7 @@ async fn legacy_registration_and_unknown_routes_are_absent() {
             "attachments",
             "avatars",
             "call_groups",
+            "device_messages",
             "devices",
             "group_calls",
             "groups",
@@ -11703,6 +11704,7 @@ async fn a_listed_device_enrols_with_its_link_key_and_peers_can_check_it() {
     assert_eq!(health["devices"], "devices-v1");
     let anna = member(&s, "anna_dev").await;
     let boris = member(&s, "boris_dev").await;
+    reads_lists(&s, &boris).await;
     let tablet = linked();
     // Not on any list yet: the registry is not even asked.
     let asked = s.registry.calls.load(Ordering::SeqCst);
@@ -11895,6 +11897,7 @@ async fn a_removed_device_ends_at_one_sequence_for_everybody() {
     let s = server().await;
     let anna = member(&s, "anna_stop").await;
     let boris = member(&s, "boris_stop").await;
+    reads_lists(&s, &boris).await;
     let (tablet, laptop) = (linked(), linked());
     with_devices(&s, &anna, &[&tablet, &laptop]).await;
     let session = open_session(&s, &tablet.device).await;
@@ -12071,6 +12074,7 @@ async fn a_device_leaves_by_its_own_key_and_never_comes_back() {
     let s = server().await;
     let anna = member(&s, "anna_leave").await;
     let boris = member(&s, "boris_leave").await;
+    reads_lists(&s, &boris).await;
     let (tablet, stranger) = (linked(), linked());
     with_devices(&s, &anna, &[&tablet]).await;
     let boris_account = &boris.device.credential.account;
@@ -12217,6 +12221,7 @@ async fn a_deleted_account_takes_its_devices_along_and_reports_name_the_person()
     let s = server().await;
     let anna = member(&s, "anna_gone").await;
     let boris = member(&s, "boris_gone").await;
+    reads_lists(&s, &boris).await;
     let tablet = linked();
     with_devices(&s, &anna, &[&tablet]).await;
     let boris_account = boris.device.credential.account.clone();
@@ -12276,6 +12281,7 @@ async fn an_operators_deletion_and_ban_know_linked_devices() {
     let s = server().await;
     let anna = member(&s, "anna_cli").await;
     let boris = member(&s, "boris_cli").await;
+    reads_lists(&s, &boris).await;
     let clara = member(&s, "clara_cli").await;
     let tablet = linked();
     with_devices(&s, &anna, &[&tablet]).await;
@@ -12436,6 +12442,7 @@ async fn a_rollback_loses_neither_the_boundary_nor_what_has_to_go() {
     let s = server().await;
     let anna = member(&s, "anna_back").await;
     let boris = member(&s, "boris_back").await;
+    reads_lists(&s, &boris).await;
     let clara = member(&s, "clara_back").await;
     let (tablet, laptop) = (linked(), linked());
     with_devices(&s, &anna, &[&tablet]).await;
@@ -12463,4 +12470,485 @@ async fn a_rollback_loses_neither_the_boundary_nor_what_has_to_go() {
     let body = json!({"key": tablet.key()});
     let (status, v) = session_json(&s, &anna.device, &session, "/v3/devices/stop", &body).await;
     assert_eq!((status, &v["through"]), (200, &last["sequence"]), "{v}");
+}
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+/// How a message names a device list, or `null` for a person without one.
+fn named(list: Option<&DeviceList>) -> Value {
+    list.map_or(
+        Value::Null,
+        |list| json!({"version": list.version, "digest": list.digest()}),
+    )
+}
+/// A message for several devices, each copy with a text of its own.
+fn copies(from: Option<&DeviceList>, to: Value, accounts: &[&str]) -> Value {
+    let copies: Vec<Value> = accounts
+        .iter()
+        .map(|account| json!({"account": account, "ciphertext": STANDARD.encode(account)}))
+        .collect();
+    json!({"id": op(), "from": named(from), "to": to, "copies": copies})
+}
+async fn send_copies(
+    s: &Server,
+    d: &Identity,
+    session: &paranoid_key_protocol::SessionV2,
+    body: &Value,
+) -> (u16, Value) {
+    session_json(s, d, session, "/v3/devices/message", body).await
+}
+async fn reads_lists(s: &Server, m: &Member) {
+    let answer = as_member(s, m, "/v3/devices/capable", json!({})).await;
+    assert_eq!(answer, (200, json!({"capable": true})));
+}
+/// What waits for an account: message, sequence, sender, text.
+async fn waiting_for(s: &Server, account: &str) -> Vec<(String, i64, String, Vec<u8>)> {
+    sqlx::query_as("SELECT message_id,sequence,sender,ciphertext FROM ss_messages WHERE recipient=$1 AND ciphertext IS NOT NULL ORDER BY sequence")
+        .bind(account)
+        .fetch_all(&s.db)
+        .await
+        .unwrap()
+}
+async fn stored(s: &Server) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM ss_messages")
+        .fetch_one(&s.db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn one_message_reaches_every_device_under_one_sequence() {
+    let s = server().await;
+    let health: Value = s
+        .http
+        .get(format!("{}/health", s.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["device_messages"], "device-messages-v1");
+    let anna = member(&s, "anna_fan").await;
+    let boris = member(&s, "boris_fan").await;
+    let (tablet, laptop) = (linked(), linked());
+    with_devices(&s, &anna, &[&tablet]).await;
+    with_devices(&s, &boris, &[&laptop]).await;
+    let (annas, boriss) = (
+        device_list(&anna, 1, &[&tablet], vec![]),
+        device_list(&boris, 1, &[&laptop], vec![]),
+    );
+    let (anna_main, boris_main) = (
+        anna.device.credential.account.clone(),
+        boris.device.credential.account.clone(),
+    );
+    let (tablet_account, laptop_account) = (tablet.account(), laptop.account());
+    let to = json!({"account": boris_main, "list": named(Some(&boriss))});
+    let all = [
+        anna_main.as_str(),
+        boris_main.as_str(),
+        laptop_account.as_str(),
+    ];
+    let body = copies(Some(&annas), to, &all);
+
+    // Not to an app that never said that it reads device lists.
+    let session = open_session(&s, &tablet.device).await;
+    let early = send_copies(&s, &tablet.device, &session, &body).await;
+    assert_eq!(error(&early), (409, "recipient_unsupported"));
+    // Two signed requests of one device a second.
+    let second = std::time::Duration::from_secs(1);
+    tokio::time::sleep(second).await;
+    let early = send_message(&s, &tablet.device, &boris_main).await;
+    assert_eq!(error(&early), (409, "recipient_unsupported"));
+    assert_eq!(send_message(&s, &tablet.device, &anna_main).await.0, 200);
+    assert_eq!(send_message(&s, &anna.device, &boris_main).await.0, 200);
+    sqlx::raw_sql("DELETE FROM ss_messages; DELETE FROM ss_message_totals")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    reads_lists(&s, &boris).await;
+    let (status, sent) = send_copies(&s, &tablet.device, &session, &body).await;
+    assert_eq!(status, 200, "{sent}");
+    let (id, sequence) = (
+        body["id"].as_str().unwrap().to_owned(),
+        sent["sequence"].as_i64().unwrap(),
+    );
+    for account in all {
+        let expected = (
+            id.clone(),
+            sequence,
+            tablet_account.clone(),
+            account.as_bytes().to_vec(),
+        );
+        assert_eq!(waiting_for(&s, account).await, [expected], "{account}");
+    }
+
+    // Each copy waits for its own device.
+    let fetched = format!("/v2/messages?after={sequence}");
+    let laptop_session = open_session(&s, &laptop.device).await;
+    let status = session_call(&s, &laptop.device, &laptop_session, "GET", &fetched, "").await;
+    assert_eq!(status, 200);
+    assert_eq!(waiting_for(&s, &laptop_account).await, []);
+    assert_eq!(waiting_for(&s, &boris_main).await.len(), 1);
+    // The person is part of what a retry repeats, also a malformed one.
+    let mut empty = body.clone();
+    empty["to"] = json!({"account": "", "list": null});
+    let empty = send_copies(&s, &tablet.device, &session, &empty).await;
+    assert_eq!(error(&empty), (400, "invalid_envelope"));
+    // Delivered to all, it leaves one record, by which a retry is answered.
+    for m in [&anna, &boris] {
+        let status = session_call(&s, &m.device, &m.session, "GET", &fetched, "").await;
+        assert_eq!(status, 200);
+    }
+    assert_eq!(stored(&s).await, 1);
+    let totals: Vec<(String, i64, i64, i64)> =
+        sqlx::query_as("SELECT sender,rows,bytes,records FROM ss_message_totals ORDER BY sender")
+            .fetch_all(&s.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        totals,
+        [
+            (tablet_account.clone(), 0, 0, 1),
+            ("server".into(), 0, 0, 1)
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+    );
+    // Also after the lists have moved on.
+    let newer = device_list(&anna, 2, &[&tablet], vec![]);
+    assert_eq!(hand_in(&s, &anna, &newer).await.0, 200);
+    let again = send_copies(&s, &tablet.device, &session, &body).await;
+    assert_eq!(again, (200, sent));
+    let mut other = body.clone();
+    other["copies"][0]["ciphertext"] = json!("AQID");
+    let mut nobody = body.clone();
+    nobody["to"] = Value::Null;
+    let nobody = send_copies(&s, &tablet.device, &session, &nobody).await;
+    assert_eq!(error(&nobody), (409, "idempotency_conflict"));
+    let other = send_copies(&s, &tablet.device, &session, &other).await;
+    assert_eq!(error(&other), (409, "idempotency_conflict"));
+    // Also after the person written to is gone.
+    let delete = paranoid_server::account_deletion::delete_by_name;
+    assert!(delete(&s.db, "boris_fan").await.unwrap());
+    let again = send_copies(&s, &tablet.device, &session, &body).await;
+    assert_eq!(again.0, 200, "{}", again.1);
+    assert_eq!(again.1["sequence"], json!(sequence));
+    // The same ID and bytes as a plain message is another message.
+    let plain =
+        json!({"id": id, "recipient": boris_main, "ciphertext": STANDARD.encode(&boris_main)});
+    let plain = session_json(&s, &tablet.device, &session, "/v2/messages", &plain).await;
+    assert_eq!(error(&plain), (409, "idempotency_conflict"));
+
+    // For the person's own devices only, from the main phone.
+    let own = copies(Some(&newer), Value::Null, &[&tablet_account]);
+    let (status, v) = send_copies(&s, &anna.device, &anna.session, &own).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(waiting_for(&s, &tablet_account).await.len(), 1);
+    // The end of a device is still at one sequence.
+    let stopped = stop(&s, &anna, &tablet).await;
+    assert_eq!(stopped.1["through"], json!(sequence), "{}", stopped.1);
+    assert_eq!(waiting_for(&s, &tablet_account).await, []);
+}
+
+#[tokio::test]
+async fn a_message_for_other_devices_than_the_newest_is_refused_with_them() {
+    let s = server().await;
+    let anna = member(&s, "anna_old").await;
+    let boris = member(&s, "boris_old").await;
+    reads_lists(&s, &boris).await;
+    let (anna_main, boris_main) = (
+        anna.device.credential.account.clone(),
+        boris.device.credential.account.clone(),
+    );
+    let send = |body: Value| {
+        let (s, anna) = (&s, &anna);
+        async move { send_copies(s, &anna.device, &anna.session, &body).await }
+    };
+    // Two people without lists: a message as any other.
+    let to = |list: Option<&DeviceList>| json!({"account": boris_main, "list": named(list)});
+    let plain = copies(None, to(None), &[&boris_main]);
+    assert_eq!(send(plain.clone()).await.0, 200);
+    let before = stored(&s).await;
+
+    // A device added, but not enrolled yet: the list is newer.
+    let laptop = linked();
+    let laptop_account = laptop.account();
+    let first = device_list(&boris, 1, &[&laptop], vec![]);
+    assert_eq!(hand_in(&s, &boris, &first).await.0, 200);
+    let mut unlisted = plain.clone();
+    unlisted["id"] = json!(op());
+    let refused = send(unlisted).await;
+    assert_eq!(error(&refused), (409, "devices_changed"));
+    assert_eq!(
+        refused.1["to"]["list"],
+        serde_json::to_value(&first).unwrap()
+    );
+    assert_eq!(refused.1["to"]["active"], json!([]));
+    assert_eq!(refused.1["from"], Value::Null);
+    // Enrolled: the same list, another set of devices.
+    assert_eq!(enrol(&s, &boris, &laptop).await.0, 200);
+    let refused = send(copies(None, to(Some(&first)), &[&boris_main])).await;
+    assert_eq!(error(&refused), (409, "devices_changed"));
+    let active = &refused.1["to"]["active"][0];
+    assert_eq!(active["account"], json!(laptop_account));
+    assert_eq!(
+        active["contact"]["credential"]["account"],
+        active["account"]
+    );
+    assert!(active["proof"]["link_signature"].is_string(), "{active}");
+    // A list with the right number and another content, and a copy too many.
+    let mut forged = to(Some(&first));
+    forged["list"]["digest"] = json!("0".repeat(64));
+    let both = [boris_main.as_str(), laptop_account.as_str()];
+    let clara = member(&s, "clara_old").await;
+    let clara_main = clara.device.credential.account.clone();
+    let three = [both[0], both[1], clara_main.as_str()];
+    for body in [
+        copies(None, forged, &both),
+        copies(None, to(Some(&first)), &three),
+        copies(Some(&first), to(Some(&first)), &both),
+    ] {
+        let refused = send(body).await;
+        assert_eq!(error(&refused), (409, "devices_changed"), "{}", refused.1);
+    }
+    assert_eq!(stored(&s).await, before, "nothing of a refused one is kept");
+    assert_eq!(send(copies(None, to(Some(&first)), &both)).await.0, 200);
+
+    // Stopped, before the next list says so.
+    assert_eq!(stop(&s, &boris, &laptop).await.0, 200);
+    let refused = send(copies(None, to(Some(&first)), &both)).await;
+    assert_eq!(error(&refused), (409, "devices_changed"));
+    assert_eq!(refused.1["to"]["active"], json!([]));
+
+    // The form of a request.
+    let whole = copies(None, to(Some(&first)), &[&boris_main]);
+    let missing = |field: &str| {
+        let mut body = whole.clone();
+        body.as_object_mut().unwrap().remove(field);
+        body
+    };
+    let mut listless = whole.clone();
+    listless["to"] = json!({"account": boris_main});
+    let mut hinted = whole.clone();
+    hinted["copies"][0]["hint"] = json!("AQID");
+    let mut unnamed = whole.clone();
+    unnamed["id"] = json!("1");
+    // A version of UUID that no phone takes.
+    let mut seventh = whole.clone();
+    seventh["id"] = json!("01890a5d-ac96-774b-bcce-b302099a8057");
+    let mut listed = whole.clone();
+    listed["copies"][0] = json!([boris_main, "AQID", "none"]);
+    let mut positional = whole.clone();
+    positional["to"] = json!([boris_main, null]);
+    for body in [
+        missing("from"),
+        missing("to"),
+        listless,
+        hinted,
+        unnamed,
+        seventh,
+        listed,
+        positional,
+        json!([op(), null, null, []]),
+        copies(None, to(Some(&first)), &[]),
+        copies(None, to(Some(&first)), &[&boris_main, &boris_main]),
+        copies(None, to(Some(&first)), &["b"]),
+        copies(
+            None,
+            json!({"account": anna_main, "list": null}),
+            &[&anna_main],
+        ),
+        copies(
+            None,
+            json!({"account": "7".repeat(64), "list": null}),
+            &[&anna_main],
+        ),
+        // A linked device is no main phone, also after its end.
+        copies(
+            None,
+            json!({"account": laptop_account, "list": null}),
+            &[&laptop_account],
+        ),
+    ] {
+        let refused = send(body.clone()).await;
+        assert_eq!(error(&refused), (400, "invalid_envelope"), "{body}");
+    }
+    for body in ["[]", "null", "{\"a\":1}"] {
+        for path in ["/v3/devices/own", "/v3/devices/capable"] {
+            let (status, _) =
+                session_text(&s, &anna.device, &anna.session, path, body.into()).await;
+            assert_eq!(status, 400, "{path} {body}");
+        }
+    }
+
+    // An account that is over by itself, as for a plain message.
+    reads_lists(&s, &clara).await;
+    let to = json!({"account": clara_main, "list": null});
+    let body = copies(None, to, &[&clara_main]);
+    sqlx::query("UPDATE ss_accounts SET mode='revoked' WHERE account=$1")
+        .bind(&clara_main)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let before = stored(&s).await;
+    assert_eq!(error(&send(body).await), (400, "invalid_envelope"));
+    assert_eq!(stored(&s).await, before);
+
+    // Another phone took the nickname over.
+    let (phone, _) = card_device();
+    let (status, v) = call(&s, &boris.user, &phone, Purpose::Replace, "1", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    let refused = send(whole.clone()).await;
+    assert_eq!(error(&refused), (409, "recipient_retired"));
+}
+
+#[tokio::test]
+async fn the_devices_of_a_member_share_its_quotas() {
+    let s = server().await;
+    let anna = member(&s, "anna_quota").await;
+    let boris = member(&s, "boris_quota").await;
+    reads_lists(&s, &boris).await;
+    let tablet = linked();
+    with_devices(&s, &anna, &[&tablet]).await;
+    let list = device_list(&anna, 1, &[&tablet], vec![]);
+    let (tablet_account, boris_main) = (tablet.account(), boris.device.credential.account.clone());
+    assert_eq!(send_message(&s, &tablet.device, &boris_main).await.0, 200);
+    // The tablet's messages leave room for one more of the main phone.
+    sqlx::query("UPDATE ss_message_totals SET rows=9999 WHERE sender=$1")
+        .bind(&tablet_account)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let to = json!({"account": boris_main, "list": null});
+    let two = copies(Some(&list), to, &[&boris_main, &tablet_account]);
+    let before = stored(&s).await;
+    let refused = send_copies(&s, &anna.device, &anna.session, &two).await;
+    assert_eq!(error(&refused), (507, "quota_exceeded"));
+    assert_eq!(stored(&s).await, before, "all copies or none");
+    assert_eq!(send_message(&s, &anna.device, &boris_main).await.0, 200);
+    assert_eq!(
+        error(&send_message(&s, &anna.device, &boris_main).await),
+        (507, "quota_exceeded")
+    );
+
+    // Unfinished uploads, 8 a member.
+    let capable = json!({"op": "capable"});
+    let answer = as_member(&s, &boris, "/v2/attachments", capable).await;
+    assert_eq!(answer.0, 200, "{}", answer.1);
+    let session = open_session(&s, &tablet.device).await;
+    // Nothing is reserved for whom a linked device cannot write to.
+    let clara = member(&s, "clara_quota").await;
+    let capable = json!({"op": "capable"});
+    let answer = as_member(&s, &clara, "/v2/attachments", capable).await;
+    assert_eq!(answer.0, 200, "{}", answer.1);
+    let clara_main = &clara.device.credential.account;
+    let body = json!({"op": "create", "id": op(), "recipient": clara_main, "size": 4096});
+    let refused = session_json(&s, &tablet.device, &session, "/v2/attachments", &body).await;
+    assert_eq!(error(&refused), (409, "recipient_unsupported"));
+    let create = || json!({"op": "create", "id": op(), "recipient": boris_main, "size": 4096});
+    for upload in 0..8 {
+        let answer = match upload % 2 {
+            0 => as_member(&s, &anna, "/v2/attachments", create()).await,
+            _ => session_json(&s, &tablet.device, &session, "/v2/attachments", &create()).await,
+        };
+        assert_eq!(answer.0, 200, "{}", answer.1);
+    }
+    for answer in [
+        as_member(&s, &anna, "/v2/attachments", create()).await,
+        session_json(&s, &tablet.device, &session, "/v2/attachments", &create()).await,
+    ] {
+        assert_eq!(error(&answer), (429, "too_many_uploads"));
+    }
+}
+
+#[tokio::test]
+async fn a_database_from_before_copies_gets_them_and_loses_nothing() {
+    let s = server().await;
+    let anna = member(&s, "anna_mig").await;
+    let boris = member(&s, "boris_mig").await;
+    let clara = member(&s, "clara_mig").await;
+    let boris_main = boris.device.credential.account.clone();
+    let dora = member(&s, "dora_mig").await;
+    let laptop = linked();
+    with_devices(&s, &dora, &[&laptop]).await;
+    let to_laptop = send_message(&s, &boris.device, &laptop.account()).await;
+    assert_eq!(to_laptop.0, 200);
+    let (_, sent) = send_message(&s, &anna.device, &boris_main).await;
+    sqlx::raw_sql("ALTER TABLE ss_messages DROP COLUMN request, DROP COLUMN record, DROP CONSTRAINT ss_messages_pkey, DROP CONSTRAINT ss_messages_sender_message_id_recipient_key, ADD PRIMARY KEY(sequence), ADD UNIQUE(sender,message_id); DROP TABLE id_device_clients")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    // An operator's commands before the new build's first start.
+    let delete = paranoid_server::account_deletion::delete_by_name;
+    assert!(delete(&s.db, "clara_mig").await.unwrap());
+    assert_eq!(waiting_for(&s, &laptop.account()).await.len(), 1);
+    let ban = paranoid_server::reports::ban(&s.db, "dora_mig").await;
+    assert!(ban.unwrap());
+    assert_eq!(waiting_for(&s, &laptop.account()).await, []);
+    drop(clara);
+    let s = restarted(s, None).await;
+    let waiting = waiting_for(&s, &boris_main).await;
+    assert_eq!(json!(waiting[0].1), sent["sequence"]);
+    let records: i64 =
+        sqlx::query_scalar("SELECT records FROM ss_message_totals WHERE sender='server'")
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+    assert_eq!(records, 2, "the removed device's stays");
+
+    let tablet = linked();
+    let anna_session = open_session(&s, &anna.device).await;
+    let boris_session = open_session(&s, &boris.device).await;
+    let anna = Member {
+        session: anna_session,
+        ..anna
+    };
+    with_devices(&s, &anna, &[&tablet]).await;
+    let capable = "/v3/devices/capable";
+    let answer = session_json(&s, &boris.device, &boris_session, capable, &json!({})).await;
+    assert_eq!(answer.0, 200);
+    let list = device_list(&anna, 1, &[&tablet], vec![]);
+    let to = json!({"account": boris_main, "list": null});
+    let body = copies(Some(&list), to, &[&boris_main, &tablet.account()]);
+    let answer = send_copies(&s, &anna.device, &anna.session, &body).await;
+    assert_eq!(answer.0, 200, "{}", answer.1);
+    // A build without copies keeps the row of one it delivered.
+    let delivered = sqlx::query("UPDATE ss_messages SET ciphertext=NULL WHERE NOT record")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(delivered.rows_affected(), 1);
+    assert_eq!(stored(&s).await, 4);
+    let s = restarted(s, None).await;
+    assert_eq!(stored(&s).await, 3);
+    assert_eq!(waiting_for(&s, &boris_main).await.len(), 1);
+    assert_eq!(waiting_for(&s, &tablet.account()).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_report_stored_under_a_device_goes_with_its_deleted_member() {
+    let s = server().await;
+    let anna = member(&s, "anna_rep").await;
+    let boris = member(&s, "boris_rep").await;
+    let tablet = linked();
+    with_devices(&s, &anna, &[&tablet]).await;
+    let report = json!({"id": op(), "account": boris.device.credential.account, "reason": "spam"});
+    let answer = as_member(&s, &anna, "/v2/report", report).await;
+    assert_eq!(answer.0, 200, "{}", answer.1);
+    // As a build without linked devices stores and deletes.
+    sqlx::query("UPDATE ss_reports SET reporter=$1")
+        .bind(tablet.account())
+        .execute(&s.db)
+        .await
+        .unwrap();
+    deleted_by_an_earlier_build(&s, &anna).await;
+    let s = restarted(s, None).await;
+    let reports: i64 = sqlx::query_scalar("SELECT count(*) FROM ss_reports")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(reports, 0);
 }

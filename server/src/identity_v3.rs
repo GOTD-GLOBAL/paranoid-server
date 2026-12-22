@@ -682,6 +682,13 @@ pub async fn app_with_trial(
         )
         .route("/v3/devices/stop", post(session_operation))
         .route("/v3/devices/own", post(session_operation))
+        .route("/v3/devices/capable", post(session_operation))
+        .route(
+            "/v3/devices/message",
+            post(crate::device_messages::send).layer(axum::extract::DefaultBodyLimit::max(
+                crate::device_messages::BODY_LIMIT,
+            )),
+        )
         .route("/v3/devices/challenge", post(crate::devices::challenge))
         .route("/v3/devices/enrol", post(crate::devices::enrol))
         .route("/v3/devices/leave", post(crate::devices::leave))
@@ -707,7 +714,8 @@ pub async fn app_with_trial(
         "group_calls": if s.calls.is_some() { "group-call-v1" } else { "off" },
         "call_groups": if s.calls.is_some() { "call-group-v1" } else { "off" },
         "avatars": if s.avatars.server > 0 { "avatar-v1" } else { "off" },
-        "signals": "signals-v1", "devices": crate::devices::ANNOUNCED});
+        "signals": "signals-v1", "devices": crate::devices::ANNOUNCED,
+        "device_messages": crate::device_messages::ANNOUNCED});
     // ADR-0056: hints in call wakes, and early relay credentials for a ring.
     // ADR-0065: the facts a reservation may carry, while attachments are on.
     if attachments != "off" {

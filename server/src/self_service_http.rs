@@ -674,7 +674,12 @@ pub(crate) fn uses_login_bucket(path: &str) -> bool {
             && !path.starts_with("/v3/admin/")
             && !matches!(
                 path,
-                "/v3/routes" | "/v3/devices/list" | "/v3/devices/stop" | "/v3/devices/own"
+                "/v3/routes"
+                    | "/v3/devices/list"
+                    | "/v3/devices/stop"
+                    | "/v3/devices/own"
+                    | "/v3/devices/capable"
+                    | "/v3/devices/message"
             ))
         || path == "/v2/session"
 }
@@ -1199,7 +1204,7 @@ fn still_live(s: &Service, context: &SessionV2) -> Result<(), Failure> {
     }
 }
 
-fn session_proof(
+pub(crate) fn session_proof(
     s: &Service,
     method: &Method,
     uri: &Uri,
@@ -1244,6 +1249,8 @@ fn session_proof(
                         | "/v3/devices/list"
                         | "/v3/devices/stop"
                         | "/v3/devices/own"
+                        | "/v3/devices/capable"
+                        | "/v3/devices/message"
                         | "/v3/admin/invitation/create"
                         | "/v3/admin/invitation/list"
                         | "/v3/admin/invitation/revoke"
@@ -1959,15 +1966,26 @@ fn wake_for(s: &Arc<Service>, body: &[u8], stored: bool, sequence: Option<i64>) 
     if let Ok(i) = serde_json::from_slice::<crate::Submission>(body) {
         // The hint was checked when the submission was stored.
         let hint = i.hint().ok().flatten();
-        let waited = s.waiters.wake(&i.recipient);
-        wake_stored(
-            s,
-            vec![(i.recipient, waited)],
-            i.wake,
-            hint,
-            sequence.map(Stored::Direct),
-        );
+        wake_copy(s, i.recipient, i.wake, hint, sequence);
     }
+}
+
+/// Wakes the one account a stored 1:1 message, or one copy of it, is for.
+pub(crate) fn wake_copy(
+    s: &Arc<Service>,
+    recipient: String,
+    kind: crate::push_relay::WakeKind,
+    hint: Option<crate::Hint>,
+    sequence: Option<i64>,
+) {
+    let waited = s.waiters.wake(&recipient);
+    wake_stored(
+        s,
+        vec![(recipient, waited)],
+        kind,
+        hint,
+        sequence.map(Stored::Direct),
+    );
 }
 
 /// What was stored for the recipients of a wake, by its sequence: a message
@@ -2011,7 +2029,7 @@ fn wake_stored(
     s: &Arc<Service>,
     recipients: Vec<(String, bool)>,
     kind: crate::push_relay::WakeKind,
-    hint: Option<Hint>,
+    hint: Option<crate::Hint>,
     stored: Option<Stored>,
 ) {
     if s.push.is_none() || kind.column().is_none() {
@@ -2317,9 +2335,6 @@ fn wake_recipient(s: &Arc<Service>, recipient: String, kind: crate::push_relay::
     wake_absent(s, recipient, kind, None, Some(cause));
 }
 
-/// A call hint as a member submitted it (ADR-0056 point 1).
-type Hint = [u8; crate::push_relay::HINT_LEN];
-
 /// The wake itself, through the legacy FCM gateway and/or the push relay.
 /// Failures never affect the sender. A call wake to a phone's `call` handle
 /// that has a wake key carries `hint`, or a filler in its place, while the
@@ -2330,7 +2345,7 @@ fn wake_absent(
     s: &Arc<Service>,
     recipient: String,
     kind: crate::push_relay::WakeKind,
-    hint: Option<Hint>,
+    hint: Option<crate::Hint>,
     cause: Option<(Cause, std::time::Instant)>,
 ) {
     let Some(gateway) = s.push.clone() else {

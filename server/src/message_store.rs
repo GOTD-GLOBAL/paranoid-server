@@ -15,13 +15,22 @@
 //! recipient. Records have a bound of their own instead (`SENDER_RECORDS`,
 //! `SERVER_RECORDS`), as the acceptance records of group messages have.
 //!
-//! The storage quotas count only messages that wait. The totals are kept in
+//! One submission may hold a copy for each of several devices (ADR-0069): a
+//! row for each, all with one sequence and one ID. One of them is the record
+//! (`record`), one of the sender's own devices if there is one, since it goes
+//! only with the sender's account. The others are deleted once their devices have them, so a submission leaves
+//! one record however many devices there are. Every row holds the digest of
+//! the whole submission (`request`), by which a retry is told apart.
+//!
+//! The storage quotas count only messages that wait, each copy as one, and
+//! all devices of a member together. The totals are kept in
 //! `ss_message_totals` (one row per sender and the row `SERVER` for the whole
 //! server) instead of being summed over the table for every submission. They
 //! are counted again from the table at start and after an account deletion.
 //!
 //! `prepare` takes the `ss_meta` lock itself. Every other function runs in
 //! the caller's transaction, which holds it.
+use sha2::Digest;
 use sqlx::{PgConnection, PgPool};
 
 /// The totals row of the whole server. Accounts are 64 hex digits, so it
@@ -41,8 +50,10 @@ pub(crate) const SERVER_RECORDS: i64 = 5_000_000;
 
 /// Additive and idempotent, run at every start. A database of an older build
 /// gains the digest, size and delivery time of each message, a nullable
-/// ciphertext and the totals table.
-const SCHEMA: &str = "ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS digest BYTEA, ADD COLUMN IF NOT EXISTS size INTEGER, ADD COLUMN IF NOT EXISTS delivered BIGINT, ALTER COLUMN ciphertext DROP NOT NULL; UPDATE ss_messages SET digest=sha256(ciphertext),size=octet_length(ciphertext) WHERE digest IS NULL AND ciphertext IS NOT NULL; CREATE INDEX IF NOT EXISTS ss_messages_waiting ON ss_messages(recipient,sequence) WHERE ciphertext IS NOT NULL; CREATE TABLE IF NOT EXISTS ss_message_totals(sender TEXT PRIMARY KEY,rows BIGINT NOT NULL CHECK(rows>=0),bytes BIGINT NOT NULL CHECK(bytes>=0),records BIGINT NOT NULL CHECK(records>=0))";
+/// ciphertext, the totals table, and keys that let copies share a sequence.
+/// The last statement drops the delivered copies that an older build, which
+/// does not know them, kept.
+const SCHEMA: &str = "ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS digest BYTEA, ADD COLUMN IF NOT EXISTS size INTEGER, ADD COLUMN IF NOT EXISTS delivered BIGINT, ALTER COLUMN ciphertext DROP NOT NULL; UPDATE ss_messages SET digest=sha256(ciphertext),size=octet_length(ciphertext) WHERE digest IS NULL AND ciphertext IS NOT NULL; CREATE INDEX IF NOT EXISTS ss_messages_waiting ON ss_messages(recipient,sequence) WHERE ciphertext IS NOT NULL; CREATE TABLE IF NOT EXISTS ss_message_totals(sender TEXT PRIMARY KEY,rows BIGINT NOT NULL CHECK(rows>=0),bytes BIGINT NOT NULL CHECK(bytes>=0),records BIGINT NOT NULL CHECK(records>=0)); ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS request BYTEA, ADD COLUMN IF NOT EXISTS record BOOLEAN NOT NULL DEFAULT true; DO $$BEGIN IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='ss_messages'::regclass AND contype='p' AND array_length(conkey,1)=1) THEN ALTER TABLE ss_messages DROP CONSTRAINT ss_messages_pkey, DROP CONSTRAINT ss_messages_sender_message_id_key, ADD PRIMARY KEY(sequence,recipient), ADD UNIQUE(sender,message_id,recipient); END IF; END$$; DELETE FROM ss_messages WHERE NOT record AND ciphertext IS NULL";
 
 /// Messages and bytes that wait, and records kept.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,82 +75,177 @@ pub(crate) async fn prepare(pool: &PgPool) -> Result<(), sqlx::Error> {
     tx.commit().await
 }
 
+/// Whether the table holds copies. An operator's command may run on a
+/// database that no server of this release has opened yet, in which every
+/// row is a record.
+async fn holds_copies(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='ss_messages'::regclass AND attname='record' AND NOT attisdropped)")
+        .fetch_one(&mut *conn)
+        .await
+}
+
 /// Counts the totals again from the table.
 pub(crate) async fn recount(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    let (each, all) = if holds_copies(conn).await? {
+        ("INSERT INTO ss_message_totals SELECT sender,count(*) FILTER(WHERE ciphertext IS NOT NULL),coalesce(sum(size) FILTER(WHERE ciphertext IS NOT NULL),0)::bigint,count(*) FILTER(WHERE record) FROM ss_messages GROUP BY sender",
+         "INSERT INTO ss_message_totals SELECT $1,count(*) FILTER(WHERE ciphertext IS NOT NULL),coalesce(sum(size) FILTER(WHERE ciphertext IS NOT NULL),0)::bigint,count(*) FILTER(WHERE record) FROM ss_messages")
+    } else {
+        ("INSERT INTO ss_message_totals SELECT sender,count(*) FILTER(WHERE ciphertext IS NOT NULL),coalesce(sum(size) FILTER(WHERE ciphertext IS NOT NULL),0)::bigint,count(*) FROM ss_messages GROUP BY sender",
+         "INSERT INTO ss_message_totals SELECT $1,count(*) FILTER(WHERE ciphertext IS NOT NULL),coalesce(sum(size) FILTER(WHERE ciphertext IS NOT NULL),0)::bigint,count(*) FROM ss_messages")
+    };
     sqlx::query("DELETE FROM ss_message_totals")
         .execute(&mut *conn)
         .await?;
-    sqlx::query("INSERT INTO ss_message_totals SELECT sender,count(*) FILTER(WHERE ciphertext IS NOT NULL),coalesce(sum(size) FILTER(WHERE ciphertext IS NOT NULL),0)::bigint,count(*) FROM ss_messages GROUP BY sender")
-        .execute(&mut *conn)
-        .await?;
-    sqlx::query("INSERT INTO ss_message_totals SELECT $1,count(*) FILTER(WHERE ciphertext IS NOT NULL),coalesce(sum(size) FILTER(WHERE ciphertext IS NOT NULL),0)::bigint,count(*) FROM ss_messages")
-        .bind(SERVER)
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(each).execute(&mut *conn).await?;
+    sqlx::query(all).bind(SERVER).execute(&mut *conn).await?;
     Ok(())
 }
 
-/// The totals of the whole server, then of `sender`.
+/// The totals of the whole server, then of the member whose device `sender`
+/// is, all its devices together.
 pub(crate) async fn totals(
     conn: &mut PgConnection,
     sender: &str,
 ) -> Result<(Totals, Totals), sqlx::Error> {
-    let found: Vec<(String, i64, i64, i64)> = sqlx::query_as(
-        "SELECT sender,rows,bytes,records FROM ss_message_totals WHERE sender=$1 OR sender=$2",
+    let member = crate::devices::siblings(&mut *conn, sender).await?;
+    let found: Vec<(bool, i64, i64, i64)> = sqlx::query_as(
+        "SELECT sender=$1,rows,bytes,records FROM ss_message_totals WHERE sender=$1 OR sender=ANY($2)",
     )
     .bind(SERVER)
-    .bind(sender)
+    .bind(&member)
     .fetch_all(&mut *conn)
     .await?;
-    let of = |name: &str| {
+    let of = |server: bool| {
         found
             .iter()
-            .find(|row| row.0 == name)
-            .map(|row| Totals {
-                rows: row.1,
-                bytes: row.2,
-                records: row.3,
+            .filter(|row| row.0 == server)
+            .fold(Totals::default(), |sum, row| Totals {
+                rows: sum.rows + row.1,
+                bytes: sum.bytes + row.2,
+                records: sum.records + row.3,
             })
-            .unwrap_or_default()
     };
-    Ok((of(SERVER), of(sender)))
+    Ok((of(true), of(false)))
 }
 
-/// Whether one more message of `size` bytes fits: from a sender whose
-/// totals are `sent`, on a server whose totals are `server`.
-pub(crate) fn fits(server: Totals, sent: Totals, size: i64) -> bool {
-    server.rows < SERVER_ROWS
-        && sent.rows < SENDER_ROWS
+/// Whether one more submission of `copies` messages with `size` bytes in all
+/// fits: from a member whose totals are `sent`, on a server whose totals are
+/// `server`.
+pub(crate) fn fits(server: Totals, sent: Totals, copies: i64, size: i64) -> bool {
+    copies <= SERVER_ROWS.saturating_sub(server.rows)
+        && copies <= SENDER_ROWS.saturating_sub(sent.rows)
         && size <= SENDER_BYTES.saturating_sub(sent.bytes)
         && size <= SERVER_BYTES.saturating_sub(server.bytes)
         && server.records < SERVER_RECORDS
         && sent.records < SENDER_RECORDS
 }
 
-/// A message of `size` bytes from `sender` starts to wait.
-pub(crate) async fn stored(
+/// One submission: the ciphertext for each recipient, the record first.
+pub(crate) struct Upload<'a> {
+    pub sender: &'a str,
+    pub id: &'a str,
+    pub copies: Vec<(&'a str, &'a [u8])>,
+    /// The digest of the whole submission when it is one for several
+    /// devices; `None` for a plain message to one account.
+    pub request: Option<Vec<u8>>,
+}
+
+/// Stores every copy under the next sequence, or refuses all of them.
+pub(crate) async fn store(
     conn: &mut PgConnection,
-    sender: &str,
-    size: i64,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO ss_message_totals VALUES($1,1,$3,1),($2,1,$3,1) ON CONFLICT(sender) DO UPDATE SET rows=ss_message_totals.rows+1,bytes=ss_message_totals.bytes+EXCLUDED.bytes,records=ss_message_totals.records+1")
+    upload: Upload<'_>,
+) -> Result<i64, crate::Failure> {
+    let Upload {
+        sender,
+        id,
+        copies,
+        request,
+    } = upload;
+    let size: i64 = copies.iter().map(|(_, bytes)| bytes.len() as i64).sum();
+    // Only messages that wait count against the storage quotas; the
+    // records of all messages have a bound of their own (issue #405).
+    let (server, sent) = totals(conn, sender).await?;
+    if !fits(server, sent, copies.len() as i64, size) {
+        return Err(crate::Failure(
+            axum::http::StatusCode::INSUFFICIENT_STORAGE,
+            "quota_exceeded",
+        ));
+    }
+    let sequence: i64 =
+        sqlx::query_scalar("UPDATE ss_meta SET sequence=sequence+1 WHERE id=1 RETURNING sequence")
+            .fetch_one(&mut *conn)
+            .await?;
+    for (index, (recipient, bytes)) in copies.iter().copied().enumerate() {
+        let (a, b) = if sender < recipient {
+            (sender, recipient)
+        } else {
+            (recipient, sender)
+        };
+        sqlx::query("INSERT INTO ss_conversations VALUES($1,$2) ON CONFLICT DO NOTHING")
+            .bind(a)
+            .bind(b)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("INSERT INTO ss_messages(sequence,sender,recipient,message_id,ciphertext,first_account,second_account,digest,size,request,record) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
+            .bind(sequence)
+            .bind(sender)
+            .bind(recipient)
+            .bind(id)
+            .bind(bytes)
+            .bind(a)
+            .bind(b)
+            .bind(sha2::Sha256::digest(bytes).to_vec())
+            .bind(bytes.len() as i32)
+            .bind(&request)
+            .bind(index == 0)
+            .execute(&mut *conn)
+            .await?;
+    }
+    sqlx::query("INSERT INTO ss_message_totals VALUES($1,$3,$4,1),($2,$3,$4,1) ON CONFLICT(sender) DO UPDATE SET rows=ss_message_totals.rows+EXCLUDED.rows,bytes=ss_message_totals.bytes+EXCLUDED.bytes,records=ss_message_totals.records+1")
         .bind(SERVER)
         .bind(sender)
+        .bind(copies.len() as i64)
         .bind(size)
         .execute(&mut *conn)
         .await?;
-    Ok(())
+    Ok(sequence)
 }
+
+/// What waited for a recipient up to a sequence loses its ciphertext: the
+/// messages and bytes freed of each sender, and the sequences of the copies
+/// that are not records.
+const FREE: &str = "WITH freed AS (UPDATE ss_messages SET ciphertext=NULL,delivered=extract(epoch FROM clock_timestamp())::bigint WHERE recipient=$1 AND sequence<=$2 AND ciphertext IS NOT NULL RETURNING sender,size,sequence,record) SELECT sender,count(*),coalesce(sum(size),0)::bigint,coalesce(array_agg(sequence) FILTER(WHERE NOT record),'{}') FROM freed GROUP BY sender";
+/// The same in a table that holds no copies yet (`holds_copies`).
+const FREE_WITHOUT_COPIES: &str = "WITH freed AS (UPDATE ss_messages SET ciphertext=NULL,delivered=extract(epoch FROM clock_timestamp())::bigint WHERE recipient=$1 AND sequence<=$2 AND ciphertext IS NOT NULL RETURNING sender,size) SELECT sender,count(*),coalesce(sum(size),0)::bigint,'{}'::bigint[] FROM freed GROUP BY sender";
 
 /// The recipient's phone has stored everything up to `after`: the ciphertext
 /// of what waited for it up to there is deleted and stops counting. The
-/// records stay.
+/// records stay; a copy that is not the record goes whole.
 pub(crate) async fn acknowledge(
     conn: &mut PgConnection,
     recipient: &str,
     after: i64,
 ) -> Result<(), sqlx::Error> {
-    let freed: Vec<(String, i64, i64)> = sqlx::query_as("WITH freed AS (UPDATE ss_messages SET ciphertext=NULL,delivered=extract(epoch FROM clock_timestamp())::bigint WHERE recipient=$1 AND sequence<=$2 AND ciphertext IS NOT NULL RETURNING sender,size) SELECT sender,count(*),coalesce(sum(size),0)::bigint FROM freed GROUP BY sender")
+    free(conn, FREE, recipient, after).await
+}
+
+/// Nobody will read what waits for `recipient`: all of it is freed. Also for
+/// an operator's command on a database from before copies.
+pub(crate) async fn discard(conn: &mut PgConnection, recipient: &str) -> Result<(), sqlx::Error> {
+    let query = match holds_copies(conn).await? {
+        true => FREE,
+        false => FREE_WITHOUT_COPIES,
+    };
+    free(conn, query, recipient, i64::MAX).await
+}
+
+async fn free(
+    conn: &mut PgConnection,
+    query: &'static str,
+    recipient: &str,
+    after: i64,
+) -> Result<(), sqlx::Error> {
+    let freed: Vec<(String, i64, i64, Vec<i64>)> = sqlx::query_as(query)
         .bind(recipient)
         .bind(after)
         .fetch_all(&mut *conn)
@@ -147,11 +253,19 @@ pub(crate) async fn acknowledge(
     if freed.is_empty() {
         return Ok(());
     }
-    let (mut rows, mut bytes) = (0i64, 0i64);
-    for (sender, count, size) in &freed {
+    let (mut rows, mut bytes, mut copies) = (0i64, 0i64, Vec::new());
+    for (sender, count, size, sequences) in freed {
         rows += count;
         bytes += size;
-        forget(conn, sender, *count, *size).await?;
+        copies.extend(sequences);
+        forget(conn, &sender, count, size).await?;
+    }
+    if !copies.is_empty() {
+        sqlx::query("DELETE FROM ss_messages WHERE recipient=$1 AND sequence=ANY($2)")
+            .bind(recipient)
+            .bind(copies)
+            .execute(&mut *conn)
+            .await?;
     }
     forget(conn, SERVER, rows, bytes).await
 }
@@ -179,17 +293,20 @@ mod tests {
     #[test]
     fn a_message_fits_until_a_waiting_quota_or_the_record_bound_is_reached() {
         let none = Totals::default();
-        assert!(fits(none, none, 16384));
+        assert!(fits(none, none, 1, 16384));
         let waiting = |rows, bytes| Totals {
             rows,
             bytes,
             records: rows,
         };
-        assert!(!fits(none, waiting(SENDER_ROWS, 0), 1));
-        assert!(!fits(waiting(SERVER_ROWS, 0), none, 1));
-        assert!(fits(none, waiting(1, SENDER_BYTES - 1), 1));
-        assert!(!fits(none, waiting(1, SENDER_BYTES - 1), 2));
-        assert!(!fits(waiting(1, SERVER_BYTES), none, 1));
+        assert!(!fits(none, waiting(SENDER_ROWS, 0), 1, 1));
+        assert!(!fits(waiting(SERVER_ROWS, 0), none, 1, 1));
+        assert!(fits(none, waiting(1, SENDER_BYTES - 1), 1, 1));
+        assert!(!fits(none, waiting(1, SENDER_BYTES - 1), 1, 2));
+        assert!(!fits(waiting(1, SERVER_BYTES), none, 1, 1));
+        // Every copy counts.
+        assert!(fits(none, waiting(SENDER_ROWS - 9, 0), 9, 9));
+        assert!(!fits(none, waiting(SENDER_ROWS - 8, 0), 9, 9));
         // Delivered messages take no place among those that wait, but
         // their records are counted.
         let delivered = |records| Totals {
@@ -200,9 +317,10 @@ mod tests {
         assert!(fits(
             delivered(SERVER_RECORDS - 1),
             delivered(SENDER_RECORDS - 1),
+            1,
             1
         ));
-        assert!(!fits(none, delivered(SENDER_RECORDS), 1));
-        assert!(!fits(delivered(SERVER_RECORDS), none, 1));
+        assert!(!fits(none, delivered(SENDER_RECORDS), 1, 1));
+        assert!(!fits(delivered(SERVER_RECORDS), none, 1, 1));
     }
 }

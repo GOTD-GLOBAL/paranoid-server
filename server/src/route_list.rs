@@ -173,12 +173,7 @@ pub(crate) async fn read(
     pin: &str,
     body: &[u8],
 ) -> Result<Value, Failure> {
-    let empty = serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|body| body.as_object().map(serde_json::Map::is_empty));
-    if empty != Some(true) {
-        return Err(crate::invalid());
-    }
+    crate::empty_object(body)?;
     let row = locked(conn, realm, pin).await?;
     let Some(list) = &row.list else {
         return Err(Failure(axum::http::StatusCode::NOT_FOUND, "routes_unset"));

@@ -5,11 +5,13 @@ use axum::{
     http::{StatusCode, Uri},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
+use paranoid_key_protocol::group_v1::canonical_id;
 use serde_json::{json, Value};
 use sha2::Digest;
-use sqlx::{Postgres, Transaction};
-/// Sequence, recipient, digest and size of a stored message.
-type Stored = (i64, String, Option<Vec<u8>>, Option<i32>);
+use sqlx::{PgConnection, Postgres, Transaction};
+/// Sequence, recipient, digest and size of a stored message, and the digest
+/// of its submission when that was one for several devices.
+type Stored = (i64, String, Option<Vec<u8>>, Option<i32>, Option<Vec<u8>>);
 
 pub(crate) async fn messages(
     tx: &mut Transaction<'_, Postgres>,
@@ -52,31 +54,25 @@ pub(crate) async fn messages(
     }
     let i: Submission = serde_json::from_slice(body).map_err(|_| invalid())?;
     i.hint()?;
-    if !paranoid_key_protocol::hex32(&i.recipient)
-        || i.recipient == sender
-        || uuid::Uuid::parse_str(&i.id)
-            .map(|u| u.to_string() != i.id)
-            .unwrap_or(true)
+    if !paranoid_key_protocol::hex32(&i.recipient) || i.recipient == sender || !canonical_id(&i.id)
     {
         return Err(invalid());
     }
-    let bytes = STANDARD.decode(&i.ciphertext).map_err(|_| invalid())?;
-    if bytes.is_empty() || bytes.len() > 16384 || STANDARD.encode(&bytes) != i.ciphertext {
-        return Err(invalid());
-    }
+    let bytes = crate::envelope(&i.ciphertext)?;
     // A delivered message keeps only the digest and size of its ciphertext
     // (issue #405); an exact retry is told apart by them.
     let digest: Vec<u8> = sha2::Sha256::digest(&bytes).to_vec();
     let size = bytes.len() as i64;
     let old: Option<Stored> = sqlx::query_as(
-        "SELECT sequence,recipient,digest,size FROM ss_messages WHERE sender=$1 AND message_id=$2",
+        "SELECT sequence,recipient,digest,size,request FROM ss_messages WHERE sender=$1 AND message_id=$2",
     )
     .bind(sender)
     .bind(&i.id)
     .fetch_optional(&mut **tx)
     .await?;
-    if let Some((sequence, recipient, old_digest, old_size)) = old {
-        if recipient != i.recipient
+    if let Some((sequence, recipient, old_digest, old_size, request)) = old {
+        if request.is_some()
+            || recipient != i.recipient
             || old_digest.as_deref() != Some(digest.as_slice())
             || old_size.map(i64::from) != Some(size)
         {
@@ -85,12 +81,6 @@ pub(crate) async fn messages(
         // An exact retry: stored before, so it wakes nobody again.
         return Ok((json!({"id":i.id,"sequence":sequence}), false));
     }
-    // Only messages that wait count against the storage quotas; the
-    // records of all messages have a bound of their own (issue #405).
-    let (server, sent) = crate::message_store::totals(tx, sender).await?;
-    if !crate::message_store::fits(server, sent, size) {
-        return Err(Failure(StatusCode::INSUFFICIENT_STORAGE, "quota_exceeded"));
-    }
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM ss_accounts WHERE account=$1 AND mode='active')",
     )
@@ -98,65 +88,56 @@ pub(crate) async fn messages(
     .fetch_one(&mut **tx)
     .await?;
     if !exists {
-        // RFC-0027: an identity-v3 replacement retires the old transport account.
-        // Report it explicitly instead of a durable one-check acceptance that the
-        // retired device can never read. v2 keeps its unchanged generic error.
-        if report_retired {
-            if crate::devices::of_a_removed_member(tx, &i.recipient).await? {
-                return Err(Failure(StatusCode::CONFLICT, "recipient_removed"));
-            }
-            let retired: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM id_bindings WHERE account=$1 AND retired)",
-            )
-            .bind(&i.recipient)
-            .fetch_one(&mut **tx)
-            .await?;
-            if retired {
-                return Err(Failure(StatusCode::CONFLICT, "recipient_retired"));
-            }
-            // The account of a banned membership (a member the administrator removed,
-            // ADR-0018) is as final, but it is not a phone that was replaced: nothing
-            // will ever be delivered to it and there is no successor to look for. The
-            // sender is told so for good and drops the envelope, instead of repeating
-            // it in front of everything else it has to send.
-            let removed: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM id_memberships WHERE account=$1 AND state='banned')",
-            )
-            .bind(&i.recipient)
-            .fetch_one(&mut **tx)
-            .await?;
-            if removed {
-                return Err(Failure(StatusCode::CONFLICT, "recipient_removed"));
-            }
-        }
-        return Err(invalid());
+        return Err(match report_retired {
+            true => unreachable(tx, &i.recipient).await?,
+            false => invalid(),
+        });
     }
-    let (a, b) = if sender < i.recipient.as_str() {
-        (sender, i.recipient.as_str())
-    } else {
-        (i.recipient.as_str(), sender)
+    if report_retired && !crate::devices::may_write(tx, sender, &i.recipient).await? {
+        return Err(Failure(StatusCode::CONFLICT, "recipient_unsupported"));
+    }
+    let upload = crate::message_store::Upload {
+        sender,
+        id: &i.id,
+        copies: vec![(&i.recipient, &bytes)],
+        request: None,
     };
-    sqlx::query("INSERT INTO ss_conversations VALUES($1,$2) ON CONFLICT DO NOTHING")
-        .bind(a)
-        .bind(b)
-        .execute(&mut **tx)
-        .await?;
-    let sequence: i64 =
-        sqlx::query_scalar("UPDATE ss_meta SET sequence=sequence+1 WHERE id=1 RETURNING sequence")
-            .fetch_one(&mut **tx)
-            .await?;
-    sqlx::query("INSERT INTO ss_messages(sequence,sender,recipient,message_id,ciphertext,first_account,second_account,digest,size) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
-        .bind(sequence)
-        .bind(sender)
-        .bind(&i.recipient)
-        .bind(&i.id)
-        .bind(bytes)
-        .bind(a)
-        .bind(b)
-        .bind(digest)
-        .bind(size as i32)
-        .execute(&mut **tx)
-        .await?;
-    crate::message_store::stored(tx, sender, size).await?;
+    let sequence = crate::message_store::store(tx, upload).await?;
     Ok((json!({"id":i.id,"sequence":sequence}), true))
+}
+
+/// Why nothing can be sent to `account`, which does not serve (identity-v3).
+pub(crate) async fn unreachable(
+    conn: &mut PgConnection,
+    account: &str,
+) -> Result<Failure, sqlx::Error> {
+    if crate::devices::of_a_removed_member(conn, account).await? {
+        return Ok(Failure(StatusCode::CONFLICT, "recipient_removed"));
+    }
+    // RFC-0027: an identity-v3 replacement retires the old transport account.
+    // Report it explicitly instead of a durable one-check acceptance that the
+    // retired device can never read. v2 keeps its unchanged generic error.
+    let retired: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM id_bindings WHERE account=$1 AND retired)")
+            .bind(account)
+            .fetch_one(&mut *conn)
+            .await?;
+    if retired {
+        return Ok(Failure(StatusCode::CONFLICT, "recipient_retired"));
+    }
+    // The account of a banned membership (a member the administrator removed,
+    // ADR-0018) is as final, but it is not a phone that was replaced: nothing
+    // will ever be delivered to it and there is no successor to look for. The
+    // sender is told so for good and drops the envelope, instead of repeating
+    // it in front of everything else it has to send.
+    let removed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM id_memberships WHERE account=$1 AND state='banned')",
+    )
+    .bind(account)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(match removed {
+        true => Failure(StatusCode::CONFLICT, "recipient_removed"),
+        false => invalid(),
+    })
 }

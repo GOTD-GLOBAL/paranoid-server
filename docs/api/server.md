@@ -8,7 +8,7 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 
 | Route | Auth | Purpose |
 | --- | --- | --- |
-| `GET /health` | none | Liveness, protocol name, admission mode, for a trial server until when it admits new members ([identity](../protocol/identity.md)), whether it takes call hints and gives early TURN credentials, and the facts an attachment reservation may carry (`attachment_facts`), and that it takes linked devices (`devices`) ([transport](../protocol/transport.md#health)); `503 unavailable` when the database cannot be read |
+| `GET /health` | none | Liveness, protocol name, admission mode, for a trial server until when it admits new members ([identity](../protocol/identity.md)), whether it takes call hints and gives early TURN credentials, and the facts an attachment reservation may carry (`attachment_facts`), and that it takes linked devices (`devices`) and messages to several devices (`device_messages`) ([transport](../protocol/transport.md#health)); `503 unavailable` when the database cannot be read |
 | `POST /v2/auth/challenge` | none | Challenge for a device proof |
 | `POST /v2/auth/verify` | proof | Device binding status |
 | `POST /v2/session` | proof | Open a signed session |
@@ -35,6 +35,8 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 | `POST /v3/directory/attest` | session | Keep the device signature of own binding |
 | `POST /v3/devices/list`, `POST /v3/devices/stop` | session of the main phone | Hand in the signed list of the nickname's devices, end one of them ([devices](../protocol/devices.md#on-a-server)) |
 | `POST /v3/devices/own` | session | The member's own devices, for each of them |
+| `POST /v3/devices/capable` | session | The caller's app reads device lists |
+| `POST /v3/devices/message` | session | A 1:1 message with a copy for each device ([devices](../protocol/devices.md#messages)) |
 | `POST /v3/devices/challenge` | none | Challenge for a device that enrols with its link key |
 | `POST /v3/devices/enrol` | link key + device | Enroll a linked device |
 | `POST /v3/devices/leave` | link key | A linked device removes itself |
@@ -358,7 +360,7 @@ stay as it left them.
 | `RES_OPTIONS` | no | Not read by the server but by the system's name resolver. The installer's unit sets `single-request-reopen timeout:1 attempts:3`: on some hosters' networks one of the two lookups glibc sends from one socket is lost, or a name server loses questions, and every new connection would then wait 5 seconds; a lost question is asked again after one second (deploy also names the name servers the server is given) |
 | `PARANOID_ANDROID_UPDATE_ROOT` | no | Directory served as the APK feed |
 | `PARANOID_AVATAR_SERVER_MB` | no | Storage for the files of profile photos on the whole server, in MiB (default 1024); `0` turns photos off: none is accepted and none the server has is served; the installer keeps the line (ADR-0034) |
-| `PARANOID_ATTACHMENT_MEMBER_MB`, `PARANOID_ATTACHMENT_SERVER_MB` | no | Attachment storage not yet received per sender (default 3072) and for the whole server (default 8192), in MiB (ADR-0050); `0` turns attachments off (ADR-0019) |
+| `PARANOID_ATTACHMENT_MEMBER_MB`, `PARANOID_ATTACHMENT_SERVER_MB` | no | Attachment storage not yet received per sender, a main phone with all its devices (default 3072) and for the whole server (default 8192), in MiB (ADR-0050); `0` turns attachments off (ADR-0019) |
 | `PARANOID_REGISTRY_FIXTURE` | no, `identity-v3-local` only | JSON registry fixture instead of a Solana network |
 | `PARANOID_LOCAL_SESSION_SECONDS`, `PARANOID_LOCAL_WAIT_SECONDS`, `PARANOID_LOCAL_SOCKET_SECONDS` | no, `identity-v3-local` only | Shorter session lifetime (default 300), long-poll wait (20) and age at which a socket retires (120) for tests; rejected in production mode |
 

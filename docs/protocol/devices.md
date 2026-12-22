@@ -3,12 +3,14 @@
 How one nickname has several devices on a server
 (ADR-0069). Code:
 `crates/key-protocol/src/devices_v1.rs` (the signed list),
-`device_link_v1.rs` (what a linked device signs) and `server/src/devices.rs`.
+`device_link_v1.rs` (what a linked device signs), `server/src/devices.rs` and
+`server/src/device_messages.rs`.
 Test vectors: `device-list-v1-vectors.json`; the transcripts of a linked
 device are fixed in `crates/key-protocol/tests/device_link.rs`.
 
-The server's part exists and is announced by `"devices":"devices-v1"` in
-`GET /health`. No app signs a list, links a device or reads the devices of
+The server's part exists and is announced in `GET /health` by
+`"devices":"devices-v1"` and, for [messages](#messages) to several devices,
+`"device_messages":"device-messages-v1"`. No app signs a list, links a device or reads the devices of
 another member, so in practice a nickname has one device on a server
 ([identity](identity.md#membership-on-a-server)).
 
@@ -128,6 +130,8 @@ by or about its main phone.
 | `POST /v3/devices/list` | session, main phone | the device list, at most 24,576 bytes | `{version, digest}` |
 | `POST /v3/devices/stop` | session, main phone | `{key}` | `{key, account, through}` |
 | `POST /v3/devices/own` | session, any device of the member | `{}` | [below](#own-devices) |
+| `POST /v3/devices/capable` | session, any device of the member | `{}` | `{capable: true}`: the caller's app reads device lists |
+| `POST /v3/devices/message` | session, any device of the member | [below](#messages), at most 221,184 bytes | `{id, sequence}` |
 | `POST /v3/devices/challenge` | none | `{genesis, program, identity, owner, main, key, credential_object}` | the challenge |
 | `POST /v3/devices/enrol` | link key and device-auth key | `{id, link_signature, device_signature, card}` | `{key, account, since}` |
 | `POST /v3/devices/leave` | link key | `{main, key, signature}` | `{key, left: true}` |
@@ -231,6 +235,58 @@ phone itself: no list in force speaks of them. `devices` is `null` for a
 member whose main phone has handed in no list, else `{list, active}` as
 above. An allowed device that has not enrolled is not active.
 
+### Messages
+
+`POST /v3/devices/message` stores one 1:1 message with a copy for each device
+it is for, all or none:
+
+| Field | Value |
+| --- | --- |
+| `id` | the message's ID, as in `POST /v2/messages` |
+| `from` | the sender's own list as `{version, digest}`, `null` while its main phone has handed in none |
+| `to` | `{account, list}`: the person's main phone, and that person's list as in `from`; `null` for a message to the sender's own other devices only |
+| `copies` | 1 to 9 of `{account, ciphertext, wake, hint}`, one for each device |
+
+The copies are for exactly the devices that serve now: the main phone and the
+active devices of the person, and those of the sender without the sending one.
+`ciphertext`, `wake` and `hint` are each device's own, as in
+[`POST /v2/messages`](transport.md#session-operations); a copy for an own
+device that should not notify says `wake: "none"`. `from`, `to` and `list` are
+written out also when they are `null`.
+
+Every copy has the message's `id` and one `sequence`, and is an inbox entry
+like any 1:1 message, whose `sender` is the account of the sending device. It
+waits for its own device and is deleted once that device has it. One record
+stays, as for a plain message, until the sender's account is deleted; for a
+sender without other devices also only until the person's is. An exact retry
+(the same person, accounts and ciphertexts) gets its sequence, whatever changed since, and wakes nobody; other
+ones, or a plain message with the same ID, are `409 idempotency_conflict`.
+
+When a list named is not the newest one or the copies are for other devices,
+nothing is stored and the answer is `409` with
+
+```text
+{"error": "devices_changed", "from": ..., "to": ...}
+```
+
+where `from` and `to` are the sender's and the person's `{list, active}` as
+[a peer reads them](#another-members-devices), or `null` without a list; `to`
+is absent for a message to own devices. This is also how the devices of a
+person hidden from the directory are read, by whoever knows the account. The
+sender checks the lists and encrypts anew.
+
+A person whose main phone never sent `capable` is `409 recipient_unsupported`:
+that app gets plain messages from a main phone only, and `POST /v2/messages`
+of a linked device to such a person has the same answer, as has reserving an
+attachment for them. A main phone that is
+over is `recipient_retired` or `recipient_removed`; an account that is no main
+phone, or the sender's own, is `400 invalid_envelope`.
+
+Storage limits count a main phone together with all devices it ever linked
+(another main phone of the member starts anew): messages and ciphertext that wait, each copy as one, records,
+one for a message, and attachments, whose objects still belong to the
+account that reserved them ([limits](transport.md#limits)).
+
 ### Refusals
 
 | Code | Meaning |
@@ -238,6 +294,7 @@ above. An allowed device that has not enrolled is not active.
 | `400 devices_invalid` | the list has not the form above |
 | `409 devices_*` | the code of the [check](#checking-a-list) or of the [order](#order) that failed |
 | `409 device_not_stopped`, `device_boundary`, `device_ended` | [above](#handing-in-a-list); `device_ended` also for a device that enrols after its end |
+| `409 devices_changed`, `recipient_unsupported` | [above](#messages) |
 | `409 device_bound` | the link key has another credential here |
 | `409 card_mismatch` | the card is not one of the credential |
 | `403 not_main_phone` | a linked device asked for `list` or `stop` |

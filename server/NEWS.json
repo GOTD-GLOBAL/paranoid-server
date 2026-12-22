@@ -220,5 +220,24 @@
         "Когда приложения научатся связывать устройства, этот сервер их не примет."
       ]
     }
+  },
+  {
+    "release": 41,
+    "new": {
+      "en": [
+        "Groundwork for messages that arrive on all devices of a person; the apps do not use it yet."
+      ],
+      "ru": [
+        "Основа для сообщений, которые приходят на все устройства человека; приложения ею пока не пользуются."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "When the apps learn to use several devices, messages will not reach the added ones."
+      ],
+      "ru": [
+        "Когда приложения научатся работать на нескольких устройствах, сообщения не дойдут до добавленных."
+      ]
+    }
   }
 ]

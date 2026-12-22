@@ -67,7 +67,7 @@ pub(crate) const LIFT: &str = "DO $$BEGIN IF NOT EXISTS(SELECT 1 FROM pg_constra
 /// Storage limits set by the operator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// Bytes one member may have stored as sender.
+    /// Bytes one member may have stored as sender, from all its devices.
     pub member: i64,
     /// Bytes the whole server may store.
     pub server: i64,
@@ -305,7 +305,8 @@ pub(crate) async fn control(
                     Failure(StatusCode::CONFLICT, "recipient_removed")
                 });
             }
-            if !capable {
+            // Nor for whom the message with its descriptor would be refused.
+            if !capable || !crate::devices::may_write(conn, caller, &recipient).await? {
                 return Err(Failure(StatusCode::CONFLICT, "recipient_unsupported"));
             }
             // A large object only for an app that reads one (ADR-0050),
@@ -321,10 +322,12 @@ pub(crate) async fn control(
                     return Err(Failure(StatusCode::CONFLICT, "recipient_large_unsupported"));
                 }
             }
+            // The devices of a member share its limits (ADR-0069).
+            let member = crate::devices::siblings(conn, caller).await?;
             let (used, mine, open, all, held): (i64, i64, i64, i64, i64) = sqlx::query_as(
-                "SELECT coalesce(sum(size),0)::bigint,coalesce(sum(size) FILTER(WHERE sender=$1),0)::bigint,count(*) FILTER(WHERE sender=$1 AND completed IS NULL),count(*),count(*) FILTER(WHERE sender=$1) FROM ss_attachments",
+                "SELECT coalesce(sum(size),0)::bigint,coalesce(sum(size) FILTER(WHERE sender=ANY($1)),0)::bigint,count(*) FILTER(WHERE sender=ANY($1) AND completed IS NULL),count(*),count(*) FILTER(WHERE sender=ANY($1)) FROM ss_attachments",
             )
-            .bind(caller)
+            .bind(&member)
             .fetch_one(&mut *conn)
             .await?;
             if open >= OPEN_PER_MEMBER {

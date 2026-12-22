@@ -45,7 +45,8 @@ pub(crate) const LIST_LIMIT: usize = 24_576;
 /// the last sequence of its messages that were deleted with their recipient (a
 /// trigger notes it, whichever build deletes them),
 /// `ended` the sequence of its last message once it is over, `own` that it left by
-/// itself. The keys of a linked credential are tombstones in `id_bindings`
+/// itself. `id_device_clients` holds the accounts whose app said that it reads
+/// device lists. The keys of a linked credential are tombstones in `id_bindings`
 /// like any other, with no membership, so that no build binds them again.
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS public.id_device_lists (
@@ -68,6 +69,9 @@ CREATE TABLE IF NOT EXISTS public.id_devices (
  CHECK((account IS NULL) = (proof IS NULL) AND (account IS NULL) = (card IS NULL))
 );
 CREATE INDEX IF NOT EXISTS id_devices_membership ON public.id_devices(membership);
+CREATE TABLE IF NOT EXISTS public.id_device_clients (
+ account TEXT PRIMARY KEY REFERENCES public.ss_accounts(account)
+);
 CREATE OR REPLACE FUNCTION public.id_devices_with_main() RETURNS trigger LANGUAGE plpgsql
  SET search_path = pg_catalog, public AS $$
 BEGIN
@@ -119,7 +123,7 @@ pub(crate) async fn person(
     conn: &mut PgConnection,
     account: &str,
 ) -> Result<Option<Person>, sqlx::Error> {
-    let found: Option<(String, String)> = sqlx::query_as("SELECT m.membership,m.account FROM id_memberships m JOIN id_bindings b ON b.account=m.account AND b.membership=m.membership WHERE m.state='active' AND NOT b.retired AND (m.account=$1 OR m.account=(SELECT main FROM id_devices WHERE account=$1 AND ended IS NULL))")
+    let found: Option<(String, String)> = sqlx::query_as("SELECT m.membership,m.account FROM id_memberships m JOIN id_bindings b ON b.account=m.account AND b.membership=m.membership JOIN ss_accounts a ON a.account=m.account WHERE m.state='active' AND NOT b.retired AND a.mode='active' AND (m.account=$1 OR m.account=(SELECT main FROM id_devices WHERE account=$1 AND ended IS NULL))")
         .bind(account)
         .fetch_optional(&mut *conn)
         .await?;
@@ -137,6 +141,81 @@ pub(crate) async fn main_of(conn: &mut PgConnection, account: &str) -> Result<St
     Ok(main.unwrap_or_else(|| account.to_owned()))
 }
 
+/// The transport accounts whose storage counts together: the main phone
+/// behind `account` and every device it ever linked, also those that are
+/// over, so that a new device brings no new share. Another main phone of the
+/// member starts anew, as a new phone always did: records are never deleted,
+/// and their bound must not follow a person from phone to phone.
+pub(crate) async fn siblings(
+    conn: &mut PgConnection,
+    account: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    if !created(conn).await? {
+        return Ok(vec![account.to_owned()]);
+    }
+    sqlx::query_scalar("WITH main AS (SELECT coalesce((SELECT main FROM id_devices WHERE account=$1),$1) AS account) SELECT account FROM main UNION SELECT d.account FROM id_devices d JOIN main ON d.main=main.account WHERE d.account IS NOT NULL")
+        .bind(account)
+        .fetch_all(&mut *conn)
+        .await
+}
+
+/// The linked accounts of the main phone `main` that serve now.
+pub(crate) async fn serving(
+    conn: &mut PgConnection,
+    main: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT d.account FROM id_devices d JOIN ss_accounts a ON a.account=d.account WHERE d.main=$1 AND d.ended IS NULL AND a.mode='active'")
+        .bind(main)
+        .fetch_all(&mut *conn)
+        .await
+}
+
+/// Whether the app of `account` said that it reads device lists.
+pub(crate) async fn reads_lists(
+    conn: &mut PgConnection,
+    account: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM id_device_clients WHERE account=$1)")
+        .bind(account)
+        .fetch_one(&mut *conn)
+        .await
+}
+
+/// Whether a plain message from `sender` can be read by the app of
+/// `recipient`. A linked device writes only to an app that reads device
+/// lists, which alone knows whose device it is, and to its own person.
+pub(crate) async fn may_write(
+    conn: &mut PgConnection,
+    sender: &str,
+    recipient: &str,
+) -> Result<bool, sqlx::Error> {
+    let own = main_of(conn, sender).await?;
+    if own == sender {
+        return Ok(true);
+    }
+    let theirs = main_of(conn, recipient).await?;
+    Ok(theirs == own || reads_lists(conn, &theirs).await?)
+}
+
+/// Deletes what these accounts said about their apps. The table is not there
+/// yet when an operator's command runs before the first start.
+pub(crate) async fn forget(
+    conn: &mut PgConnection,
+    accounts: &[String],
+) -> Result<(), sqlx::Error> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.id_device_clients') IS NOT NULL")
+            .fetch_one(&mut *conn)
+            .await?;
+    if exists {
+        sqlx::query("DELETE FROM id_device_clients WHERE account=ANY($1)")
+            .bind(accounts)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 /// The newest list of a member, whichever of its main phones signed it.
 async fn newest(conn: &mut PgConnection, membership: &str) -> Result<Option<DeviceList>, Failure> {
     let list: Option<String> =
@@ -149,7 +228,10 @@ async fn newest(conn: &mut PgConnection, membership: &str) -> Result<Option<Devi
 }
 
 /// The list that counts now: signed by the phone that is the main one.
-async fn current(conn: &mut PgConnection, person: &Person) -> Result<Option<DeviceList>, Failure> {
+pub(crate) async fn current(
+    conn: &mut PgConnection,
+    person: &Person,
+) -> Result<Option<DeviceList>, Failure> {
     let list = newest(conn, &person.membership).await?;
     Ok(list.filter(|list| list.account == person.main))
 }
@@ -194,7 +276,7 @@ async fn end(
                 .bind(account)
                 .fetch_one(&mut *conn)
                 .await?;
-        crate::message_store::acknowledge(&mut *conn, account, i64::MAX).await?;
+        crate::message_store::discard(&mut *conn, account).await?;
         retired = crate::registry_feed::revoke(&mut *conn, account).await?;
     }
     sqlx::query("INSERT INTO id_devices(main,key,membership,ended,own) VALUES($1,$2,$3,$4,$5) ON CONFLICT(main,key) DO UPDATE SET ended=EXCLUDED.ended,own=EXCLUDED.own")
@@ -242,6 +324,9 @@ pub(crate) async fn sweep(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     if !left.is_empty() {
         crate::account_deletion::forget(&mut tx, &left).await?;
     }
+    sqlx::query("DELETE FROM id_device_clients c WHERE NOT EXISTS(SELECT 1 FROM ss_accounts a WHERE a.account=c.account AND a.mode='active')")
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await
 }
 
@@ -301,7 +386,7 @@ pub(crate) async fn cut(conn: &mut PgConnection, main: &str) -> Result<Vec<Strin
 }
 
 /// The routes inside a signed session: `list` and `stop` for the main phone,
-/// `own` for every device of the member.
+/// `own` and `capable` for every device of the member.
 pub(crate) async fn session(
     s: &Arc<Service>,
     context: &SessionV2,
@@ -320,10 +405,19 @@ pub(crate) async fn session(
         .await?
         .ok_or_else(denied)?;
     if route == "/v3/devices/own" {
-        serde_json::from_slice::<Own>(body).map_err(|_| crate::invalid())?;
+        crate::empty_object(body)?;
         let answer = own(&mut tx, &person).await?;
         tx.commit().await?;
         return Ok(answer);
+    }
+    if route == "/v3/devices/capable" {
+        crate::empty_object(body)?;
+        sqlx::query("INSERT INTO id_device_clients(account) VALUES($1) ON CONFLICT DO NOTHING")
+            .bind(&credential.account)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(json!({"capable": true}));
     }
     // A linked device can remove only itself.
     if person.main != credential.account {
@@ -418,10 +512,6 @@ async fn hand_in(
         .await?;
     Ok((answer, retired))
 }
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Own {}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]

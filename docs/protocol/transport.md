@@ -233,7 +233,7 @@ reserved by a server before release 35; each object keeps the time it was
 reserved with), and every object whose sender or recipient
 account is no longer active (a banned member, a replaced phone), at start
 and every hour; account deletion deletes them at once. Limits: at most 8
-unfinished objects per sender (`429 too_many_uploads`), 1000 objects per sender and 100000 per server, finished or not (`507 quota_exceeded`), and the bytes stored
+unfinished objects per sender, a main phone with all its devices (`429 too_many_uploads`), 1000 objects per sender and 100000 per server, finished or not (`507 quota_exceeded`), and the bytes stored
 per sender and per server that `PARANOID_ATTACHMENT_MEMBER_MB` and
 `PARANOID_ATTACHMENT_SERVER_MB` set (`507 quota_exceeded`). With either set
 to `0` a `create` is `404 attachments_disabled`. `GET /health` announces
@@ -444,7 +444,7 @@ its relay.
 
 | Limit | Value |
 | --- | --- |
-| Request body | 8 KiB; 24 KiB on `POST /v2/messages`; 64 KiB on `POST /v2/groups`; 16 KiB on identity routes; 1 MiB + 1040 bytes on `PUT /v2/attachments/...` |
+| Request body | 8 KiB; 24 KiB on `POST /v2/messages`; 216 KiB on [`POST /v3/devices/message`](devices.md#messages); 64 KiB on `POST /v2/groups`; 16 KiB on identity routes; 1 MiB + 1040 bytes on `PUT /v2/attachments/...` |
 | Outstanding challenges | 4 per account; per server as many as people may connect, at least 64 |
 | Ingress | per server and second, 2 requests for every person who may connect (at least 200) and half a login request (at least 40); one address has half of each, the rest stays for the others (`429 ingress_limit`; a loopback address is not counted); 10 s handler deadline (60 s for attachment chunks) |
 | Sockets | 4 for every person who may connect and at least 256, but never more than the open files the server may hold less 256 kept in reserve (128 sockets with 384 open files, see [capacity](#capacity)); half of them per address; a connection beyond either is closed before its TLS handshake |
@@ -457,7 +457,7 @@ its relay.
 | Members | not limited; how many may be connected at a time follows from the host, see [capacity](#capacity) |
 | Messages | 100000 waiting per server, 10000 waiting per sender |
 | Ciphertext | 16 MiB waiting per sender, 256 MiB per server |
-| Message records | 200000 per sender, 5000000 per server, waiting or delivered (`507 quota_exceeded`) |
+| Message records | 200000 per sender, 5000000 per server, waiting or delivered (`507 quota_exceeded`); in these three rows a sender is a main phone with all its [devices](devices.md#messages) |
 | Signals | 120 a minute per sender, 20 per sender and recipient; last seen rows 4000 per sender and 2000000 per server, a new pair beyond them getting `limit` and no row evicted; a request body of 40 KiB ([signals](signals.md)) |
 
 Only messages that wait for their recipient count against the first two;
@@ -588,9 +588,9 @@ for typing and online, [signals](signals.md#the-engine)):
 
 ## Health
 
-`GET /health` returns `{status, protocol, realtime, admission, wake, attachments, groups, group_calls, avatars, signals, devices}` ([devices](devices.md#on-a-server)), and `attachment_facts` ([attachments](#attachments)), `call_hint` and `turn_early` where they apply, for
+`GET /health` returns `{status, protocol, realtime, admission, wake, attachments, groups, group_calls, avatars, signals, devices, device_messages}` ([devices](devices.md#on-a-server)), and `attachment_facts` ([attachments](#attachments)), `call_hint` and `turn_early` where they apply, for
 example
-`{"status":"ok","protocol":"paranoid-identity-v3","realtime":"signed-long-poll-v1","admission":"open","wake":"submission-wake-v1","attachments":"attachment-v1","attachment_facts":["transient"],"groups":"group-v1","group_calls":"off","avatars":"avatar-v1","signals":"signals-v1","devices":"devices-v1"}`.
+`{"status":"ok","protocol":"paranoid-identity-v3","realtime":"signed-long-poll-v1","admission":"open","wake":"submission-wake-v1","attachments":"attachment-v1","attachment_facts":["transient"],"groups":"group-v1","group_calls":"off","avatars":"avatar-v1","signals":"signals-v1","devices":"devices-v1","device_messages":"device-messages-v1"}`.
 `admission` is `closed` on a server that admits only invited people
 ([identity](identity.md#closed-servers-and-invitations)); `wake` says the
 server accepts the `wake` field of a submission. A server that wakes through the push relay adds `"call_hint":"call-hint-v1"`: it accepts `hint` in a submission and `wake_key` in a relay registration ([call hints](push-wake.md#call-hints)); one with a TURN relay adds `"turn_early":2`: it gives early credentials to a phone that rings, keeping two of the phone's four of the minute free ([calls](calls.md#turn-credentials)). A trial server adds `trial`, `{"until":<Unix seconds>}`, the time from which it admits nobody new ([identity](identity.md#closed-servers-and-invitations)).

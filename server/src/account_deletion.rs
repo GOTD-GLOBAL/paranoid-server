@@ -50,6 +50,42 @@ pub(crate) async fn delete(
     Ok((json!({"deleted": true}), accounts))
 }
 
+/// Whether reports and the names kept for them have their tables.
+async fn subjects(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT to_regclass('public.ss_reports') IS NOT NULL AND to_regclass('public.ss_report_subjects') IS NOT NULL")
+        .fetch_one(&mut *conn)
+        .await
+}
+
+/// The reports these accounts sent (ADR-0017) are their own data and go.
+/// Reports about them stay for their 90 days: they are the reporters', kept
+/// for the operator.
+async fn forget_reports(conn: &mut PgConnection, accounts: &[String]) -> Result<(), sqlx::Error> {
+    let reports: bool = sqlx::query_scalar("SELECT to_regclass('public.ss_reports') IS NOT NULL")
+        .fetch_one(&mut *conn)
+        .await?;
+    if !reports {
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM ss_reports WHERE reporter=ANY($1)")
+        .bind(accounts)
+        .execute(&mut *conn)
+        .await?;
+    if !subjects(conn).await? {
+        return Ok(());
+    }
+    // A name kept only for reports these accounts sent goes with them;
+    // one kept for others too now lasts as long as those do.
+    sqlx::query("DELETE FROM ss_report_subjects s WHERE NOT EXISTS(SELECT 1 FROM ss_reports r WHERE r.reported=s.account AND r.dismissed IS NULL)")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("UPDATE ss_report_subjects s SET until=g.until FROM (SELECT reported,max(created)+$1 AS until FROM ss_reports WHERE dismissed IS NULL GROUP BY reported) g WHERE g.reported=s.account")
+        .bind(crate::reports::KEEP_SECONDS)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// Erase what is stored for these transport accounts of one member and end
 /// them, inside the caller's transaction, which must hold the `ss_meta` lock.
 /// Their public keys stay as tombstones.
@@ -59,6 +95,8 @@ pub(crate) async fn forget(
 ) -> Result<(), sqlx::Error> {
     // Attachment objects the member sent or was sent (ADR-0019).
     crate::attachments::forget(&mut *conn, accounts).await?;
+    forget_reports(&mut *conn, accounts).await?;
+    crate::devices::forget(&mut *conn, accounts).await?;
     // Last seen notes it sent or was sent (ADR-0039).
     crate::signals::forget(&mut *conn, accounts).await?;
     sqlx::query("DELETE FROM ss_messages WHERE sender=ANY($1) OR recipient=ANY($1)")
@@ -129,43 +167,19 @@ async fn erase(conn: &mut PgConnection, membership: &str) -> Result<Vec<String>,
             .fetch_one(&mut *conn)
             .await?;
     crate::groups::forget(&mut *conn, &accounts, &identity).await?;
-    // Reports the member sent (ADR-0017) are its own data. Reports about it stay
-    // for their 90 days: they are the reporter's, kept for the operator.
-    let reports: bool = sqlx::query_scalar("SELECT to_regclass('public.ss_reports') IS NOT NULL")
-        .fetch_one(&mut *conn)
-        .await?;
-    if reports {
-        sqlx::query("DELETE FROM ss_reports WHERE reporter=ANY($1)")
-            .bind(&accounts)
-            .execute(&mut *conn)
-            .await?;
-        // Reports about the member keep naming it for the operator while
-        // they are kept (ADR-0017), so that a member who deletes and joins
-        // again under the same nickname can still be told apart. Nothing is
-        // banned by this; the link expires with the last report.
-        let subjects: bool =
-            sqlx::query_scalar("SELECT to_regclass('public.ss_report_subjects') IS NOT NULL")
-                .fetch_one(&mut *conn)
-                .await?;
-        if subjects {
-            // A name kept only for reports this member sent goes with them;
-            // one kept for others too now lasts as long as those do.
-            sqlx::query("DELETE FROM ss_report_subjects s WHERE NOT EXISTS(SELECT 1 FROM ss_reports r WHERE r.reported=s.account AND r.dismissed IS NULL)")
-                .execute(&mut *conn)
-                .await?;
-            sqlx::query("UPDATE ss_report_subjects s SET until=g.until FROM (SELECT reported,max(created)+$1 AS until FROM ss_reports WHERE dismissed IS NULL GROUP BY reported) g WHERE g.reported=s.account")
-                .bind(crate::reports::KEEP_SECONDS)
-                .execute(&mut *conn)
-                .await?;
-            sqlx::query("INSERT INTO ss_report_subjects(account,name,until) SELECT r.reported,(SELECT name FROM id_memberships WHERE membership=$2),max(r.created)+$3 FROM ss_reports r WHERE r.reported=ANY($1) AND r.dismissed IS NULL GROUP BY r.reported ON CONFLICT(account) DO UPDATE SET name=EXCLUDED.name,until=greatest(ss_report_subjects.until,EXCLUDED.until)")
+    forget(&mut *conn, &accounts).await?;
+    // Reports about the member keep naming it for the operator while
+    // they are kept (ADR-0017), so that a member who deletes and joins
+    // again under the same nickname can still be told apart. Nothing is
+    // banned by this; the link expires with the last report.
+    if subjects(&mut *conn).await? {
+        sqlx::query("INSERT INTO ss_report_subjects(account,name,until) SELECT r.reported,(SELECT name FROM id_memberships WHERE membership=$2),max(r.created)+$3 FROM ss_reports r WHERE r.reported=ANY($1) AND r.dismissed IS NULL GROUP BY r.reported ON CONFLICT(account) DO UPDATE SET name=EXCLUDED.name,until=greatest(ss_report_subjects.until,EXCLUDED.until)")
             .bind(&accounts)
             .bind(membership)
             .bind(crate::reports::KEEP_SECONDS)
             .execute(&mut *conn)
             .await?;
-        }
     }
-    forget(&mut *conn, &accounts).await?;
     // The operations of the membership's renewals stay used for good, tied
     // to nothing: a database from before renewals has no such table.
     let renewals: bool =
