@@ -78,7 +78,7 @@ not consume it.
 | --- | --- |
 | `status` | `POST /v2/auth/verify`, body `{}`; returns `{mode, account, device, credential}` |
 | `session` | `POST /v2/session`, body `{}`; opens a signed session |
-| `message` | `POST` or `GET /v2/messages` directly with a proof (older clients; current clients use a session) |
+| `message` | `POST` or `GET /v2/messages` directly with a proof: older clients, and the engine's read of one page for a notification (`GET` with `after=0`), which no app calls yet; the message loop uses a session |
 
 ## Signed session
 
