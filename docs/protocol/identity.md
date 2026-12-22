@@ -139,9 +139,9 @@ signature is returned, so the limits hold across restarts. A registrar that drai
 
 The client engine creates the 12 words and the device key together
 (`create_owner`) and shows the words once. Before it registers a nickname
-the person repeats three of the words, at positions the engine chose at
-random (`word_check`, `confirm_words`), or says that the words are saved
-and skips that check after a warning that the words leave the phone
+the person puts back three of the words, at positions the engine chose at
+random (`word_check`, `confirm_words`; a wrong answer makes it choose others),
+or says that the words are saved and skips that check after a warning that the words leave the phone
 (`skip_word_check`); there are no later reminders. The
 phone keeps the words only until the registry names its device key for the
 nickname: from then on it holds the device key, the secret of the
