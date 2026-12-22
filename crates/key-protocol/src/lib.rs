@@ -8,6 +8,7 @@ pub mod account_photo_v1;
 pub mod admin_command;
 pub mod avatar_v1;
 pub mod call_hint_v1;
+pub mod device_link_v1;
 pub mod devices_v1;
 pub mod group_v1;
 pub mod identity_v3;

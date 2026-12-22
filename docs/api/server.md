@@ -8,7 +8,7 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 
 | Route | Auth | Purpose |
 | --- | --- | --- |
-| `GET /health` | none | Liveness, protocol name, admission mode, for a trial server until when it admits new members ([identity](../protocol/identity.md)), whether it takes call hints and gives early TURN credentials, and the facts an attachment reservation may carry (`attachment_facts`) ([transport](../protocol/transport.md#health)); `503 unavailable` when the database cannot be read |
+| `GET /health` | none | Liveness, protocol name, admission mode, for a trial server until when it admits new members ([identity](../protocol/identity.md)), whether it takes call hints and gives early TURN credentials, and the facts an attachment reservation may carry (`attachment_facts`), and that it takes linked devices (`devices`) ([transport](../protocol/transport.md#health)); `503 unavailable` when the database cannot be read |
 | `POST /v2/auth/challenge` | none | Challenge for a device proof |
 | `POST /v2/auth/verify` | proof | Device binding status |
 | `POST /v2/session` | proof | Open a signed session |
@@ -33,6 +33,11 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 | `POST /v3/directory/listing` | session | Changes of the listed members after a cursor (ADR-0033) |
 | `POST /v3/directory/own` | session | Own directory proof, also when hidden |
 | `POST /v3/directory/attest` | session | Keep the device signature of own binding |
+| `POST /v3/devices/list`, `POST /v3/devices/stop` | session of the main phone | Hand in the signed list of the nickname's devices, end one of them ([devices](../protocol/devices.md#on-a-server)) |
+| `POST /v3/devices/own` | session | The member's own devices, for each of them |
+| `POST /v3/devices/challenge` | none | Challenge for a device that enrols with its link key |
+| `POST /v3/devices/enrol` | link key + device | Enroll a linked device |
+| `POST /v3/devices/leave` | link key | A linked device removes itself |
 | `POST /v3/avatar` | session | Profile photos: drop the caller's own, or ask for a member's manifest ([profile](../protocol/profile.md#on-a-server)) |
 | `PUT /v3/avatar/{serial}` | session | Bring the caller's photo: the manifest and both files as raw bytes |
 | `GET /v3/avatar/{account}/small`, `GET /v3/avatar/{account}/large` | session | One file of a photo the caller may see |

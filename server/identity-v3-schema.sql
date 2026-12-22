@@ -48,7 +48,8 @@ CREATE TABLE id_registry_feed (
 );
 INSERT INTO id_registry_feed(id) VALUES(1);
 -- Lifetime transport bindings, including retired tombstones. Never deleted or reused.
--- `membership` is NULL only for the tombstones of a deleted account (issue #162).
+-- `membership` is NULL for the tombstones of a deleted account (issue #162) and for
+-- linked devices (ADR-0069), whose member `id_devices` names.
 CREATE TABLE id_bindings (
  account TEXT PRIMARY KEY REFERENCES ss_accounts(account),
  membership TEXT REFERENCES id_memberships(membership),

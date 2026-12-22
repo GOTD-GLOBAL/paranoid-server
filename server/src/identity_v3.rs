@@ -121,8 +121,21 @@ impl V3State {
     }
 }
 
+/// A challenge that waits for its proof, with what it was asked for.
+pub(crate) enum Waiting {
+    Login(Box<(IdentityChallengeV3, CheckedRequest)>),
+    /// Of a device that enrols with a link key (`devices`).
+    Link(
+        Box<(
+            paranoid_key_protocol::device_link_v1::LinkChallenge,
+            paranoid_key_protocol::Credential,
+        )>,
+    ),
+}
+
 pub(crate) struct V3State {
-    pending: Mutex<crate::pending::Pending<(IdentityChallengeV3, CheckedRequest)>>,
+    /// The challenges of logins and of devices that enrol, within one limit.
+    pub(crate) pending: Mutex<crate::pending::Pending<Waiting>>,
     rpc: tokio::sync::Semaphore,
     registry: Arc<dyn RegistryVerifier>,
     /// Registry calls a closed server grants to requests it has not admitted.
@@ -131,7 +144,7 @@ pub(crate) struct V3State {
     /// registry has no history to follow.
     pub(crate) feed: Option<Arc<crate::registry_feed::Freshness>>,
     /// The registry network this database was initialized for.
-    network: &'static Network,
+    pub(crate) network: &'static Network,
     /// ADR-0018: the administrator's owner address; with one the server is closed.
     pub(crate) admin: Option<String>,
     /// ADR-0028: the host as the administrator sees it; only a closed server has one.
@@ -186,7 +199,7 @@ pub const FEED_REQUESTS: (usize, usize) = (30, 80);
 /// Registry calls per minute a closed server grants to logins without admission.
 const RETURNING_PER_MINUTE: u32 = 2;
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -260,6 +273,9 @@ pub async fn initialize(
         .execute(&mut *tx)
         .await?;
     sqlx::raw_sql(crate::identity_directory::LISTING_SCHEMA)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql(crate::devices::SCHEMA)
         .execute(&mut *tx)
         .await?;
     sqlx::query("INSERT INTO id_meta(id,version,genesis,program) VALUES(1,3,$1,$2)")
@@ -543,6 +559,8 @@ pub async fn app_with_trial(
     sqlx::raw_sql(crate::identity_directory::LISTING_SCHEMA)
         .execute(&pool)
         .await?;
+    // ADR-0069: linked devices, also in a database from before them.
+    sqlx::raw_sql(crate::devices::SCHEMA).execute(&pool).await?;
     // A database created before invitations existed gets their table here.
     sqlx::raw_sql(crate::admission::SCHEMA)
         .execute(&pool)
@@ -655,6 +673,18 @@ pub async fn app_with_trial(
         .route("/v3/directory/attest", post(session_operation))
         .route("/v3/avatar", post(session_operation))
         .route("/v3/account/delete", post(session_operation))
+        // ADR-0069: the member's devices.
+        .route(
+            "/v3/devices/list",
+            post(session_operation).layer(axum::extract::DefaultBodyLimit::max(
+                crate::devices::LIST_LIMIT,
+            )),
+        )
+        .route("/v3/devices/stop", post(session_operation))
+        .route("/v3/devices/own", post(session_operation))
+        .route("/v3/devices/challenge", post(crate::devices::challenge))
+        .route("/v3/devices/enrol", post(crate::devices::enrol))
+        .route("/v3/devices/leave", post(crate::devices::leave))
         .route("/v3/admin/server/status", post(session_operation))
         .route("/v3/admin/server/history", post(session_operation))
         .route("/v3/admin/server/command", post(session_operation))
@@ -677,7 +707,7 @@ pub async fn app_with_trial(
         "group_calls": if s.calls.is_some() { "group-call-v1" } else { "off" },
         "call_groups": if s.calls.is_some() { "call-group-v1" } else { "off" },
         "avatars": if s.avatars.server > 0 { "avatar-v1" } else { "off" },
-        "signals": "signals-v1"});
+        "signals": "signals-v1", "devices": crate::devices::ANNOUNCED});
     // ADR-0056: hints in call wakes, and early relay credentials for a ring.
     // ADR-0065: the facts a reservation may carry, while attachments are on.
     if attachments != "off" {
@@ -697,7 +727,7 @@ pub async fn app_with_trial(
     Ok(routes(s, health, extra))
 }
 
-fn v3(s: &Service) -> &V3State {
+pub(crate) fn v3(s: &Service) -> &V3State {
     s.v3.as_ref()
         .expect("identity-v3 route in identity-v3 mode")
 }
@@ -706,8 +736,17 @@ fn v3(s: &Service) -> &V3State {
 /// at least. A phone holds one or two for the seconds a login takes, so
 /// the phones of an office behind one address fit, and no address keeps
 /// the others from logging in. The host itself is not held to a share.
-fn challenge_share(places: usize) -> usize {
+pub(crate) fn challenge_share(places: usize) -> usize {
     (places / 8).max(4)
+}
+
+/// The address a request came from, unless it is the host itself.
+pub(crate) fn client_address(
+    client: Option<axum::Extension<crate::ingress::Client>>,
+) -> Option<std::net::IpAddr> {
+    client
+        .map(|client| client.0 .0)
+        .filter(|address| !address.is_loopback())
 }
 
 async fn challenge(
@@ -729,12 +768,10 @@ async fn challenge(
         now() + CHALLENGE_SECONDS,
     )
     .map_err(|_| fail(StatusCode::SERVICE_UNAVAILABLE, "randomness_unavailable"))?;
-    let owner = client
-        .map(|client| client.0 .0)
-        .filter(|address| !address.is_loopback());
+    let owner = client_address(client);
     if !v3(&s).pending.lock().unwrap().insert_for(
         challenge.id.clone(),
-        (challenge.clone(), checked),
+        Waiting::Login(Box::new((challenge.clone(), checked))),
         Instant::now(),
         owner,
         challenge_share(s.timing.identity_challenges),
@@ -794,7 +831,10 @@ fn take(s: &Service, path: &str, bytes: &[u8]) -> Result<Taken, Failure> {
         return Err(denied());
     }
     let mut pending = v3(s).pending.lock().unwrap();
-    let (ch, checked) = pending.get(&proof.id, Instant::now()).ok_or_else(denied)?;
+    let Some(Waiting::Login(waiting)) = pending.get(&proof.id, Instant::now()) else {
+        return Err(denied());
+    };
+    let (ch, checked) = &**waiting;
     if ch.purpose.path() != path || ch.expires <= now() {
         return Err(denied());
     }
@@ -804,7 +844,10 @@ fn take(s: &Service, path: &str, bytes: &[u8]) -> Result<Taken, Failure> {
         &proof.device_signature,
     )
     .map_err(|_| denied())?;
-    let (challenge, checked) = pending.remove(&proof.id).ok_or_else(denied)?;
+    let Some(Waiting::Login(waiting)) = pending.remove(&proof.id) else {
+        return Err(denied());
+    };
+    let (challenge, checked) = *waiting;
     Ok(Taken {
         challenge,
         checked,
@@ -1106,6 +1149,145 @@ where
         .await
 }
 
+/// A transaction that holds the `ss_meta` lock.
+pub(crate) async fn locked(
+    s: &Service,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = s.pool.begin().await?;
+    sqlx::query("SET LOCAL synchronous_commit=on")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT id FROM ss_meta WHERE id=1 FOR UPDATE")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+/// The registry has shown a nickname's device key at a generation of its
+/// record: good for a moment, and only while the feed stands still.
+pub(crate) struct Proved {
+    at: Instant,
+    applied: Option<(Option<String>, Option<i64>)>,
+}
+
+/// Asks the finalized registry whether the record of `name` holds `device` at
+/// `generation`, within the budgets of the logins.
+pub(crate) async fn prove(
+    s: &Service,
+    name: &str,
+    device: [u8; 32],
+    generation: u64,
+) -> Result<Proved, Failure> {
+    let state = v3(s);
+    // The RPC slot is for the network call only, not for waiting on ss_meta.
+    let _permit = state
+        .rpc
+        .try_acquire()
+        .map_err(|_| fail(StatusCode::TOO_MANY_REQUESTS, "verification_budget"))?;
+    {
+        let mut conn = s.pool.acquire().await?;
+        if !take_window(&mut conn, false, s.timing.verifications).await? {
+            return Err(fail(StatusCode::TOO_MANY_REQUESTS, "verification_budget"));
+        }
+    }
+    // What the registry feed has applied so far. The proof below is read from
+    // a state of the registry that is not older, and it counts only if the
+    // feed has applied nothing more by the time the binding is written: a
+    // change of the record after the proof is then still ahead of the feed,
+    // which will find this binding when it gets there.
+    let applied = match &state.feed {
+        Some(_) => Some(feed_position(&s.pool).await?),
+        None => None,
+    };
+    let min_slot = applied
+        .as_ref()
+        .and_then(|(_, slot)| *slot)
+        .map(|slot| slot as u64);
+    let asked = state.registry.verify_at(name, device, generation, min_slot);
+    match tokio::time::timeout(RPC_BUDGET, asked).await {
+        Ok(Ok(())) => Ok(Proved {
+            at: Instant::now(),
+            applied,
+        }),
+        Ok(Err(RegistryFailure::Invalid)) => Err(invalid_identity()),
+        Ok(Err(RegistryFailure::Busy)) => {
+            Err(fail(StatusCode::TOO_MANY_REQUESTS, "verification_budget"))
+        }
+        Ok(Err(RegistryFailure::Unavailable)) | Err(_) => Err(fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "registry_unavailable",
+        )),
+    }
+}
+
+impl Proved {
+    /// Whether the proof still counts, under the lock, for a challenge that
+    /// ends at `expires`.
+    pub(crate) async fn still(&self, conn: &mut PgConnection, expires: i64) -> Result<(), Failure> {
+        // The feed moved on while the registry was asked: the proof may be older
+        // than what it has applied since. The phone asks again.
+        let moved = match &self.applied {
+            Some(seen) => feed_position(&mut *conn).await? != *seen,
+            None => false,
+        };
+        if self.at.elapsed() > FRESHNESS || expires <= now() || moved {
+            return Err(fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "registry_unavailable",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One change of the devices of members, from the budget of the minute.
+pub(crate) async fn take_mutation(s: &Service, conn: &mut PgConnection) -> Result<(), Failure> {
+    match take_window(conn, true, s.timing.verifications).await? {
+        true => Ok(()),
+        false => Err(fail(StatusCode::TOO_MANY_REQUESTS, "mutation_budget")),
+    }
+}
+
+/// Whether any key of a credential was ever bound here, in whichever role.
+pub(crate) async fn credential_used(
+    conn: &mut PgConnection,
+    c: &paranoid_key_protocol::Credential,
+    fingerprint: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ss_accounts WHERE account=$1 OR root IN ($2,$4)) OR EXISTS(SELECT 1 FROM ss_devices WHERE device=$3 OR auth IN ($2,$4) OR fingerprint=$5) OR EXISTS(SELECT 1 FROM id_bindings WHERE account=$1 OR root IN ($2,$4) OR device=$3 OR auth IN ($2,$4) OR fingerprint=$5 OR olm=$6)")
+        .bind(&c.account)
+        .bind(&c.root)
+        .bind(&c.device)
+        .bind(&c.auth)
+        .bind(fingerprint)
+        .bind(&c.olm)
+        .fetch_one(&mut *conn)
+        .await
+}
+
+/// The transport account of a new credential, which serves from here on.
+pub(crate) async fn store_account(
+    conn: &mut PgConnection,
+    c: &paranoid_key_protocol::Credential,
+    fingerprint: &str,
+) -> Result<(), Failure> {
+    let raw = serde_json::to_string(c).map_err(|_| crate::invalid())?;
+    sqlx::query("INSERT INTO ss_accounts VALUES($1,$2,'active')")
+        .bind(&c.account)
+        .bind(&c.root)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("INSERT INTO ss_devices VALUES($1,$2,$3,$4,$5)")
+        .bind(&c.account)
+        .bind(&c.device)
+        .bind(&c.auth)
+        .bind(fingerprint)
+        .bind(&raw)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 async fn commit(State(s): State<Arc<Service>>, bytes: Bytes) -> Result<Json<Value>, Failure> {
     let Taken {
         challenge: ch,
@@ -1157,85 +1339,19 @@ async fn commit(State(s): State<Arc<Service>>, bytes: Bytes) -> Result<Json<Valu
     if unadmitted && !v3(&s).returning.take(Instant::now()) {
         return Err(fail(StatusCode::TOO_MANY_REQUESTS, "verification_budget"));
     }
-    let state = v3(&s);
-    let permit = state
-        .rpc
-        .try_acquire()
-        .map_err(|_| fail(StatusCode::TOO_MANY_REQUESTS, "verification_budget"))?;
-    {
-        let mut conn = s.pool.acquire().await?;
-        if !take_window(&mut conn, false, s.timing.verifications).await? {
-            return Err(fail(StatusCode::TOO_MANY_REQUESTS, "verification_budget"));
-        }
-    }
     let r = checked.request();
-    // What the registry feed has applied so far. The proof below is read from
-    // a state of the registry that is not older, and it counts only if the
-    // feed has applied nothing more by the time the binding is written: a
-    // change of the record after the proof is then still ahead of the feed,
-    // which will find this binding when it gets there.
-    let applied = match &state.feed {
-        Some(_) => Some(feed_position(&s.pool).await?),
-        None => None,
-    };
-    let min_slot = applied
-        .as_ref()
-        .and_then(|(_, slot)| *slot)
-        .map(|slot| slot as u64);
-    match tokio::time::timeout(
-        RPC_BUDGET,
-        state.registry.verify_at(
-            &r.name,
-            *checked.owner(),
-            checked.record_generation(),
-            min_slot,
-        ),
-    )
-    .await
-    {
-        Ok(Ok(())) => {}
-        // To somebody a closed server has not admitted, a name that is a member's
-        // and a name that is not must look the same.
-        Ok(Err(RegistryFailure::Invalid)) if unadmitted => {
-            return Err(fail(StatusCode::FORBIDDEN, "not_admitted"))
-        }
-        Ok(Err(RegistryFailure::Invalid)) => return Err(invalid_identity()),
-        Ok(Err(RegistryFailure::Busy)) => {
-            return Err(fail(StatusCode::TOO_MANY_REQUESTS, "verification_budget"))
-        }
-        Ok(Err(RegistryFailure::Unavailable)) | Err(_) => {
-            return Err(fail(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "registry_unavailable",
-            ))
-        }
-    }
-    // The RPC slot is for the network call only, not for waiting on ss_meta.
-    drop(permit);
-    let verified = Instant::now();
-    let mut tx = s.pool.begin().await?;
-    sqlx::query("SET LOCAL synchronous_commit=on")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("SELECT id FROM ss_meta WHERE id=1 FOR UPDATE")
-        .execute(&mut *tx)
-        .await?;
-    if verified.elapsed() > FRESHNESS || ch.expires <= now() {
-        return Err(fail(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "registry_unavailable",
-        ));
-    }
-    // The feed moved on while the registry was asked: the proof may be older
-    // than what it has applied since. The phone asks again.
-    if let Some(seen) = &applied {
-        if feed_position(&mut *tx).await? != *seen {
-            return Err(fail(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "registry_unavailable",
-            ));
-        }
-    }
+    let proved = prove(&s, &r.name, *checked.owner(), checked.record_generation())
+        .await
+        .map_err(|failure| match failure {
+            // To somebody a closed server has not admitted, a name that is a member's
+            // and a name that is not must look the same.
+            Failure(_, "identity_invalid") if unadmitted => {
+                fail(StatusCode::FORBIDDEN, "not_admitted")
+            }
+            failure => failure,
+        })?;
+    let mut tx = locked(&s).await?;
+    proved.still(&mut tx, ch.expires).await?;
     let existing = match evaluate(&mut tx, &checked, &intent, true).await? {
         Decision::Retry(result) => return Ok(Json(result)),
         Decision::Proceed(existing) => existing,
@@ -1252,9 +1368,7 @@ async fn commit(State(s): State<Arc<Service>>, bytes: Bytes) -> Result<Json<Valu
             if used {
                 return Err(invalid_identity());
             }
-            if !take_window(&mut tx, true, s.timing.verifications).await? {
-                return Err(fail(StatusCode::TOO_MANY_REQUESTS, "mutation_budget"));
-            }
+            take_mutation(&s, &mut tx).await?;
             let proof = serde_json::to_string(&DirectoryProof {
                 challenge: ch.clone(),
                 owner_signature: owner_signature.ok_or_else(denied)?,
@@ -1309,16 +1423,14 @@ async fn commit(State(s): State<Arc<Service>>, bytes: Bytes) -> Result<Json<Valu
     let fingerprint = checked.credential_fingerprint();
     // Cross-membership collisions are checked only now, after finalized registry proof,
     // and never identify which foreign field collided (RFC-0027 N1).
-    let taken: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ss_accounts WHERE account=$1 OR root=$2) OR EXISTS(SELECT 1 FROM ss_devices WHERE device=$3 OR auth=$4 OR fingerprint=$5) OR EXISTS(SELECT 1 FROM id_bindings WHERE account=$1 OR root=$2 OR device=$3 OR auth=$4 OR fingerprint=$5 OR olm=$6 OR operation=$7) OR EXISTS(SELECT 1 FROM id_memberships WHERE operation=$7 OR ((name=$8 OR owner=$10) AND identity<>$9)) OR EXISTS(SELECT 1 FROM public.id_operations WHERE operation=$7)")
-        .bind(&c.account).bind(&c.root).bind(&c.device).bind(&c.auth).bind(fingerprint)
-        .bind(&c.olm).bind(&r.operation).bind(&r.name).bind(&r.identity).bind(&r.owner)
+    let taken: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM id_bindings WHERE operation=$1) OR EXISTS(SELECT 1 FROM id_memberships WHERE operation=$1 OR ((name=$2 OR owner=$4) AND identity<>$3)) OR EXISTS(SELECT 1 FROM public.id_operations WHERE operation=$1)")
+        .bind(&r.operation).bind(&r.name).bind(&r.identity).bind(&r.owner)
         .fetch_one(&mut *tx).await?;
+    let taken = taken || credential_used(&mut tx, c, fingerprint).await?;
     if taken {
         return Err(invalid_identity());
     }
-    if !take_window(&mut tx, true, s.timing.verifications).await? {
-        return Err(fail(StatusCode::TOO_MANY_REQUESTS, "mutation_budget"));
-    }
+    take_mutation(&s, &mut tx).await?;
     let generation = existing.as_ref().map_or(1, |m| m.generation + 1);
     let membership_id = existing
         .as_ref()
@@ -1329,26 +1441,13 @@ async fn commit(State(s): State<Arc<Service>>, bytes: Bytes) -> Result<Json<Valu
         "credential_fingerprint": fingerprint, "mode": "active",
     });
     let stored = result.to_string();
-    let raw = serde_json::to_string(c).map_err(|_| crate::invalid())?;
     // RFC-0028: keep the exact verified owner proof of this generation for the directory.
     let proof = serde_json::to_string(&DirectoryProof {
         challenge: ch.clone(),
         owner_signature: owner_signature.ok_or_else(denied)?,
     })
     .map_err(|_| crate::invalid())?;
-    sqlx::query("INSERT INTO ss_accounts VALUES($1,$2,'active')")
-        .bind(&c.account)
-        .bind(&c.root)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("INSERT INTO ss_devices VALUES($1,$2,$3,$4,$5)")
-        .bind(&c.account)
-        .bind(&c.device)
-        .bind(&c.auth)
-        .bind(fingerprint)
-        .bind(&raw)
-        .execute(&mut *tx)
-        .await?;
+    store_account(&mut tx, c, fingerprint).await?;
     let retired = match &existing {
         None => {
             sqlx::query(
@@ -1370,9 +1469,11 @@ async fn commit(State(s): State<Arc<Service>>, bytes: Bytes) -> Result<Json<Valu
             if let crate::admission::Admitted::Invited(invitation) = &admitted {
                 crate::admission::spend(&mut tx, invitation, &membership_id).await?;
             }
-            None
+            Vec::new()
         }
         Some(m) => {
+            // The devices the old phone linked go with it (ADR-0069).
+            let mut retired = crate::devices::cut(&mut tx, &m.account).await?;
             sqlx::query("UPDATE ss_accounts SET mode='revoked' WHERE account=$1")
                 .bind(&m.account)
                 .execute(&mut *tx)
@@ -1417,7 +1518,8 @@ async fn commit(State(s): State<Arc<Service>>, bytes: Bytes) -> Result<Json<Valu
                 .bind(&device_signature)
                 .execute(&mut *tx)
                 .await?;
-            Some(m.account.clone())
+            retired.push(m.account.clone());
+            retired
         }
     };
     sqlx::query("INSERT INTO id_bindings VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,false)")
@@ -1432,7 +1534,7 @@ async fn commit(State(s): State<Arc<Service>>, bytes: Bytes) -> Result<Json<Valu
         .bind(&c.olm)
         .execute(&mut *tx)
         .await?;
-    s.commit_retiring(tx, retired.into_iter().collect()).await?;
+    s.commit_retiring(tx, retired).await?;
     Ok(Json(result))
 }
 

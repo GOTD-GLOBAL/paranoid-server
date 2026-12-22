@@ -50,31 +50,19 @@ pub(crate) async fn delete(
     Ok((json!({"deleted": true}), accounts))
 }
 
-/// Erase one membership and everything stored for it, inside the caller's
-/// transaction, which must hold the `ss_meta` lock. Returns the transport
-/// accounts of every generation.
-async fn erase(conn: &mut PgConnection, membership: &str) -> Result<Vec<String>, sqlx::Error> {
-    let accounts: Vec<String> =
-        sqlx::query_scalar("SELECT account FROM id_bindings WHERE membership=$1")
-            .bind(membership)
-            .fetch_all(&mut *conn)
-            .await?;
+/// Erase what is stored for these transport accounts of one member and end
+/// them, inside the caller's transaction, which must hold the `ss_meta` lock.
+/// Their public keys stay as tombstones.
+pub(crate) async fn forget(
+    conn: &mut PgConnection,
+    accounts: &[String],
+) -> Result<(), sqlx::Error> {
     // Attachment objects the member sent or was sent (ADR-0019).
-    crate::attachments::forget(&mut *conn, &accounts).await?;
-    // Its profile photo (ADR-0034), with the bytes it took of the total.
-    crate::avatars::forget(&mut *conn, membership).await?;
-    // Group messages waiting for the member, and the content of its own
-    // (ADR-0029).
-    let identity: String =
-        sqlx::query_scalar("SELECT identity FROM id_memberships WHERE membership=$1")
-            .bind(membership)
-            .fetch_one(&mut *conn)
-            .await?;
-    crate::groups::forget(&mut *conn, &accounts, &identity).await?;
+    crate::attachments::forget(&mut *conn, accounts).await?;
     // Last seen notes it sent or was sent (ADR-0039).
-    crate::signals::forget(&mut *conn, &accounts).await?;
+    crate::signals::forget(&mut *conn, accounts).await?;
     sqlx::query("DELETE FROM ss_messages WHERE sender=ANY($1) OR recipient=ANY($1)")
-        .bind(&accounts)
+        .bind(accounts)
         .execute(&mut *conn)
         .await?;
     // The quotas of the other senders lose what waited for the member.
@@ -82,7 +70,7 @@ async fn erase(conn: &mut PgConnection, membership: &str) -> Result<Vec<String>,
     sqlx::query(
         "DELETE FROM ss_conversations WHERE first_account=ANY($1) OR second_account=ANY($1)",
     )
-    .bind(&accounts)
+    .bind(accounts)
     .execute(&mut *conn)
     .await?;
     let push: bool = sqlx::query_scalar("SELECT to_regclass('public.ss_push_tokens') IS NOT NULL")
@@ -90,7 +78,7 @@ async fn erase(conn: &mut PgConnection, membership: &str) -> Result<Vec<String>,
         .await?;
     if push {
         sqlx::query("DELETE FROM ss_push_tokens WHERE account=ANY($1)")
-            .bind(&accounts)
+            .bind(accounts)
             .execute(&mut *conn)
             .await?;
     }
@@ -101,10 +89,46 @@ async fn erase(conn: &mut PgConnection, membership: &str) -> Result<Vec<String>,
             .await?;
     if handles {
         sqlx::query("DELETE FROM ss_push_handles WHERE account=ANY($1)")
-            .bind(&accounts)
+            .bind(accounts)
             .execute(&mut *conn)
             .await?;
     }
+    sqlx::query("DELETE FROM ss_devices WHERE account=ANY($1)")
+        .bind(accounts)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("UPDATE ss_accounts SET mode='revoked' WHERE account=ANY($1)")
+        .bind(accounts)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("UPDATE id_bindings SET retired=true, membership=NULL WHERE account=ANY($1)")
+        .bind(accounts)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Erase one membership and everything stored for it, inside the caller's
+/// transaction, which must hold the `ss_meta` lock. Returns the transport
+/// accounts of every generation.
+async fn erase(conn: &mut PgConnection, membership: &str) -> Result<Vec<String>, sqlx::Error> {
+    // Every phone it ever had, and every device those linked (ADR-0069).
+    let mut accounts: Vec<String> =
+        sqlx::query_scalar("SELECT account FROM id_bindings WHERE membership=$1")
+            .bind(membership)
+            .fetch_all(&mut *conn)
+            .await?;
+    accounts.extend(crate::devices::accounts_of(&mut *conn, membership).await?);
+    // Its profile photo (ADR-0034), with the bytes it took of the total.
+    crate::avatars::forget(&mut *conn, membership).await?;
+    // Group messages waiting for the member, and the content of its own
+    // (ADR-0029).
+    let identity: String =
+        sqlx::query_scalar("SELECT identity FROM id_memberships WHERE membership=$1")
+            .bind(membership)
+            .fetch_one(&mut *conn)
+            .await?;
+    crate::groups::forget(&mut *conn, &accounts, &identity).await?;
     // Reports the member sent (ADR-0017) are its own data. Reports about it stay
     // for their 90 days: they are the reporter's, kept for the operator.
     let reports: bool = sqlx::query_scalar("SELECT to_regclass('public.ss_reports') IS NOT NULL")
@@ -141,18 +165,7 @@ async fn erase(conn: &mut PgConnection, membership: &str) -> Result<Vec<String>,
             .await?;
         }
     }
-    sqlx::query("DELETE FROM ss_devices WHERE account=ANY($1)")
-        .bind(&accounts)
-        .execute(&mut *conn)
-        .await?;
-    sqlx::query("UPDATE ss_accounts SET mode='revoked' WHERE account=ANY($1)")
-        .bind(&accounts)
-        .execute(&mut *conn)
-        .await?;
-    sqlx::query("UPDATE id_bindings SET retired=true, membership=NULL WHERE membership=$1")
-        .bind(membership)
-        .execute(&mut *conn)
-        .await?;
+    forget(&mut *conn, &accounts).await?;
     // The operations of the membership's renewals stay used for good, tied
     // to nothing: a database from before renewals has no such table.
     let renewals: bool =

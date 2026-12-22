@@ -102,6 +102,9 @@ pub(crate) async fn messages(
         // Report it explicitly instead of a durable one-check acceptance that the
         // retired device can never read. v2 keeps its unchanged generic error.
         if report_retired {
+            if crate::devices::of_a_removed_member(tx, &i.recipient).await? {
+                return Err(Failure(StatusCode::CONFLICT, "recipient_removed"));
+            }
             let retired: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM id_bindings WHERE account=$1 AND retired)",
             )

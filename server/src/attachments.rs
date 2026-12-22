@@ -298,7 +298,8 @@ pub(crate) async fn control(
                 .bind(&recipient)
                 .fetch_one(&mut *conn)
                 .await?;
-                return Err(if retired {
+                let removed = crate::devices::of_a_removed_member(conn, &recipient).await?;
+                return Err(if retired && !removed {
                     Failure(StatusCode::CONFLICT, "recipient_retired")
                 } else {
                     Failure(StatusCode::CONFLICT, "recipient_removed")

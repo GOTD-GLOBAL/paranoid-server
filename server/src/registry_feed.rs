@@ -162,14 +162,15 @@ impl From<MemberRow> for Member {
 /// the meantime has already done this. A record that names the same device
 /// key at a higher generation revokes nothing: its master key was replaced
 /// (`FinishMaster`), or the words named this device again, and either way
-/// the registry says that this is the nickname's device now.
+/// the registry says that this is the nickname's device now. Returns the
+/// accounts it revoked, those of linked devices too.
 async fn compare(
     pool: &PgPool,
     feed: &dyn RegistryFeed,
     member: &Member,
     min_slot: Option<u64>,
     told: &(dyn Fn(&str) + Sync),
-) -> Result<Option<String>, Incomplete> {
+) -> Result<Vec<String>, Incomplete> {
     let current = feed.current(&member.name, min_slot).await?;
     // The record only moves forward. A reading below the generation this
     // binding was proved for, or below one already seen for this record
@@ -181,7 +182,7 @@ async fn compare(
     }
     let device = paranoid_key_protocol::identity_v3::base58_encode(&current.device);
     if device == member.owner && current.generation as i64 == member.record_generation {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let mut tx = pool.begin().await?;
     sqlx::query("SET LOCAL synchronous_commit=on")
@@ -197,7 +198,7 @@ async fn compare(
     .fetch_optional(&mut *tx)
     .await?;
     let Some((owner, generation, account, floor)) = still else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     if (owner, generation, account)
         != (
@@ -206,7 +207,7 @@ async fn compare(
             member.account.clone(),
         )
     {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     // The newest generation ever seen of this record may be above the one
     // the binding was proved for: the same device at a higher generation
@@ -215,7 +216,14 @@ async fn compare(
     if (current.generation as i64) < floor {
         return Err(Incomplete::Registry(RegistryFailure::Unavailable));
     }
-    let revoked = device != member.owner && revoke(&mut tx, &member.account).await?;
+    // The devices that phone linked end with it (ADR-0069).
+    let mut revoked = Vec::new();
+    if device != member.owner {
+        revoked = crate::devices::cut(&mut tx, &member.account).await?;
+        if revoke(&mut tx, &member.account).await? {
+            revoked.push(member.account.clone());
+        }
+    }
     // What was seen stays known: a login whose registry proof is older than
     // this generation, made from a reading that lagged behind, is refused
     // from now on, also after the cursor has moved past the change.
@@ -227,15 +235,15 @@ async fn compare(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    if revoked {
-        told(&member.account);
+    for account in &revoked {
+        told(account);
     }
-    Ok(revoked.then(|| member.account.clone()))
+    Ok(revoked)
 }
 
 /// Ends a transport account: it authenticates nothing and receives nothing
 /// any more. Returns whether it was still active.
-async fn revoke(conn: &mut PgConnection, account: &str) -> Result<bool, sqlx::Error> {
+pub(crate) async fn revoke(conn: &mut PgConnection, account: &str) -> Result<bool, sqlx::Error> {
     let changed =
         sqlx::query("UPDATE ss_accounts SET mode='revoked' WHERE account=$1 AND mode<>'revoked'")
             .bind(account)

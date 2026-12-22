@@ -15,7 +15,8 @@ session operations for active members, like the rest of the directory.
 | `POST /v3/directory/attest` | `{device_signature}` | `{name, attested: true}`, or `409 attestation_invalid` |
 
 `{account}` without `attested` answers exactly as before, with no
-`device_signature`. A nickname is looked up only with `attested: true`.
+`device_signature`. A nickname is looked up only with `attested: true`. With it,
+`devices: true` adds the member's [devices](devices.md#another-members-devices).
 
 ## Device signature of a binding
 

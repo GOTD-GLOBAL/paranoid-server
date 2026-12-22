@@ -29,7 +29,7 @@ use sqlx::PgConnection;
 pub(crate) const PAGE: i64 = 50;
 const WINDOW: i64 = 3600;
 pub(crate) const MEMBER_BUDGET: i64 = 60;
-const CARD_LIMIT: usize = 4096;
+pub(crate) const CARD_LIMIT: usize = 4096;
 /// ADR-0033: listing pages a member may read in a day.
 pub(crate) const LISTING_MEMBER_BUDGET: i64 = 200;
 const LISTING_WINDOW: i64 = 86_400;
@@ -160,7 +160,7 @@ fn valid_prefix(query: &str) -> bool {
 /// the contact re-verifies everything, including Curve25519 key canonicity.
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct Card {
+pub(crate) struct Card {
     #[serde(rename = "type")]
     kind: String,
     credential: Credential,
@@ -177,7 +177,7 @@ struct Bundle {
     one_time_key: String,
 }
 
-fn check_card(card: &Card, active: &Credential, realm: &str) -> Result<(), Failure> {
+pub(crate) fn check_card(card: &Card, active: &Credential, realm: &str) -> Result<(), Failure> {
     let bad = || crate::invalid();
     let b = &card.bundle;
     if card.kind != "paranoid-contact-v2"
@@ -290,6 +290,9 @@ struct Member {
     name: Option<String>,
     #[serde(default)]
     attested: bool,
+    /// ADR-0069: the member's devices too; with `attested` only.
+    #[serde(default)]
+    devices: bool,
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -356,13 +359,30 @@ pub(crate) async fn handle(
     route: &str,
     body: &[u8],
 ) -> Result<Result<Value, Failure>, Failure> {
-    let caller: Option<(String, String, bool, Option<String>)> = sqlx::query_as("SELECT m.membership,m.name,m.visible,m.card FROM id_memberships m JOIN id_bindings b ON b.account=m.account AND b.membership=m.membership WHERE m.account=$1 AND m.state='active' AND NOT b.retired")
-        .bind(&credential.account)
-        .fetch_optional(&mut *conn)
-        .await?;
-    let Some((membership, own_name, visible, card)) = caller else {
+    let person = crate::devices::person(conn, &credential.account)
+        .await?
+        .ok_or_else(denied)?;
+    // A linked device (ADR-0069) reads the directory for its person and
+    // publishes a card of its own; what the entry of the nickname says is the
+    // main phone's.
+    let linked = person.main != credential.account;
+    if linked
+        && !matches!(
+            route,
+            "/v3/directory/search"
+                | "/v3/directory/member"
+                | "/v3/directory/listing"
+                | "/v3/directory/card"
+        )
+    {
         return Err(denied());
-    };
+    }
+    let membership = person.membership;
+    let (own_name, visible, card): (String, bool, Option<String>) =
+        sqlx::query_as("SELECT name,visible,card FROM id_memberships WHERE membership=$1")
+            .bind(&membership)
+            .fetch_one(&mut *conn)
+            .await?;
     // Parse before charging: malformed bodies never reach the database.
     enum Request {
         Search(Search),
@@ -399,7 +419,7 @@ pub(crate) async fn handle(
             object()?;
             let m: Member = serde_json::from_slice(body).map_err(|_| crate::invalid())?;
             match (&m.account, &m.name, m.attested) {
-                (Some(a), None, false) if account_ok(a) => Request::Member(a.clone()),
+                (Some(a), None, false) if account_ok(a) && !m.devices => Request::Member(a.clone()),
                 (Some(a), None, true) if account_ok(a) => Request::Attested(m),
                 (None, Some(n), true)
                     if paranoid_key_protocol::identity_v3::canonical_name(n).is_ok() =>
@@ -519,7 +539,16 @@ pub(crate) async fn handle(
         }
         // ADR-0033: the entry with the device signature beside the proof, under the
         // rules of search: a hidden member is not named.
-        Request::Attested(m) => {
+        Request::Attested(mut m) => {
+            // Whoever gets a message of a linked device knows only the
+            // device's account (ADR-0069). A device of an earlier main phone
+            // leads to that phone's account, which is nobody's entry: no list
+            // in force speaks of it.
+            if m.devices {
+                if let Some(account) = &mut m.account {
+                    *account = crate::devices::main_of(conn, account).await?;
+                }
+            }
             let row: Option<AttestedEntry> = sqlx::query_as(concat!(
                 "SELECT m.name,m.owner,m.identity,m.card,m.proof,m.device_signature ",
                 listed!(),
@@ -535,6 +564,13 @@ pub(crate) async fn handle(
                 Some((name, owner, identity, card, proof, signature)) => {
                     let mut entry = entry_json(name, owner, identity, &card, &proof)?;
                     entry["device_signature"] = json!(signature);
+                    if m.devices {
+                        let account = entry["contact"]["credential"]["account"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
+                        entry["devices"] = crate::devices::shown(conn, &account).await?;
+                    }
                     entry
                 }
             };
@@ -589,11 +625,15 @@ pub(crate) async fn handle(
             Err(e) => Err(e),
             Ok(()) => {
                 let canonical = serde_json::to_string(&c).map_err(|_| crate::invalid())?;
-                sqlx::query("UPDATE id_memberships SET card=$2 WHERE membership=$1")
-                    .bind(&membership)
-                    .bind(&canonical)
-                    .execute(&mut *conn)
-                    .await?;
+                if linked {
+                    crate::devices::publish(conn, &credential.account, &canonical).await?;
+                } else {
+                    sqlx::query("UPDATE id_memberships SET card=$2 WHERE membership=$1")
+                        .bind(&membership)
+                        .bind(&canonical)
+                        .execute(&mut *conn)
+                        .await?;
+                }
                 Ok(json!({"published":true,"name":own_name,"card":digest(canonical.as_bytes())}))
             }
         },

@@ -271,9 +271,9 @@ type Listed = (
 /// What an administrator's request did.
 pub(crate) struct Handled {
     pub(crate) answer: Value,
-    /// The transport account of a member that was removed: its live sessions end
+    /// The transport accounts of a member that was removed: their live sessions end
     /// once the transaction is committed.
-    pub(crate) retired: Option<String>,
+    pub(crate) retired: Vec<String>,
 }
 
 /// The record address of the caller's nickname, if the request comes from the current phone
@@ -306,7 +306,7 @@ pub(crate) async fn handle(
     body: &[u8],
 ) -> Result<Handled, Failure> {
     let caller = caller(conn, admin, credential).await?;
-    let mut retired = None;
+    let mut retired = Vec::new();
     let answer = match route {
         "/v3/admin/invitation/create" => {
             let request = Create::parse(body).ok_or_else(crate::invalid)?;
@@ -468,6 +468,8 @@ pub(crate) async fn handle(
             if identity == caller {
                 return Err(Failure(StatusCode::CONFLICT, "member_is_administrator"));
             }
+            // Its linked devices go with it (ADR-0069).
+            retired = crate::devices::cut(conn, &account).await?;
             // The removal is the ban of identity-v3: its trigger revokes the member's
             // transport account in this transaction, and there is no way back.
             sqlx::query("UPDATE id_memberships SET state='banned' WHERE membership=$1")
@@ -484,7 +486,7 @@ pub(crate) async fn handle(
                     .execute(&mut *conn)
                     .await?;
             }
-            retired = Some(account);
+            retired.push(account);
             Ok(json!({"name":request.name,"state":"removed"}))
         }
         _ => Err(Failure(StatusCode::UNAUTHORIZED, "unauthorized")),

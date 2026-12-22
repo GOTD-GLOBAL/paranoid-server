@@ -2,10 +2,14 @@
 
 How one nickname has several devices on a server
 (ADR-0069). Code:
-`crates/key-protocol/src/devices_v1.rs`. Test vectors:
-`device-list-v1-vectors.json`. Of the protocol only the signed device list
-exists, in the shared library: no server stores one, no app signs or reads
-one, and a nickname has one device on a server
+`crates/key-protocol/src/devices_v1.rs` (the signed list),
+`device_link_v1.rs` (what a linked device signs) and `server/src/devices.rs`.
+Test vectors: `device-list-v1-vectors.json`; the transcripts of a linked
+device are fixed in `crates/key-protocol/tests/device_link.rs`.
+
+The server's part exists and is announced by `"devices":"devices-v1"` in
+`GET /health`. No app signs a list, links a device or reads the devices of
+another member, so in practice a nickname has one device on a server
 ([identity](identity.md#membership-on-a-server)).
 
 `LP(...)` is the length-prefixed transcript of [transport](transport.md).
@@ -106,3 +110,140 @@ the last hold for it.
 A list with another `account` starts anew: it is another main phone, or the
 same one after it left and joined again. A peer that may have missed lists
 between two goes by the order alone.
+
+## On a server
+
+The main phone is the member: its transport account is the membership's. A
+linked device gets a transport account of its own with its own credential, and
+with it sessions, an inbox, wake handles, TURN credentials and attachments
+like any device ([transport](transport.md)). Groups, profile photos,
+administration, the deletion of the account and the settings of the directory
+(`own`, `attest`, `visibility`) know the main phone only. A linked device may
+search and list the directory, look a member up and publish its own card, on
+the main phone's budgets. A report by or about a linked device is kept as one
+by or about its main phone.
+
+| Request | Auth | Body | Answer |
+| --- | --- | --- | --- |
+| `POST /v3/devices/list` | session, main phone | the device list, at most 24,576 bytes | `{version, digest}` |
+| `POST /v3/devices/stop` | session, main phone | `{key}` | `{key, account, through}` |
+| `POST /v3/devices/own` | session, any device of the member | `{}` | [below](#own-devices) |
+| `POST /v3/devices/challenge` | none | `{genesis, program, identity, owner, main, key, credential_object}` | the challenge |
+| `POST /v3/devices/enrol` | link key and device-auth key | `{id, link_signature, device_signature, card}` | `{key, account, since}` |
+| `POST /v3/devices/leave` | link key | `{main, key, signature}` | `{key, left: true}` |
+
+Every one of them can be sent again after a lost answer: the same list, a
+device already stopped, one already enrolled with the same credential (over a
+new challenge) and one that already left get the answer they got.
+
+### Handing in a list
+
+The server takes a list that [checks](#checking-a-list) for itself, for the
+caller's record, device key and transport account, at no later generation of
+the record than it has seen, and that [follows](#order) the newest list it
+has of this member. It keeps that one list, also when another phone becomes
+the main one, whose first list has to be newer. Beyond the rules of the list:
+
+- a device in `removed` was stopped before (`device_not_stopped`), and is
+  named with the account and the sequence the server answered, or 0
+  (`device_boundary`);
+- a device that was stopped or left is not allowed again (`device_ended`).
+
+A list that says `leaves` stops every linked device at once.
+
+### Enrolling
+
+A device enrols when its key is on the current list. `main` is the transport
+account of the main phone. The challenge is issued without a look at the
+database, lives as long as that of a login and takes a place among them, with
+their one limit and the same share per address.
+It carries `id`, `nonce`, `epoch`, `expires`, `realm`, `pin`, `genesis`,
+`program`, `identity`, `owner`, `main`, `key`, and `account`, `device` and
+`credential_fingerprint` of the device's new credential. The link key and the
+credential's device-auth key each sign it:
+
+```text
+LP("paranoid-device-link-v1-link" or "paranoid-device-link-v1-device",
+   id, nonce, epoch, expires, realm, pin, genesis, program, identity,
+   owner, main, key, account, device, credential_fingerprint)
+```
+
+`card` is the device's contact card, signed by the credential's device-auth
+key ([messaging](messaging.md)).
+The server asks the finalized registry whether the record still names
+`owner`, as for a login, and binds the key, the credential and the card in one
+step. While the record is not what the server last saw of it, the answer is
+`503 registry_unavailable`; the device asks again after the server has followed
+the change ([identity](identity.md#following-the-registry)): with the same `owner` it then
+enrolls, with another one its main phone is over (`device_not_listed`). No key of a credential that was ever bound on the server is bound again
+(`403 identity_invalid`), and a link key has one credential for good
+(`device_bound`). `since` is the server's sequence at that moment: later
+messages are for the device too.
+
+The challenge with both signatures is the device's **proof**. A peer checks it
+(`LinkProof::verify`) against a list it has checked: the list allows the key
+and names the same server, record, owner and main account, both signatures
+hold, no key has two roles, and the credential is the card's.
+
+### Stopping and leaving
+
+A removal has two steps. `stop` ends the device: the server takes nothing more
+from it, ends its sessions, deletes what waited for it and refuses messages to
+it (`409 recipient_retired`; `recipient_removed` once the administrator removed
+the member). `through` in the answer is the sequence of the
+last message it sent, 0 if none. The next list names the device as removed
+there. The device is over whether or not that list comes, and a key that never
+enrolled is stopped the same way (`account` is then `null`).
+
+A device leaves by itself with a signature of its link key, without a session:
+
+```text
+LP("paranoid-device-leave-v1", realm, pin, main, key)
+```
+
+The main phone finds it among the ended devices and names it as removed in its
+next list. Until then the list a peer reads still allows the key, but the
+device is not among the active ones.
+
+Linked devices end with their main phone, whatever ends it: another phone that
+takes the nickname over, a change of the record that the registry feed sees,
+removal by the administrator, deletion of the account. A database trigger
+revokes them in the same transaction. The server keeps the ended keys of a
+main phone (`id_devices`) until the account is deleted, and the public keys
+of every credential for good ([identity](identity.md#account-deletion)).
+
+### Own devices
+
+`own` answers `{main, list, active, ended}`: `main` is the main phone's
+`{account, name, identity, owner, contact, proof, device_signature}`; `list`
+the newest list, or `null`, which may be one of an earlier main phone;
+`active` the devices that serve now, `{key, account, since, contact, proof}`;
+`ended` those that are over, `{key, account, through, left}`, with `left` for
+one that left by itself.
+
+### Another member's devices
+
+`POST /v3/directory/member` with `attested: true` and `devices: true`
+([listing](directory-listing.md)) adds `devices` to the entry, and `account` may then be that of a linked
+device, also of one that is over: the entry is its member's. After another phone
+became the main one, the devices of the earlier phone are found no more, like that
+phone itself: no list in force speaks of them. `devices` is `null` for a
+member whose main phone has handed in no list, else `{list, active}` as
+above. An allowed device that has not enrolled is not active.
+
+### Refusals
+
+| Code | Meaning |
+| --- | --- |
+| `400 devices_invalid` | the list has not the form above |
+| `409 devices_*` | the code of the [check](#checking-a-list) or of the [order](#order) that failed |
+| `409 device_not_stopped`, `device_boundary`, `device_ended` | [above](#handing-in-a-list); `device_ended` also for a device that enrols after its end |
+| `409 device_bound` | the link key has another credential here |
+| `409 card_mismatch` | the card is not one of the credential |
+| `403 not_main_phone` | a linked device asked for `list` or `stop` |
+| `403 device_not_listed` | no current list allows the key, or there is no such main phone; the two are not told apart |
+| `403 identity_invalid` | a key of the credential was used before; without a followed registry also: it does not name `owner` |
+| `404 device_unknown` | `stop` of a key that is not on the current list and was no device before |
+
+The challenge, the registry request and the binding count against the limits
+of logins (`challenge_capacity`, `verification_budget`, `mutation_budget`).

@@ -902,6 +902,7 @@ async fn legacy_registration_and_unknown_routes_are_absent() {
             "attachments",
             "avatars",
             "call_groups",
+            "devices",
             "group_calls",
             "groups",
             "protocol",
@@ -11531,4 +11532,935 @@ async fn members_read_the_signed_routes_and_the_administrator_names_them() {
     let (status, v) = session_json(&s, &bob_device, &bob_session, "/v3/routes", &json!({})).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(serde_json::from_value::<RouteList>(v).unwrap(), renewed);
+}
+
+// ADR-0069: linked devices (docs/protocol/devices.md).
+
+use paranoid_key_protocol::device_link_v1::{
+    Leave, LinkChallenge, LinkProof, LinkRequest, LinkRole,
+};
+use paranoid_key_protocol::devices_v1::{DeviceList, Removed};
+
+/// A phone or computer that wants to be linked: its link key and what it
+/// brings to this server.
+struct Linked {
+    link: Ed25519SecretKey,
+    device: Identity,
+    prekey: String,
+}
+fn linked() -> Linked {
+    let (device, prekey) = card_device();
+    Linked {
+        link: Ed25519SecretKey::new(),
+        device,
+        prekey,
+    }
+}
+impl Linked {
+    fn key(&self) -> String {
+        self.link.public_key().to_base64()
+    }
+    fn account(&self) -> String {
+        self.device.credential.account.clone()
+    }
+}
+
+/// The list of `main` at `version`, signed by its nickname's device key.
+fn device_list(main: &Member, version: u64, keys: &[&Linked], removed: Vec<Removed>) -> DeviceList {
+    let net = &paranoid_key_protocol::network::DEVNET;
+    let mut devices: Vec<String> = keys.iter().map(|l| l.key()).collect();
+    devices.sort();
+    signed(
+        main,
+        DeviceList {
+            genesis: net.genesis.into(),
+            program: net.v2.as_ref().unwrap().program.into(),
+            identity: record_of(&main.user.name),
+            owner: base58_encode(main.user.owner.public_key().as_bytes()),
+            record_generation: 1,
+            realm: REALM.into(),
+            pin: "a".repeat(64),
+            account: main.device.credential.account.clone(),
+            version,
+            signed: 1_800_000_000,
+            leaves: false,
+            devices,
+            removed,
+            signature: String::new(),
+        },
+    )
+}
+fn signed(main: &Member, mut list: DeviceList) -> DeviceList {
+    list.signature = main.user.owner.sign(&list.transcript()).to_base64();
+    list
+}
+fn gone(l: &Linked, through: u64) -> Removed {
+    Removed {
+        key: l.key(),
+        account: Some(l.account()),
+        through,
+    }
+}
+
+async fn as_member(s: &Server, m: &Member, path: &str, body: Value) -> (u16, Value) {
+    session_json(s, &m.device, &m.session, path, &body).await
+}
+async fn hand_in(s: &Server, m: &Member, list: &DeviceList) -> (u16, Value) {
+    as_member(
+        s,
+        m,
+        "/v3/devices/list",
+        serde_json::to_value(list).unwrap(),
+    )
+    .await
+}
+async fn stop(s: &Server, m: &Member, l: &Linked) -> (u16, Value) {
+    as_member(s, m, "/v3/devices/stop", json!({"key": l.key()})).await
+}
+fn error(answer: &(u16, Value)) -> (u16, &str) {
+    (answer.0, answer.1["error"].as_str().unwrap_or(""))
+}
+
+fn link_request(main: &Member, l: &Linked) -> LinkRequest {
+    let list = device_list(main, 1, &[], vec![]);
+    LinkRequest {
+        genesis: list.genesis,
+        program: list.program,
+        identity: list.identity,
+        owner: list.owner,
+        main: list.account,
+        key: l.key(),
+        credential_object: l.device.credential.clone(),
+    }
+}
+async fn link_proof(s: &Server, main: &Member, l: &Linked) -> Value {
+    let r = link_request(main, l);
+    let (status, ch) = post(
+        s,
+        "/v3/devices/challenge",
+        &serde_json::to_value(&r).unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200, "{ch}");
+    let ch: LinkChallenge = serde_json::from_value(ch).unwrap();
+    assert!(ch.matches_request(
+        &paranoid_key_protocol::network::DEVNET,
+        &r,
+        REALM,
+        &"a".repeat(64),
+        unix_ms() / 1000
+    ));
+    let auth = Ed25519SecretKey::from_base64(&l.device.auth_secret).unwrap();
+    json!({"id": ch.id,
+        "link_signature": l.link.sign(&ch.transcript(LinkRole::Link)).to_base64(),
+        "device_signature": auth.sign(&ch.transcript(LinkRole::Device)).to_base64(),
+        "card": card(&l.device, &l.prekey)})
+}
+async fn enrol(s: &Server, main: &Member, l: &Linked) -> (u16, Value) {
+    let proof = link_proof(s, main, l).await;
+    post(s, "/v3/devices/enrol", &proof).await
+}
+async fn leave(s: &Server, main: &Member, l: &Linked) -> (u16, Value) {
+    let mut leave = Leave {
+        main: main.device.credential.account.clone(),
+        key: l.key(),
+        signature: String::new(),
+    };
+    leave.signature = l
+        .link
+        .sign(&leave.transcript(REALM, &"a".repeat(64)))
+        .to_base64();
+    post(
+        s,
+        "/v3/devices/leave",
+        &serde_json::to_value(leave).unwrap(),
+    )
+    .await
+}
+
+/// `main` with these devices on its first list, each enrolled.
+async fn with_devices(s: &Server, main: &Member, devices: &[&Linked]) {
+    let answer = hand_in(s, main, &device_list(main, 1, devices, vec![])).await;
+    assert_eq!(answer.0, 200, "{}", answer.1);
+    for l in devices {
+        let answer = enrol(s, main, l).await;
+        assert_eq!(answer.0, 200, "{}", answer.1);
+    }
+}
+
+#[tokio::test]
+async fn a_listed_device_enrols_with_its_link_key_and_peers_can_check_it() {
+    let s = server().await;
+    let health: Value = s
+        .http
+        .get(format!("{}/health", s.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["devices"], "devices-v1");
+    let anna = member(&s, "anna_dev").await;
+    let boris = member(&s, "boris_dev").await;
+    let tablet = linked();
+    // Not on any list yet: the registry is not even asked.
+    let asked = s.registry.calls.load(Ordering::SeqCst);
+    assert_eq!(
+        error(&enrol(&s, &anna, &tablet).await),
+        (403, "device_not_listed")
+    );
+    assert_eq!(s.registry.calls.load(Ordering::SeqCst), asked);
+    // An entry of a member without a list says so.
+    let entry = |name: &'static str| json!({"name": name, "attested": true, "devices": true});
+    let (_, v) = as_member(&s, &boris, "/v3/directory/member", entry("anna_dev")).await;
+    assert_eq!(v["member"]["devices"], Value::Null, "{v}");
+
+    let list = device_list(&anna, 1, &[&tablet], vec![]);
+    let taken = json!({"version": 1, "digest": list.digest()});
+    assert_eq!(hand_in(&s, &anna, &list).await, (200, taken.clone()));
+    assert_eq!(hand_in(&s, &anna, &list).await, (200, taken), "repeated");
+    // Listed, but not there yet.
+    let (_, v) = as_member(&s, &boris, "/v3/directory/member", entry("anna_dev")).await;
+    assert_eq!(v["member"]["devices"]["active"], json!([]), "{v}");
+
+    let (_, sent) = send_message(&s, &boris.device, &anna.device.credential.account).await;
+    let proof = link_proof(&s, &anna, &tablet).await;
+    let (status, v) = post(&s, "/v3/devices/enrol", &proof).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(s.registry.calls.load(Ordering::SeqCst), asked + 1);
+    assert_eq!(
+        v,
+        json!({"key": tablet.key(), "account": tablet.account(), "since": sent["sequence"]})
+    );
+    // A proof counts once; the same device with a new one gets its answer.
+    assert_eq!(post(&s, "/v3/devices/enrol", &proof).await.0, 401);
+    assert_eq!(enrol(&s, &anna, &tablet).await, (200, v));
+    // The key with another credential does not take the device's place.
+    let other = Linked {
+        link: Ed25519SecretKey::from_base64(&tablet.link.to_base64()).unwrap(),
+        ..linked()
+    };
+    assert_eq!(
+        error(&enrol(&s, &anna, &other).await),
+        (409, "device_bound")
+    );
+
+    // A peer checks the whole way.
+    let (_, v) = as_member(&s, &boris, "/v3/directory/member", entry("anna_dev")).await;
+    let shown = &v["member"]["devices"];
+    let list: DeviceList = serde_json::from_value(shown["list"].clone()).unwrap();
+    let net = &paranoid_key_protocol::network::DEVNET;
+    let owner = v["member"]["owner"].as_str().unwrap();
+    list.verify(
+        net,
+        REALM,
+        &"a".repeat(64),
+        &record_of("anna_dev"),
+        owner,
+        1,
+    )
+    .unwrap();
+    assert_eq!(shown["active"].as_array().unwrap().len(), 1);
+    let device = &shown["active"][0];
+    let proof: LinkProof = serde_json::from_value(device["proof"].clone()).unwrap();
+    let credential = serde_json::from_value(device["contact"]["credential"].clone()).unwrap();
+    assert_eq!(proof.verify(&list, &credential), Ok(()));
+    assert_eq!(proof.challenge.key, device["key"].as_str().unwrap());
+    // By the account a message of the device comes from, too.
+    let ask = json!({"account": tablet.account(), "attested": true, "devices": true});
+    let (_, by_device) = as_member(&s, &boris, "/v3/directory/member", ask).await;
+    assert_eq!(by_device, v);
+    let ask = json!({"account": tablet.account(), "attested": true});
+    let (_, nobody) = as_member(&s, &boris, "/v3/directory/member", ask).await;
+    assert_eq!(nobody["member"], Value::Null);
+    // An application that does not ask sees the entry it always saw.
+    let ask = json!({"name": "anna_dev", "attested": true});
+    let (_, v) = as_member(&s, &boris, "/v3/directory/member", ask).await;
+    assert!(v["member"].get("devices").is_none(), "{v}");
+    let ask = json!({"account": anna.device.credential.account, "devices": true});
+    assert_eq!(
+        as_member(&s, &boris, "/v3/directory/member", ask).await.0,
+        400
+    );
+
+    // The device writes and reads by itself, and reads the directory.
+    assert_eq!(v2_status(&s, &tablet.device).await, 200);
+    let boris_account = &boris.device.credential.account;
+    assert_eq!(send_message(&s, &tablet.device, boris_account).await.0, 200);
+    // Two signed requests of one device a second.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let session = open_session(&s, &tablet.device).await;
+    let as_tablet = |path: &'static str, body: Value| {
+        let (s, tablet, session) = (&s, &tablet, &session);
+        async move { session_json(s, &tablet.device, session, path, &body).await }
+    };
+    let (status, v) = as_tablet("/v3/directory/search", json!({"query": "", "after": null})).await;
+    assert_eq!((status, names(&v)), (200, vec!["boris_dev".into()]), "{v}");
+    let new_card = card(&tablet.device, &tablet.prekey);
+    assert_eq!(as_tablet("/v3/directory/card", new_card).await.0, 200);
+    let (status, v) = as_tablet("/v3/devices/own", json!({})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["main"]["account"], json!(anna.device.credential.account));
+    assert_eq!(v["active"][0]["account"], json!(tablet.account()));
+    assert_eq!(v["list"]["version"], 1);
+    // The rest is the main phone's.
+    for (path, body, status) in [
+        ("/v3/directory/visibility", json!({"visible": false}), 401),
+        ("/v3/directory/own", json!({}), 401),
+        ("/v3/account/delete", json!({"name": "anna_dev"}), 401),
+        ("/v3/devices/stop", json!({"key": tablet.key()}), 403),
+        ("/v3/avatar", json!({"op": "status"}), 401),
+    ] {
+        let (got, v) = as_tablet(path, body).await;
+        assert!(
+            got == status || path == "/v3/avatar" && got >= 400,
+            "{path} {v}"
+        );
+    }
+    let list = serde_json::to_value(device_list(&anna, 2, &[&tablet], vec![])).unwrap();
+    assert_eq!(as_tablet("/v3/devices/list", list).await.0, 403);
+    // Its own list is not a stranger's to read.
+    let r = post(&s, "/v3/devices/own", &json!({})).await;
+    assert_eq!(r.0, 401);
+}
+
+#[tokio::test]
+async fn an_enrolment_needs_both_keys_and_the_registry() {
+    let s = server().await;
+    let anna = member(&s, "anna_two").await;
+    let boris = member(&s, "boris_two").await;
+    let tablet = linked();
+    let list = device_list(&anna, 1, &[&tablet], vec![]);
+    assert_eq!(hand_in(&s, &anna, &list).await.0, 200);
+    let good = link_proof(&s, &anna, &tablet).await;
+    let mut swapped = good.clone();
+    swapped["link_signature"] = good["device_signature"].clone();
+    assert_eq!(post(&s, "/v3/devices/enrol", &swapped).await.0, 401);
+    // The key of one person's list is nobody's under another main phone.
+    assert_eq!(
+        error(&enrol(&s, &boris, &tablet).await),
+        (403, "device_not_listed")
+    );
+    // A card of another credential.
+    let mut wrong = good.clone();
+    wrong["card"] = card(&boris.device, "x");
+    assert_eq!(
+        error(&post(&s, "/v3/devices/enrol", &wrong).await),
+        (409, "card_mismatch")
+    );
+    // The registry names another device now, or cannot be asked.
+    *s.registry.outage.lock().unwrap() = true;
+    assert_eq!(
+        error(&enrol(&s, &anna, &tablet).await),
+        (503, "registry_unavailable")
+    );
+    *s.registry.outage.lock().unwrap() = false;
+    s.registry.record(&recovered(&anna.user), 2);
+    assert_eq!(
+        error(&enrol(&s, &anna, &tablet).await),
+        (403, "identity_invalid")
+    );
+    s.registry.record(&anna.user, 1);
+    // A credential that is somebody's already.
+    let thief = Linked {
+        link: Ed25519SecretKey::from_base64(&tablet.link.to_base64()).unwrap(),
+        device: Identity {
+            root_secret: boris.device.root_secret.clone(),
+            auth_secret: boris.device.auth_secret.clone(),
+            credential: boris.device.credential.clone(),
+        },
+        prekey: String::new(),
+    };
+    let mut proof = link_proof(&s, &anna, &thief).await;
+    let own_card: String = sqlx::query_scalar("SELECT card FROM id_memberships WHERE account=$1")
+        .bind(&boris.device.credential.account)
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    proof["card"] = serde_json::from_str(&own_card).unwrap();
+    assert_eq!(
+        error(&post(&s, "/v3/devices/enrol", &proof).await),
+        (403, "identity_invalid")
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM id_devices")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn a_removed_device_ends_at_one_sequence_for_everybody() {
+    let s = server().await;
+    let anna = member(&s, "anna_stop").await;
+    let boris = member(&s, "boris_stop").await;
+    let (tablet, laptop) = (linked(), linked());
+    with_devices(&s, &anna, &[&tablet, &laptop]).await;
+    let session = open_session(&s, &tablet.device).await;
+    let boris_account = &boris.device.credential.account;
+    let (_, last) = send_message(&s, &tablet.device, boris_account).await;
+    let last = last["sequence"].as_u64().unwrap();
+    assert_eq!(
+        send_message(&s, &boris.device, &tablet.account()).await.0,
+        200
+    );
+
+    // Not before the server has stopped it.
+    let early = device_list(&anna, 2, &[&laptop], vec![gone(&tablet, last)]);
+    assert_eq!(
+        error(&hand_in(&s, &anna, &early).await),
+        (409, "device_not_stopped")
+    );
+    assert_eq!(
+        error(&stop(&s, &boris, &tablet).await),
+        (404, "device_unknown")
+    );
+    let stopped = json!({"key": tablet.key(), "account": tablet.account(), "through": last});
+    assert_eq!(stop(&s, &anna, &tablet).await, (200, stopped.clone()));
+    // From here on it is over, whether or not the list follows.
+    let gone_session = session_call(
+        &s,
+        &tablet.device,
+        &session,
+        "GET",
+        "/v2/messages?after=0",
+        "",
+    )
+    .await;
+    assert_eq!(gone_session, 401);
+    assert_ne!(v2_status(&s, &tablet.device).await, 200);
+    assert_eq!(
+        error(&send_message(&s, &boris.device, &tablet.account()).await),
+        (409, "recipient_retired")
+    );
+    let waiting =
+        "SELECT count(*) FROM ss_messages WHERE recipient=ANY($1) AND ciphertext IS NOT NULL";
+    assert_eq!(count(&s, waiting, &[&tablet.account()]).await, 0);
+    assert_eq!(
+        error(&enrol(&s, &anna, &tablet).await),
+        (409, "device_ended")
+    );
+    let shown = json!({"name": "anna_stop", "attested": true, "devices": true});
+    let (_, v) = as_member(&s, &boris, "/v3/directory/member", shown).await;
+    let active = v["member"]["devices"]["active"].as_array().unwrap().clone();
+    assert_eq!(active.len(), 1, "{v}");
+    assert_eq!(active[0]["key"], json!(laptop.key()));
+    // The answer is the same on every retry.
+    assert_eq!(send_message(&s, &anna.device, boris_account).await.0, 200);
+    assert_eq!(stop(&s, &anna, &tablet).await, (200, stopped));
+
+    // The next list names the device as removed, there or at 0.
+    let still = device_list(&anna, 2, &[&tablet, &laptop], vec![]);
+    let mut nobody = gone(&tablet, last);
+    nobody.account = Some("9".repeat(64));
+    for (list, code) in [
+        (still, "device_ended"),
+        (
+            device_list(&anna, 2, &[&laptop], vec![gone(&tablet, last + 1)]),
+            "device_boundary",
+        ),
+        (
+            device_list(&anna, 2, &[&laptop], vec![nobody]),
+            "device_boundary",
+        ),
+        (device_list(&anna, 2, &[&laptop], vec![]), "devices_missing"),
+        (
+            device_list(&anna, 1, &[&laptop], vec![]),
+            "devices_conflict",
+        ),
+    ] {
+        assert_eq!(error(&hand_in(&s, &anna, &list).await), (409, code));
+    }
+    assert_eq!(hand_in(&s, &anna, &early).await.0, 200);
+    // Found to be stolen: nothing of it counts.
+    let stolen = device_list(&anna, 3, &[&laptop], vec![gone(&tablet, 0)]);
+    assert_eq!(hand_in(&s, &anna, &stolen).await.0, 200);
+    assert_eq!(v2_status(&s, &laptop.device).await, 200);
+
+    // A device that never enrolled is stopped all the same.
+    let watch = linked();
+    let list = device_list(&anna, 4, &[&laptop, &watch], vec![gone(&tablet, 0)]);
+    assert_eq!(hand_in(&s, &anna, &list).await.0, 200);
+    let never = json!({"key": watch.key(), "account": null, "through": 0});
+    assert_eq!(stop(&s, &anna, &watch).await, (200, never));
+    assert_eq!(
+        error(&enrol(&s, &anna, &watch).await),
+        (409, "device_ended")
+    );
+    let mut absent = gone(&watch, 0);
+    absent.account = None;
+    let list = device_list(&anna, 5, &[&laptop], vec![gone(&tablet, 0), absent]);
+    assert_eq!(hand_in(&s, &anna, &list).await.0, 200);
+}
+
+#[tokio::test]
+async fn a_list_is_taken_only_from_the_main_phone_it_names() {
+    let s = server().await;
+    let anna = member(&s, "anna_list").await;
+    let boris = member(&s, "boris_list").await;
+    let tablet = linked();
+    let list = device_list(&anna, 1, &[&tablet], vec![]);
+    assert_eq!(
+        error(&hand_in(&s, &boris, &list).await),
+        (409, "devices_other_person")
+    );
+    let mut forged = list.clone();
+    forged.version = 2;
+    assert_eq!(
+        error(&hand_in(&s, &anna, &forged).await),
+        (409, "devices_signature")
+    );
+    for (code, status, change) in [
+        (
+            "devices_ahead",
+            409,
+            (|l| l.record_generation = 2) as fn(&mut DeviceList),
+        ),
+        ("devices_other_server", 409, |l| l.pin = "b".repeat(64)),
+        ("devices_other_person", 409, |l| l.account = "b".repeat(64)),
+        ("devices_invalid", 400, |l| l.version = 0),
+    ] {
+        let mut other = list.clone();
+        change(&mut other);
+        let answer = hand_in(&s, &anna, &signed(&anna, other)).await;
+        assert_eq!(error(&answer), (status, code));
+    }
+    // A list of another form, also one whose fields cannot be read.
+    for (field, value) in [
+        ("version", json!(-1)),
+        ("extra", json!(1)),
+        ("devices", Value::Null),
+    ] {
+        let mut other = serde_json::to_value(&list).unwrap();
+        other[field] = value;
+        let answer = as_member(&s, &anna, "/v3/devices/list", other).await;
+        assert_eq!(error(&answer), (400, "devices_invalid"), "{field}");
+    }
+    // The longest list there can be passes the limit of a request.
+    let named: Vec<Removed> = (0..128)
+        .map(|i| Removed {
+            key: linked().key(),
+            account: Some(format!("{i:064x}")),
+            through: (1 << 53) - 1,
+        })
+        .collect();
+    assert_eq!(
+        error(&hand_in(&s, &anna, &device_list(&anna, 1, &[], named)).await),
+        (409, "device_not_stopped")
+    );
+    // New words: the lists go on at the next generation of the record once
+    // the phone has renewed its proof; the devices stay.
+    with_devices(&s, &anna, &[&tablet]).await;
+    let mut next = device_list(&anna, 2, &[&tablet], vec![]);
+    next.record_generation = 2;
+    let next = signed(&anna, next);
+    s.registry.record(&anna.user, 2);
+    assert_eq!(
+        error(&hand_in(&s, &anna, &next).await),
+        (409, "devices_ahead")
+    );
+    let (status, v) = call_at(&s, &anna.user, &anna.device, Purpose::Replace, "1", 2).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(hand_in(&s, &anna, &next).await.0, 200);
+    assert_eq!(v2_status(&s, &tablet.device).await, 200);
+}
+
+#[tokio::test]
+async fn a_device_leaves_by_its_own_key_and_never_comes_back() {
+    let s = server().await;
+    let anna = member(&s, "anna_leave").await;
+    let boris = member(&s, "boris_leave").await;
+    let (tablet, stranger) = (linked(), linked());
+    with_devices(&s, &anna, &[&tablet]).await;
+    let boris_account = &boris.device.credential.account;
+    let (_, last) = send_message(&s, &tablet.device, boris_account).await;
+    assert_eq!(
+        error(&leave(&s, &anna, &stranger).await),
+        (403, "device_not_listed")
+    );
+    assert_eq!(
+        error(&leave(&s, &boris, &tablet).await),
+        (403, "device_not_listed")
+    );
+    let left = (200, json!({"key": tablet.key(), "left": true}));
+    assert_eq!(leave(&s, &anna, &tablet).await, left);
+    assert_ne!(v2_status(&s, &tablet.device).await, 200);
+    assert_eq!(leave(&s, &anna, &tablet).await, left, "the answer was lost");
+    assert_eq!(
+        error(&enrol(&s, &anna, &tablet).await),
+        (409, "device_ended")
+    );
+    // The main phone learns of it, and its next list has to name it.
+    let (_, v) = as_member(&s, &anna, "/v3/devices/own", json!({})).await;
+    assert_eq!(
+        v["ended"],
+        json!([{"key": tablet.key(), "account": tablet.account(),
+            "through": last["sequence"], "left": true}])
+    );
+    let list = device_list(&anna, 2, &[&tablet], vec![]);
+    assert_eq!(
+        error(&hand_in(&s, &anna, &list).await),
+        (409, "device_ended")
+    );
+    let through = last["sequence"].as_u64().unwrap();
+    let list = device_list(&anna, 2, &[], vec![gone(&tablet, through)]);
+    assert_eq!(hand_in(&s, &anna, &list).await.0, 200);
+}
+
+#[tokio::test]
+async fn linked_devices_go_with_their_main_phone() {
+    let s = server().await;
+    let boris = member(&s, "boris_cut").await;
+    let serves = "SELECT count(*) FROM ss_accounts WHERE account=ANY($1) AND mode='active'";
+    let bound = "SELECT count(*) FROM id_bindings WHERE account=ANY($1) AND NOT retired";
+
+    // Another phone takes the nickname over.
+    let anna = member(&s, "anna_cut").await;
+    let tablet = linked();
+    with_devices(&s, &anna, &[&tablet]).await;
+    let session = open_session(&s, &tablet.device).await;
+    let (status, v) = call(&s, &anna.user, &device(), Purpose::Replace, "1", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    let read = "/v2/messages?after=0";
+    assert_eq!(
+        session_call(&s, &tablet.device, &session, "GET", read, "").await,
+        401
+    );
+    for sql in [serves, bound] {
+        assert_eq!(count(&s, sql, &[&tablet.account()]).await, 0);
+    }
+    assert_eq!(
+        error(&enrol(&s, &anna, &linked()).await),
+        (403, "device_not_listed")
+    );
+    let shown = json!({"name": "anna_cut", "attested": true, "devices": true});
+    let (_, v) = as_member(&s, &boris, "/v3/directory/member", shown).await;
+    assert!(
+        v["member"].is_null() || v["member"]["devices"].is_null(),
+        "{v}"
+    );
+
+    let shown = json!({"account": tablet.account(), "attested": true, "devices": true});
+    let (_, v) = as_member(&s, &boris, "/v3/directory/member", shown).await;
+    assert_eq!(v["member"], Value::Null, "of an earlier main phone");
+
+    // The registry feed sees that the words moved the nickname.
+    let s = server().await;
+    let clara = member(&s, "clara_cut").await;
+    let tablet = linked();
+    with_devices(&s, &clara, &[&tablet]).await;
+    paranoid_server::registry_feed::pass(&s.db, &*history_of(&s))
+        .await
+        .unwrap();
+    s.registry.record(&recovered(&clara.user), 2);
+    let touched = ("moved".into(), vec![record_of("clara_cut")]);
+    s.registry.history.lock().unwrap().push(touched);
+    let revoked = paranoid_server::registry_feed::pass(&s.db, &*history_of(&s))
+        .await
+        .unwrap()
+        .revoked;
+    assert_eq!(count(&s, serves, &[&tablet.account()]).await, 0);
+    let both = [tablet.account(), clara.device.credential.account.clone()];
+    assert_eq!(revoked, both);
+
+    // A ban by application SQL alone, which knows nothing of devices.
+    let s = server().await;
+    let dora = member(&s, "dora_cut").await;
+    let tablet = linked();
+    with_devices(&s, &dora, &[&tablet]).await;
+    let waits =
+        "SELECT count(*) FROM ss_messages WHERE recipient=ANY($1) AND ciphertext IS NOT NULL";
+    assert_eq!(
+        send_message(&s, &dora.device, &tablet.account()).await.0,
+        200
+    );
+    sqlx::query("UPDATE id_memberships SET state='banned' WHERE name='dora_cut'")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    for sql in [serves, bound] {
+        assert_eq!(count(&s, sql, &[&tablet.account()]).await, 0);
+    }
+
+    // What waited for the device goes when the server starts again.
+    assert_eq!(count(&s, waits, &[&tablet.account()]).await, 1);
+    let s = restarted(s, None).await;
+    assert_eq!(count(&s, waits, &[&tablet.account()]).await, 0);
+
+    // The main phone takes its devices off the server.
+    let s = server().await;
+    let emma = member(&s, "emma_cut").await;
+    let boris = member(&s, "boris_cut").await;
+    let tablet = linked();
+    with_devices(&s, &emma, &[&tablet]).await;
+    let mut last = device_list(&emma, 2, &[], vec![]);
+    last.leaves = true;
+    assert_eq!(hand_in(&s, &emma, &signed(&emma, last)).await.0, 200);
+    assert_eq!(count(&s, serves, &[&tablet.account()]).await, 0);
+    let again = device_list(&emma, 3, &[&linked()], vec![]);
+    assert_eq!(
+        error(&hand_in(&s, &emma, &again).await),
+        (409, "devices_left")
+    );
+    // The main phone itself is still a member.
+    assert_eq!(
+        send_message(&s, &emma.device, &boris.device.credential.account)
+            .await
+            .0,
+        200
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_account_takes_its_devices_along_and_reports_name_the_person() {
+    let s = server().await;
+    let anna = member(&s, "anna_gone").await;
+    let boris = member(&s, "boris_gone").await;
+    let tablet = linked();
+    with_devices(&s, &anna, &[&tablet]).await;
+    let boris_account = boris.device.credential.account.clone();
+    assert_eq!(
+        send_message(&s, &tablet.device, &boris_account).await.0,
+        200
+    );
+
+    // A report about a device is one about its person, and so is one by it.
+    let report = |account: &str| json!({"id": uuid::Uuid::new_v4().to_string(), "account": account, "reason": "spam"});
+    let (status, v) = as_member(&s, &boris, "/v2/report", report(&tablet.account())).await;
+    assert_eq!(status, 200, "{v}");
+    let session = open_session(&s, &tablet.device).await;
+    let by_device = |account: String| {
+        let (s, tablet, session) = (&s, &tablet, &session);
+        let body = report(&account);
+        async move { session_json(s, &tablet.device, session, "/v2/report", &body).await }
+    };
+    assert_eq!(by_device(boris_account.clone()).await.0, 200);
+    let main = anna.device.credential.account.clone();
+    assert_eq!(by_device(main.clone()).await.0, 400, "of oneself");
+    let named: Vec<(String, String)> =
+        sqlx::query_as("SELECT reporter,reported FROM ss_reports ORDER BY seq")
+            .fetch_all(&s.db)
+            .await
+            .unwrap();
+    let expected = [
+        (boris_account.clone(), main.clone()),
+        (main.clone(), boris_account.clone()),
+    ];
+    assert_eq!(named, expected);
+
+    let body = json!({"name": "anna_gone"});
+    assert_eq!(
+        as_member(&s, &anna, "/v3/account/delete", body).await.0,
+        200
+    );
+    let both = [main.as_str(), &tablet.account()];
+    for (sql, expected) in [
+        ("SELECT count(*) FROM ss_messages WHERE sender=ANY($1) OR recipient=ANY($1)", 0),
+        ("SELECT count(*) FROM ss_devices WHERE account=ANY($1)", 0),
+        ("SELECT count(*) FROM id_devices WHERE account=ANY($1) OR main=ANY($1)", 0),
+        ("SELECT count(*) FROM ss_accounts WHERE account=ANY($1) AND mode<>'revoked'", 0),
+        ("SELECT count(*) FROM id_bindings WHERE account=ANY($1) AND retired AND membership IS NULL", 2),
+    ] {
+        assert_eq!(count(&s, sql, &both).await, expected, "{sql}");
+    }
+    let lists: i64 = sqlx::query_scalar("SELECT count(*) FROM id_device_lists")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(lists, 0);
+}
+
+#[tokio::test]
+async fn an_operators_deletion_and_ban_know_linked_devices() {
+    let s = server().await;
+    let anna = member(&s, "anna_cli").await;
+    let boris = member(&s, "boris_cli").await;
+    let clara = member(&s, "clara_cli").await;
+    let tablet = linked();
+    with_devices(&s, &anna, &[&tablet]).await;
+    let (_, last) = send_message(&s, &tablet.device, &boris.device.credential.account).await;
+    let report = json!({"id": uuid::Uuid::new_v4().to_string(), "account": tablet.account(),
+        "reason": "spam"});
+    let first = as_member(&s, &clara, "/v2/report", report.clone()).await;
+    assert_eq!(first.0, 200, "{}", first.1);
+    // Whom the device wrote to last is gone; the boundary is not.
+    let delete = paranoid_server::account_deletion::delete_by_name;
+    assert!(delete(&s.db, "boris_cli").await.unwrap());
+    let stopped = stop(&s, &anna, &tablet).await;
+    assert_eq!(stopped.1["through"], last["sequence"], "{}", stopped.1);
+    // The answer to a report was lost, and then the member left.
+    assert!(delete(&s.db, "anna_cli").await.unwrap());
+    assert_eq!(as_member(&s, &clara, "/v2/report", report).await, first);
+
+    let dora = member(&s, "dora_cli").await;
+    let laptop = linked();
+    with_devices(&s, &dora, &[&laptop]).await;
+    assert_eq!(
+        send_message(&s, &clara.device, &laptop.account()).await.0,
+        200
+    );
+    assert!(paranoid_server::reports::ban(&s.db, "dora_cli")
+        .await
+        .unwrap());
+    let waiting =
+        "SELECT count(*) FROM ss_messages WHERE recipient=ANY($1) AND ciphertext IS NOT NULL";
+    assert_eq!(count(&s, waiting, &[&laptop.account()]).await, 0);
+
+    let to_banned = send_message(&s, &clara.device, &laptop.account()).await;
+    assert_eq!(error(&to_banned), (409, "recipient_removed"));
+
+    // The commands of a new build on the database of an earlier one.
+    sqlx::raw_sql(
+        "DROP TRIGGER id_devices_main ON ss_accounts; DROP TRIGGER id_devices_sent ON ss_messages; DROP TABLE id_devices, id_device_lists",
+    )
+    .execute(&s.db)
+    .await
+    .unwrap();
+    assert!(delete(&s.db, "clara_cli").await.unwrap());
+}
+
+/// Until the feed has applied this generation of the member's record.
+async fn seen(s: &Server, name: &str, generation: i64) {
+    for _ in 0..100 {
+        let floor: i64 =
+            sqlx::query_scalar("SELECT record_floor FROM id_memberships WHERE name=$1")
+                .bind(name)
+                .fetch_one(&s.db)
+                .await
+                .unwrap();
+        if floor >= generation {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the feed did not get to generation {generation}");
+}
+
+#[tokio::test]
+async fn new_words_hold_an_enrolment_up_only_until_the_feed_has_seen_them() {
+    let s = following_server(false).await;
+    let anna = member(&s, "anna_words").await;
+    let tablet = linked();
+    let list = device_list(&anna, 1, &[&tablet], vec![]);
+    assert_eq!(hand_in(&s, &anna, &list).await.0, 200);
+    // New words: the same phone at the next generation of the record.
+    // The feed cannot read the history yet.
+    s.registry.history_outage.store(true, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    s.registry.record(&anna.user, 2);
+    let waits = enrol(&s, &anna, &tablet).await;
+    assert_eq!(error(&waits), (503, "registry_unavailable"));
+    s.registry.history_outage.store(false, Ordering::SeqCst);
+    let touched = ("words".into(), vec![record_of("anna_words")]);
+    s.registry.history.lock().unwrap().push(touched);
+    seen(&s, "anna_words", 2).await;
+    let answer = enrol(&s, &anna, &tablet).await;
+    assert_eq!(answer.0, 200, "{}", answer.1);
+
+    // The words on another phone: this one is over, and so is its list.
+    s.registry.history_outage.store(true, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    s.registry.record(&recovered(&anna.user), 3);
+    let laptop = linked();
+    let list = device_list(&anna, 2, &[&tablet, &laptop], vec![]);
+    assert_eq!(hand_in(&s, &anna, &list).await.0, 200);
+    let waits = enrol(&s, &anna, &laptop).await;
+    assert_eq!(error(&waits), (503, "registry_unavailable"));
+    s.registry.history_outage.store(false, Ordering::SeqCst);
+    let touched = ("moved".into(), vec![record_of("anna_words")]);
+    s.registry.history.lock().unwrap().push(touched);
+    seen(&s, "anna_words", 3).await;
+    assert_eq!(
+        error(&enrol(&s, &anna, &laptop).await),
+        (403, "device_not_listed")
+    );
+}
+
+#[tokio::test]
+async fn a_key_bound_once_is_bound_in_no_other_role() {
+    let s = server().await;
+    let anna = member(&s, "anna_roles").await;
+    let boris = member(&s, "boris_roles").await;
+    let tablet = linked();
+    let list = device_list(&anna, 1, &[&tablet], vec![]);
+    assert_eq!(hand_in(&s, &anna, &list).await.0, 200);
+    let proof = link_proof(&s, &anna, &tablet).await;
+    // The binding of somebody long gone had this device-auth key as its root.
+    sqlx::query("UPDATE id_bindings SET root=$2 WHERE account=$1")
+        .bind(&boris.device.credential.account)
+        .bind(&tablet.device.credential.auth)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        error(&post(&s, "/v3/devices/enrol", &proof).await),
+        (403, "identity_invalid")
+    );
+}
+
+#[tokio::test]
+async fn nobody_reports_a_device_of_an_own_earlier_phone() {
+    let s = server().await;
+    let anna = member(&s, "anna_own").await;
+    let tablet = linked();
+    with_devices(&s, &anna, &[&tablet]).await;
+    let (phone, _) = card_device();
+    let (status, v) = call(&s, &anna.user, &phone, Purpose::Replace, "1", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    let session = open_session(&s, &phone).await;
+    let report = json!({"id": uuid::Uuid::new_v4().to_string(), "account": tablet.account(),
+        "reason": "spam"});
+    let (status, v) = session_json(&s, &phone, &session, "/v2/report", &report).await;
+    assert_eq!(status, 400, "{v}");
+}
+
+/// What the build before linked devices does when a member deletes the
+/// account: it knows the accounts of the member's own phones only.
+async fn deleted_by_an_earlier_build(s: &Server, m: &Member) {
+    let account = &m.device.credential.account;
+    for sql in [
+        "DELETE FROM ss_messages WHERE sender=$1 OR recipient=$1",
+        "DELETE FROM ss_conversations WHERE first_account=$1 OR second_account=$1",
+        "DELETE FROM ss_devices WHERE account=$1",
+        "UPDATE ss_accounts SET mode='revoked' WHERE account=$1",
+        "UPDATE id_bindings SET retired=true, membership=NULL WHERE account=$1",
+        "DELETE FROM id_memberships WHERE account=$1",
+    ] {
+        sqlx::query(sql).bind(account).execute(&s.db).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_rollback_loses_neither_the_boundary_nor_what_has_to_go() {
+    let s = server().await;
+    let anna = member(&s, "anna_back").await;
+    let boris = member(&s, "boris_back").await;
+    let clara = member(&s, "clara_back").await;
+    let (tablet, laptop) = (linked(), linked());
+    with_devices(&s, &anna, &[&tablet]).await;
+    with_devices(&s, &clara, &[&laptop]).await;
+    let (_, last) = send_message(&s, &tablet.device, &boris.device.credential.account).await;
+    deleted_by_an_earlier_build(&s, &boris).await;
+    assert_eq!(
+        send_message(&s, &anna.device, &laptop.account()).await.0,
+        200
+    );
+    deleted_by_an_earlier_build(&s, &clara).await;
+    let kept = [
+        "SELECT count(*) FROM ss_messages WHERE recipient=ANY($1)",
+        "SELECT count(*) FROM ss_devices WHERE account=ANY($1)",
+    ];
+    for sql in kept {
+        assert_eq!(count(&s, sql, &[&laptop.account()]).await, 1);
+    }
+    let s = restarted(s, None).await;
+    for sql in kept {
+        assert_eq!(count(&s, sql, &[&laptop.account()]).await, 0);
+    }
+    assert_eq!(v2_status(&s, &tablet.device).await, 200);
+    let session = open_session(&s, &anna.device).await;
+    let body = json!({"key": tablet.key()});
+    let (status, v) = session_json(&s, &anna.device, &session, "/v3/devices/stop", &body).await;
+    assert_eq!((status, &v["through"]), (200, &last["sequence"]), "{v}");
 }

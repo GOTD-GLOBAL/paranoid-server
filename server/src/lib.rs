@@ -13,6 +13,7 @@ mod admission;
 pub mod android_updates;
 pub mod call_media;
 pub mod capacity;
+mod devices;
 pub mod entrance;
 pub mod helper;
 mod identity_directory;

@@ -396,6 +396,8 @@ pub(crate) async fn service(
     // ADR-0029: group chats, additive like the tables above; only an
     // identity-v3 server has the nickname identities that groups name.
     if v3.is_some() {
+        // ADR-0069: after the message totals, which it lowers.
+        crate::devices::sweep(&pool).await?;
         sqlx::raw_sql(crate::groups::SCHEMA).execute(&pool).await?;
         crate::groups::sweep(&pool).await?;
         crate::group_calls::prepare(&pool).await?;
@@ -670,7 +672,10 @@ pub(crate) fn uses_login_bucket(path: &str) -> bool {
             && !path.starts_with("/v3/directory/")
             && !path.starts_with("/v3/avatar")
             && !path.starts_with("/v3/admin/")
-            && path != "/v3/routes")
+            && !matches!(
+                path,
+                "/v3/routes" | "/v3/devices/list" | "/v3/devices/stop" | "/v3/devices/own"
+            ))
         || path == "/v2/session"
 }
 
@@ -1236,6 +1241,9 @@ fn session_proof(
                         | "/v3/directory/own"
                         | "/v3/directory/attest"
                         | "/v3/account/delete"
+                        | "/v3/devices/list"
+                        | "/v3/devices/stop"
+                        | "/v3/devices/own"
                         | "/v3/admin/invitation/create"
                         | "/v3/admin/invitation/list"
                         | "/v3/admin/invitation/revoke"
@@ -1298,7 +1306,7 @@ fn session_proof(
 
 /// A transaction holding the `ss_meta` lock in which the session is still
 /// live and the caller's binding still active.
-async fn checked_transaction(
+pub(crate) async fn checked_transaction(
     s: &Arc<Service>,
     context: &SessionV2,
     credential: &Credential,
@@ -1473,6 +1481,10 @@ async fn session_query(
         let answer = crate::avatars::control(&mut tx, s.avatars, credential, body).await?;
         tx.commit().await?;
         return Ok(answer);
+    }
+    if uri.path().starts_with("/v3/devices/") {
+        // ADR-0069: identity-v3 only; refused by the session proof otherwise.
+        return crate::devices::session(s, context, credential, uri.path(), body).await;
     }
     if uri.path() == "/v2/groups" {
         // ADR-0029: identity-v3 only; refused by the session proof otherwise.
@@ -1682,10 +1694,10 @@ async fn session_query(
             if uri.path() == "/v3/admin/server/report/remove" {
                 // The member a report is about, removed for good: found by
                 // the report, in this transaction, not by a nickname.
-                let (answer, account) =
+                let (answer, accounts) =
                     crate::reports::admin_remove(&mut tx, &administrator, body).await?;
                 // The removed member's live sessions end with the commit.
-                s.commit_retiring(tx, vec![account]).await?;
+                s.commit_retiring(tx, accounts).await?;
                 return Ok(answer);
             }
             if uri.path() == "/v3/admin/server/report/dismiss" {
@@ -1712,8 +1724,7 @@ async fn session_query(
             crate::admission::handle(&mut tx, v3.admin.as_deref(), credential, uri.path(), body)
                 .await?;
         // A removed member's live sessions end with the commit, not at their expiry.
-        s.commit_retiring(tx, handled.retired.iter().cloned().collect())
-            .await?;
+        s.commit_retiring(tx, handled.retired).await?;
         return Ok(handled.answer);
     }
     if turn_request {
@@ -2747,6 +2758,9 @@ mod tests {
             "/v3/admin/member/list",
             "/v3/admin/member/remove",
             "/v3/routes",
+            "/v3/devices/list",
+            "/v3/devices/stop",
+            "/v3/devices/own",
             "/v3/admin/routes",
             "/v3/admin/server/status",
             "/v3/admin/server/history",
@@ -2769,6 +2783,9 @@ mod tests {
             "/v2/session",
             "/v3/identity/challenge",
             "/v3/identity/commit",
+            "/v3/devices/challenge",
+            "/v3/devices/enrol",
+            "/v3/devices/leave",
         ] {
             assert!(uses_login_bucket(path), "{path}");
         }

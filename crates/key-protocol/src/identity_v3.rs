@@ -189,7 +189,7 @@ fn find_program_address(seeds: &[&[u8]], program: &[u8; 32]) -> crate::Result<([
     Err("no_program_address")
 }
 
-fn uuid_v4(value: &str) -> bool {
+pub(crate) fn uuid_v4(value: &str) -> bool {
     uuid::Uuid::parse_str(value).is_ok_and(|u| {
         u.to_string() == value
             && u.get_version_num() == 4

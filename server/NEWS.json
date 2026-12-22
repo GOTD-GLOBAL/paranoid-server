@@ -201,5 +201,24 @@
         "Уведомление о новом сообщении может потеряться, если связь на мгновение прервётся."
       ]
     }
+  },
+  {
+    "release": 40,
+    "new": {
+      "en": [
+        "Groundwork for one nickname on several devices; the apps do not link devices yet."
+      ],
+      "ru": [
+        "Основа для одного никнейма на нескольких устройствах; приложения их пока не связывают."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "When the apps learn to link devices, this server will not take them."
+      ],
+      "ru": [
+        "Когда приложения научатся связывать устройства, этот сервер их не примет."
+      ]
+    }
   }
 ]

@@ -100,8 +100,24 @@ pub(crate) async fn handle(
     reporter: &str,
     body: &[u8],
 ) -> Result<Value, Failure> {
-    let r = parse(reporter, body)?;
+    let mut r = parse(reporter, body)?;
+    // A report is by a member about a member, whichever of their devices
+    // sent it or is named in it (ADR-0069).
+    let reporter = crate::devices::main_of(tx, reporter).await?;
+    let reporter = reporter.as_str();
+    // Kept as it was sent, so that a repeat is known when the reported
+    // member and its devices are gone.
     let stored = serde_json::to_string(&r).map_err(|_| invalid())?;
+    r.account = crate::devices::main_of(tx, &r.account).await?;
+    // Of oneself, also under a phone one had before.
+    let own: bool = sqlx::query_scalar("SELECT $1=$2 OR EXISTS(SELECT 1 FROM id_bindings a JOIN id_bindings b ON b.membership=a.membership WHERE a.account=$1 AND b.account=$2)")
+        .bind(reporter)
+        .bind(&r.account)
+        .fetch_one(&mut **tx)
+        .await?;
+    if own {
+        return Err(invalid());
+    }
     let at = now();
     sqlx::query("DELETE FROM ss_reports WHERE created<=$1")
         .bind(at - KEEP_SECONDS)
@@ -393,7 +409,7 @@ pub(crate) async fn admin_dismiss(conn: &mut PgConnection, body: &[u8]) -> Resul
 /// the member the report `report` is about: the membership of the reported
 /// account, found here in the same transaction that bans it; for a member
 /// who deleted the account and enrolled again, the membership under the
-/// same nickname (see `subject`). Returns the answer and the account whose
+/// same nickname (see `subject`). Returns the answer and the accounts whose
 /// sessions end.
 ///
 /// `409 member_gone` when that member is no longer one (removed already, or
@@ -404,7 +420,7 @@ pub(crate) async fn admin_remove(
     conn: &mut PgConnection,
     admin: &str,
     body: &[u8],
-) -> Result<(Value, String), Failure> {
+) -> Result<(Value, Vec<String>), Failure> {
     let request: Named = serde_json::from_slice(body).map_err(|_| invalid())?;
     let (reporter, id) = key(&request.report).ok_or_else(invalid)?;
     // Only a report the list would show: an id kept by the app from before
@@ -439,6 +455,7 @@ pub(crate) async fn admin_remove(
     if state != "active" {
         return Err(Failure(StatusCode::CONFLICT, "member_gone"));
     }
+    let mut retired = crate::devices::cut(conn, &account).await?;
     // The removal is the ban of identity-v3, as `/v3/admin/member/remove`
     // does it: its trigger revokes the member's transport account in this
     // transaction, and there is no way back.
@@ -455,9 +472,10 @@ pub(crate) async fn admin_remove(
             .execute(&mut *conn)
             .await?;
     }
+    retired.push(account);
     Ok((
         json!({"report": request.report, "name": name, "state": "removed"}),
-        account,
+        retired,
     ))
 }
 
@@ -554,6 +572,15 @@ pub async fn ban(pool: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
     sqlx::query("SELECT id FROM ss_meta WHERE id=1 FOR UPDATE")
         .execute(&mut *tx)
         .await?;
+    // The devices it linked end with it (ADR-0069).
+    let account: Option<String> =
+        sqlx::query_scalar("SELECT account FROM id_memberships WHERE name=$1 AND state='active'")
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some(account) = account {
+        crate::devices::cut(&mut tx, &account).await?;
+    }
     sqlx::query("UPDATE id_memberships SET state='banned' WHERE name=$1 AND state='active'")
         .bind(name)
         .execute(&mut *tx)
