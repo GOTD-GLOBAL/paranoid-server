@@ -224,7 +224,7 @@ object that does not exist, gets `404 attachment_unknown`. A chunk request
 is signed like every session request; its body digest is the SHA-256 of the
 raw chunk bytes.
 
-The server knows the object ID, uploader, recipient, padded size, its fact and the times of upload, download and acknowledgement; nothing about the file itself. ADR-0065 has the phone reserve every object to ParanoID Team with `transient` where the server announces it, whatever the file is, so the fact tells nothing about the file; no engine sends it yet, and the server stores it for a recipient that sent `transient_only`. A `transient` object is never kept beyond delivery: it goes when it is received or by the times below, as every object does today; the stored fact keeps it so whatever the server keeps later.
+The server knows the object ID, uploader, recipient, padded size, its fact and the times of upload, download and acknowledgement; nothing about the file itself. The client engine reserves every object to ParanoID Team (an account linked to its nickname by a current link) with `transient` where the server announces it, whatever the file is (ADR-0065), so the fact tells nothing about the file; it decides the fact once, before the first `create`, and asks every retry with the same one. The server also stores it for a recipient that sent `transient_only`. A `transient` object is never kept beyond delivery: it goes when it is received or by the times below, as every object does today; the stored fact keeps it so whatever the server keeps later.
 
 The server deletes an unfinished object seven days after `create`, a finished
 one 7 days after `complete` when its sender's current phone had sent
