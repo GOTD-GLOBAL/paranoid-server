@@ -484,6 +484,11 @@ impl Monitor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Whether something the administrator was woken for is still unread.
+    pub(crate) fn unread(&self) -> bool {
+        !self.watching().pending.is_empty()
+    }
+
     /// Read the host. Every fifth reading closes a sample to store.
     fn tick(&self, at: i64) -> Option<Sample> {
         let reading = self.host.read();

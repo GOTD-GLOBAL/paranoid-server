@@ -1,4 +1,4 @@
-use crate::Failure;
+use crate::{push_fcm::Cause, Failure};
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, State},
@@ -36,6 +36,9 @@ pub struct Timing {
     /// for it, to fetch it before it is taken for gone and woken by push
     /// like a phone that is not connected (`wake_stored`).
     pub heard: Duration,
+    /// How long after the last message a phone was woken for the server looks
+    /// whether it has been fetched, and if not wakes the phone once more.
+    pub remind: Duration,
     /// For tests: what the long polls do is noted here, `wait <account>`
     /// each time one has read its inbox, found nothing and starts to wait,
     /// `wake <account>` the moment one is woken, and `look <account>` each
@@ -114,6 +117,7 @@ impl Default for Timing {
             wait: Duration::from_secs(20),
             tick: Duration::from_secs(1),
             heard: Duration::from_secs(3),
+            remind: Duration::from_secs(15 * 60),
             looks: None,
             requests_per_session: 2048,
             registry_period: crate::registry_feed::PERIOD,
@@ -487,6 +491,17 @@ pub(crate) async fn service(
                     relay.probe(&host).await;
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            }
+        });
+    }
+    // How the wakes went, in numbers alone: never whose.
+    if let Some(gateway) = push.clone() {
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                if let Some(totals) = gateway.totals() {
+                    println!("push wakes in the last hour: {totals}");
+                }
             }
         });
     }
@@ -1952,6 +1967,15 @@ enum Stored {
     Group(i64),
 }
 
+impl Stored {
+    fn cause(self) -> Cause {
+        match self {
+            Stored::Direct(sequence) => Cause::Direct(sequence),
+            Stored::Group(sequence) => Cause::Group(sequence),
+        }
+    }
+}
+
 /// After a committed message: wake its recipients with a content-free wake
 /// of the kind the sender chose, unless their phones fetch the message
 /// themselves.
@@ -1982,19 +2006,20 @@ fn wake_stored(
     if s.push.is_none() || kind.column().is_none() {
         return;
     }
+    let stored_at = std::time::Instant::now();
+    let cause = stored.map(|stored| (stored.cause(), stored_at));
     let mut waiting = Vec::new();
     for (recipient, waited) in recipients {
         if waited {
             waiting.push(recipient);
         } else {
-            wake_absent(s, recipient, kind, hint);
+            wake_absent(s, recipient, kind, hint, cause);
         }
     }
     if waiting.is_empty() {
         return;
     }
     let s = s.clone();
-    let stored_at = std::time::Instant::now();
     tokio::spawn(async move {
         tokio::time::sleep(s.timing.heard).await;
         // Unknown counts as unfetched: a wake too many is a look at the
@@ -2012,7 +2037,9 @@ fn wake_stored(
                     .as_ref()
                     .is_some_and(|gateway| gateway.admitted_since(&recipient, stored_at));
             if !covered {
-                wake_absent(&s, recipient, kind, hint);
+                wake_absent(&s, recipient, kind, hint, cause);
+            } else if let Some((cause, at)) = cause {
+                expect(&s, &recipient, cause, at);
             }
         }
     });
@@ -2040,6 +2067,211 @@ async fn unfetched(
         .bind(accounts)
         .fetch_all(pool)
         .await
+}
+
+/// Whether the phone of `account` still needs a wake for what is pending: one
+/// of those messages waits, or the administrator has not read what an alert
+/// is about. Nothing else that waits counts, such as a receipt, and a member
+/// removed or replaced meanwhile needs none. A reminder is for messages only:
+/// alerts have their own (`status::Watch`).
+async fn needed(
+    s: &Service,
+    account: &str,
+    pending: &crate::push_fcm::Pending,
+    remind: bool,
+) -> Result<bool, sqlx::Error> {
+    let unread = !remind
+        && pending.alert.is_some()
+        && s.v3
+            .as_ref()
+            .and_then(|v3| v3.status.as_ref())
+            .is_some_and(|monitor| monitor.unread());
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM ss_accounts WHERE account=$1 AND mode='active')",
+    )
+    .bind(account)
+    .fetch_one(&s.pool)
+    .await?;
+    if !active || unread {
+        return Ok(active);
+    }
+    for (named, query) in [
+        (&pending.direct, "SELECT EXISTS(SELECT 1 FROM ss_messages WHERE recipient=$1 AND sequence=ANY($2) AND ciphertext IS NOT NULL)"),
+        (&pending.group, "SELECT EXISTS(SELECT 1 FROM gr_inbox WHERE account=$1 AND sequence=ANY($2) AND NOT held)"),
+    ] {
+        if named.is_empty() {
+            continue;
+        }
+        let waits: bool = sqlx::query_scalar(query)
+            .bind(account)
+            .bind(named.iter().copied().collect::<Vec<i64>>())
+            .fetch_one(&s.pool)
+            .await?;
+        if waits {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Notes what the phone of `account` is to be woken for, and starts the task
+/// that sees to it when none runs.
+fn expect(s: &Arc<Service>, account: &str, cause: Cause, at: std::time::Instant) {
+    if let Some(gateway) = s.push.as_ref().filter(|gateway| gateway.relay.is_some()) {
+        if gateway.expect(account, cause, at) {
+            tokio::spawn(keep_waking(s.clone(), account.to_owned()));
+        }
+    }
+}
+
+/// Sees to what is pending for one account (ADR-0067). The wake itself is
+/// sent at once elsewhere (`wake_absent`); a push that was sent is not yet a
+/// message that arrived, and one that failed is not sent at all. So this task
+/// looks again: while the relay has taken no wake for the newest of it, after
+/// about 10, 20, 40 and then every 80 seconds, and when it took one,
+/// `Timing::remind` after the newest message, once. It ends when nothing of
+/// it waits any more, the phone has no registration, or an hour has passed.
+/// Everything is decided from the state of that moment, so no other path has
+/// to tell this task that its work is done.
+async fn keep_waking(s: Arc<Service>, account: String) {
+    use crate::{push_fcm::Admission, push_fcm::Step, push_relay::Outcome};
+    use std::time::Instant;
+    let Some(gateway) = s.push.clone() else {
+        return;
+    };
+    let Some(relay) = &gateway.relay else { return };
+    // Later than a trailing wake, which has the first turn.
+    let first = crate::push_fcm::MIN_INTERVAL + Duration::from_secs(1);
+    let longest = Duration::from_secs(80);
+    // The pause after the next failure, and when the next attempt is due:
+    // `None` while there was no failure since the last wake that was taken.
+    let mut pause = first;
+    let mut due: Option<Instant> = None;
+    let mut looked = None;
+    while let Some(pending) = gateway.pending(&account) {
+        let newest = pending.newest();
+        // Something new does not wait as long as what is old.
+        if looked != newest {
+            looked = newest;
+            pause = first;
+            let soon = newest.map(|at| at + first);
+            due = due.min(soon).or(soon);
+        }
+        let now = Instant::now();
+        let step = pending.step(now, s.timing.remind);
+        let still = match step {
+            Step::End => Ok((false, None)),
+            Step::Rest(rest) => {
+                (pause, due) = (first, None);
+                // Looked at every minute, so that what was fetched makes
+                // room; something new may need a wake sooner.
+                let wait = rest.min(Duration::from_secs(60));
+                if tokio::time::timeout(wait, pending.news.notified())
+                    .await
+                    .is_ok()
+                {
+                    continue;
+                }
+                look(&s, &account, &pending, true).await
+            }
+            Step::Wake | Step::Remind => {
+                if let Some(left) = due.and_then(|due| due.checked_duration_since(now)) {
+                    if !left.is_zero() {
+                        let _ = tokio::time::timeout(left, pending.news.notified()).await;
+                        continue;
+                    }
+                }
+                look(&s, &account, &pending, step == Step::Remind).await
+            }
+        };
+        let handle = match still {
+            Ok((true, Some(handle))) => handle,
+            // Fetched, over, or no phone to wake.
+            Ok(_) => {
+                if gateway.forget(&account, newest) {
+                    return;
+                }
+                continue;
+            }
+            // The database did not answer: still pending.
+            Err(_) => {
+                due = Some(Instant::now() + pause);
+                pause = (pause * 2).min(longest);
+                continue;
+            }
+        };
+        if matches!(step, Step::Rest(_)) {
+            continue;
+        }
+        // Another wake went out a moment ago: how it ended is seen next time.
+        if gateway.admission(&account) != Admission::Admitted {
+            due = Some(Instant::now() + first);
+            continue;
+        }
+        if step == Step::Remind {
+            gateway.count("message", "reminder");
+        }
+        match relay_wake(&s.pool, &gateway, relay, &account, "message", &handle, None).await {
+            Outcome::Limited | Outcome::Failed => {
+                pause = (pause * 2).min(longest);
+                due = Some(Instant::now() + pause);
+            }
+            // The next look finds the handle registered in its place, if any.
+            Outcome::Gone => (pause, due) = (first, Some(Instant::now() + first)),
+            Outcome::Kept | Outcome::Refused => (pause, due) = (first, None),
+        }
+    }
+}
+
+/// Whether `account` still needs the wake (`needed`), and the handle to wake.
+async fn look(
+    s: &Service,
+    account: &str,
+    pending: &crate::push_fcm::Pending,
+    remind: bool,
+) -> Result<(bool, Option<String>), sqlx::Error> {
+    let needed = needed(s, account, pending, remind).await?;
+    let handle = sqlx::query_scalar(
+        "SELECT handle FROM ss_push_handles WHERE account=$1 AND kind='message'",
+    )
+    .bind(account)
+    .fetch_optional(&s.pool)
+    .await?;
+    Ok((needed, handle))
+}
+
+/// One wake through the relay, and what follows from its answer: it is
+/// counted, a message wake the relay took is noted, a dead handle is deleted.
+async fn relay_wake(
+    pool: &PgPool,
+    gateway: &crate::push_fcm::Gateway,
+    relay: &crate::push_relay::Relay,
+    recipient: &str,
+    kind: &str,
+    handle: &str,
+    hint: Option<&str>,
+) -> crate::push_relay::Outcome {
+    use crate::push_relay::Outcome;
+    let sending = std::time::Instant::now();
+    let outcome = relay.wake(handle, hint).await;
+    gateway.count(kind, outcome.name());
+    match outcome {
+        Outcome::Kept | Outcome::Refused if kind == "message" => {
+            gateway.answered(recipient, sending, outcome == Outcome::Kept);
+        }
+        Outcome::Gone => {
+            let _ = sqlx::query(
+                "DELETE FROM ss_push_handles WHERE account=$1 AND kind=$2 AND handle=$3",
+            )
+            .bind(recipient)
+            .bind(kind)
+            .bind(handle)
+            .execute(pool)
+            .await;
+        }
+        _ => {}
+    }
+    outcome
 }
 
 /// Whether anything stored for `account` has not been fetched.
@@ -2070,7 +2302,8 @@ fn wake_recipient(s: &Arc<Service>, recipient: String, kind: crate::push_relay::
     if s.waiters.waits(&recipient) {
         return;
     }
-    wake_absent(s, recipient, kind, None);
+    let cause = (Cause::Alert, std::time::Instant::now());
+    wake_absent(s, recipient, kind, None, Some(cause));
 }
 
 /// A call hint as a member submitted it (ADR-0056 point 1).
@@ -2080,11 +2313,14 @@ type Hint = [u8; crate::push_relay::HINT_LEN];
 /// Failures never affect the sender. A call wake to a phone's `call` handle
 /// that has a wake key carries `hint`, or a filler in its place, while the
 /// relay takes hints (ADR-0056 point 3); nothing else carries either.
+/// `cause` is what a message wake tells of and when that came: `keep_waking` sees to it from
+/// here on. A trailing wake has none of its own.
 fn wake_absent(
     s: &Arc<Service>,
     recipient: String,
     kind: crate::push_relay::WakeKind,
     hint: Option<Hint>,
+    cause: Option<(Cause, std::time::Instant)>,
 ) {
     let Some(gateway) = s.push.clone() else {
         return;
@@ -2092,6 +2328,9 @@ fn wake_absent(
     let Some(column) = kind.column() else {
         return;
     };
+    if let Some((cause, at)) = cause.filter(|_| kind != crate::push_relay::WakeKind::Call) {
+        expect(s, &recipient, cause, at);
+    }
     // Relay call wakes are limited by the relay (five a minute per token),
     // not here: a missed call wake is a missed call. Legacy FCM has no
     // limit of its own, so it always keeps the per-account interval.
@@ -2115,9 +2354,13 @@ fn wake_absent(
                 tokio::time::sleep(wait).await;
                 // The trailing wake stands for whatever was held back
                 // meanwhile, a message or an alert to the administrator:
-                // only a phone that is there and has everything needs none.
-                if gateway.take_trailing(&recipient) && !up_to_date(&s, &recipient).await {
-                    wake_absent(&s, recipient, kind, None);
+                // only a phone that is there and has everything needs none,
+                // or one that was woken for all of it meanwhile.
+                if gateway.take_trailing(&recipient)
+                    && !gateway.announced(&recipient)
+                    && !up_to_date(&s, &recipient).await
+                {
+                    wake_absent(&s, recipient, kind, None, None);
                 }
             });
         }
@@ -2164,9 +2407,19 @@ fn wake_absent(
         .await
         .ok()
         .flatten();
-        let Some((kind, mut handle, wake_key, active)) = handle else {
+        let Some((kind, handle, wake_key, active)) = handle else {
             return;
         };
+        if kind == "message" {
+            // A member removed or replaced has nothing to fetch.
+            if !active {
+                return;
+            }
+            // A call to a phone without a call handle is told as a message.
+            if let Some((cause, at)) = cause.filter(|_| column == "call") {
+                expect(&service, &recipient, cause, at);
+            }
+        }
         let hint = hint.filter(|_| active);
         // Only a `call` handle with a wake key gets a hint, or a filler in
         // the place of a missing one, so that every call wake to that phone
@@ -2182,80 +2435,16 @@ fn wake_absent(
                     .flatten()
             })
             .map(|key| crate::push_relay::seal_hint(&key, hint.as_ref()));
-        let mut outcome = relay.wake(&handle, sealed.as_deref()).await;
-        // Network delays, or other servers using up the shared address
-        // budget, can make the relay hold a message wake back. It stays
-        // pending in one loop per account, tried again after 10, 20, 40 and
-        // then every 80 seconds until the relay takes it or it is no longer
-        // needed: the phone connected, its registration changed, or an hour
-        // has passed.
-        if outcome == crate::push_relay::Outcome::Limited
-            && kind == "message"
-            && gateway.hold_retry(&recipient)
-        {
-            let started = std::time::Instant::now();
-            let mut pause = crate::push_fcm::MIN_INTERVAL;
-            loop {
-                // A pending wake is tried again after a transient failure
-                // too; only an accepted, refused or gone answer ends it.
-                while matches!(
-                    outcome,
-                    crate::push_relay::Outcome::Limited | crate::push_relay::Outcome::Failed
-                ) && started.elapsed() < std::time::Duration::from_secs(3600)
-                {
-                    tokio::time::sleep(pause).await;
-                    pause = (pause * 2).min(std::time::Duration::from_secs(80));
-                    if up_to_date(&service, &recipient).await {
-                        break;
-                    }
-                    // The phone's current registration of this kind: a handle
-                    // replaced meanwhile is the one woken, a removed one ends
-                    // the loop.
-                    let current: Result<Option<String>, _> = sqlx::query_scalar(
-                        "SELECT handle FROM ss_push_handles WHERE account=$1 AND kind=$2",
-                    )
-                    .bind(&recipient)
-                    .bind(&kind)
-                    .fetch_optional(&pool)
-                    .await;
-                    let current = match current {
-                        Ok(Some(current)) => current,
-                        // Unregistered: the wake is no longer wanted.
-                        Ok(None) => break,
-                        // The database did not answer: still pending.
-                        Err(_) => {
-                            outcome = crate::push_relay::Outcome::Failed;
-                            continue;
-                        }
-                    };
-                    handle = current;
-                    // Only message wakes are tried again: none has a hint.
-                    outcome = relay.wake(&handle, None).await;
-                }
-                // A newer wake held back while this one was in flight: the
-                // phone may have fetched before that message came, so one
-                // more wake is owed.
-                if !gateway.finish_retry(&recipient) {
-                    break;
-                }
-                if started.elapsed() >= std::time::Duration::from_secs(3600) {
-                    gateway.drop_retry(&recipient);
-                    break;
-                }
-                outcome = crate::push_relay::Outcome::Limited;
-                pause = crate::push_fcm::MIN_INTERVAL;
-            }
-        }
-        if outcome == crate::push_relay::Outcome::Gone {
-            let _ = sqlx::query(
-                "DELETE FROM ss_push_handles WHERE account=$1 AND kind=$2 AND handle=$3",
-            )
-            .bind(&recipient)
-            .bind(&kind)
-            .bind(&handle)
-            .execute(&pool)
-            .await;
-        }
+        relay_wake(
+            &pool,
+            &gateway,
+            relay,
+            &recipient,
+            &kind,
+            &handle,
+            sealed.as_deref(),
+        )
+        .await;
     });
 }
 

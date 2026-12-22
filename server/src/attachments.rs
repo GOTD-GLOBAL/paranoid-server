@@ -56,7 +56,7 @@ pub(crate) const BODY_LIMIT: usize = (CHUNK + TAG) as usize + 1024;
 /// start would then deadlock with work a running instance does on it. The
 /// checks of `size` and `chunks` of a table made before ADR-0050 are
 /// replaced the same way, only when they differ ([`LIFT`]).
-pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS ss_attachments(id TEXT PRIMARY KEY,sender TEXT NOT NULL REFERENCES ss_accounts(account),recipient TEXT NOT NULL REFERENCES ss_accounts(account),size BIGINT NOT NULL CHECK(size BETWEEN 1 AND 1073741824),chunks INTEGER NOT NULL CHECK(chunks BETWEEN 1 AND 1024),created BIGINT NOT NULL CHECK(created>0),completed BIGINT); CREATE INDEX IF NOT EXISTS ss_attachments_sender ON ss_attachments(sender); CREATE INDEX IF NOT EXISTS ss_attachments_recipient ON ss_attachments(recipient); CREATE TABLE IF NOT EXISTS ss_attachment_chunks(id TEXT NOT NULL REFERENCES ss_attachments(id) ON DELETE CASCADE,chunk INTEGER NOT NULL CHECK(chunk>=0),bytes BYTEA NOT NULL,PRIMARY KEY(id,chunk)); CREATE TABLE IF NOT EXISTS ss_attachment_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account),since BIGINT NOT NULL CHECK(since>0)); CREATE TABLE IF NOT EXISTS ss_album_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account)); CREATE TABLE IF NOT EXISTS ss_large_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account)); DO $$BEGIN IF NOT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='ss_attachments'::regclass AND attname='albums' AND NOT attisdropped) THEN ALTER TABLE ss_attachments ADD COLUMN albums BOOLEAN NOT NULL DEFAULT false; END IF; IF NOT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='ss_attachments'::regclass AND attname='keep' AND NOT attisdropped) THEN ALTER TABLE ss_attachments ADD COLUMN keep BIGINT NOT NULL DEFAULT 2592000 CHECK(keep>0); END IF; IF NOT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='ss_attachments'::regclass AND attname='transient' AND NOT attisdropped) THEN ALTER TABLE ss_attachments ADD COLUMN transient BOOLEAN NOT NULL DEFAULT false; END IF; END$$";
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS ss_attachments(id TEXT PRIMARY KEY,sender TEXT NOT NULL REFERENCES ss_accounts(account),recipient TEXT NOT NULL REFERENCES ss_accounts(account),size BIGINT NOT NULL CHECK(size BETWEEN 1 AND 1073741824),chunks INTEGER NOT NULL CHECK(chunks BETWEEN 1 AND 1024),created BIGINT NOT NULL CHECK(created>0),completed BIGINT); CREATE INDEX IF NOT EXISTS ss_attachments_sender ON ss_attachments(sender); CREATE INDEX IF NOT EXISTS ss_attachments_recipient ON ss_attachments(recipient); CREATE TABLE IF NOT EXISTS ss_attachment_chunks(id TEXT NOT NULL REFERENCES ss_attachments(id) ON DELETE CASCADE,chunk INTEGER NOT NULL CHECK(chunk>=0),bytes BYTEA NOT NULL,PRIMARY KEY(id,chunk)); CREATE TABLE IF NOT EXISTS ss_attachment_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account),since BIGINT NOT NULL CHECK(since>0)); CREATE TABLE IF NOT EXISTS ss_album_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account)); CREATE TABLE IF NOT EXISTS ss_large_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account)); CREATE TABLE IF NOT EXISTS ss_transient_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account)); DO $$BEGIN IF NOT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='ss_attachments'::regclass AND attname='albums' AND NOT attisdropped) THEN ALTER TABLE ss_attachments ADD COLUMN albums BOOLEAN NOT NULL DEFAULT false; END IF; IF NOT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='ss_attachments'::regclass AND attname='keep' AND NOT attisdropped) THEN ALTER TABLE ss_attachments ADD COLUMN keep BIGINT NOT NULL DEFAULT 2592000 CHECK(keep>0); END IF; IF NOT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='ss_attachments'::regclass AND attname='transient' AND NOT attisdropped) THEN ALTER TABLE ss_attachments ADD COLUMN transient BOOLEAN NOT NULL DEFAULT false; END IF; END$$";
 
 /// Replaces the checks of `size` and `chunks` that a table made before
 /// ADR-0050 has (100 MiB, 105 chunks) with those of [`SCHEMA`], each only
@@ -173,6 +173,10 @@ enum Request {
     /// The caller's app reads large objects (ADR-0050): a large object may
     /// be reserved for it.
     LargeCapable {},
+    /// The caller's app takes objects only as `transient` (ADR-0065 point
+    /// 1): every object reserved for it from now on is stored so, whatever
+    /// the sender's phone told.
+    TransientOnly {},
 }
 
 /// A fact told about an object when it is reserved.
@@ -240,7 +244,7 @@ pub(crate) async fn control(
             large,
             fact,
         } => {
-            let transient = fact == Some(Fact::Transient);
+            let told = fact == Some(Fact::Transient);
             if !canonical_id(&id)
                 || !paranoid_key_protocol::hex32(&recipient)
                 || recipient == caller
@@ -260,13 +264,15 @@ pub(crate) async fn control(
                 earlier
             {
                 // An exact retry answers as the first request did; `albums`
-                // is the one stored with the reservation (ADR-0042). A
-                // retry repeats the fact too (ADR-0065): the stored one is
-                // never changed.
+                // is the one stored with the reservation (ADR-0042). The
+                // stored fact is never changed (ADR-0065): a retry may
+                // leave out a fact the reservation has, which the server
+                // may have added (ADR-0068) and whose reason may be gone
+                // since, but never adds one it lacks.
                 if sender != caller
                     || old_recipient != recipient
                     || old_size != size
-                    || old_transient != transient
+                    || told && !old_transient
                 {
                     return Err(Failure(StatusCode::CONFLICT, "idempotency_conflict"));
                 }
@@ -333,8 +339,9 @@ pub(crate) async fn control(
             // Whether the recipient's app reads albums, decided now and kept
             // with the reservation (ADR-0042), in the same statement, and
             // how long it is kept, from the sender's app (ADR-0050), and
-            // the fact the phone told (ADR-0065).
-            let albums: bool = sqlx::query_scalar("INSERT INTO ss_attachments(id,sender,recipient,size,chunks,created,albums,keep,transient) VALUES($1,$2,$3,$4,$5,$6,EXISTS(SELECT 1 FROM ss_album_clients WHERE account=$3),CASE WHEN EXISTS(SELECT 1 FROM ss_large_clients WHERE account=$2) THEN $7 ELSE $8 END,$9) RETURNING albums")
+            // the fact (ADR-0065): also without it for a recipient whose app
+            // takes objects only as `transient` (ADR-0068).
+            let albums: bool = sqlx::query_scalar("INSERT INTO ss_attachments(id,sender,recipient,size,chunks,created,albums,keep,transient) VALUES($1,$2,$3,$4,$5,$6,EXISTS(SELECT 1 FROM ss_album_clients WHERE account=$3),CASE WHEN EXISTS(SELECT 1 FROM ss_large_clients WHERE account=$2) THEN $7 ELSE $8 END,$9 OR EXISTS(SELECT 1 FROM ss_transient_clients WHERE account=$3)) RETURNING albums")
                 .bind(&id)
                 .bind(caller)
                 .bind(&recipient)
@@ -343,7 +350,7 @@ pub(crate) async fn control(
                 .bind(now())
                 .bind(KEEP_SECONDS)
                 .bind(KEEP_LONG_SECONDS)
-                .bind(transient)
+                .bind(told)
                 .fetch_one(&mut *conn)
                 .await?;
             Ok(json!({"id":id,"chunks":chunks(size),"completed":false,"albums":albums}))
@@ -396,6 +403,15 @@ pub(crate) async fn control(
             .execute(&mut *conn)
             .await?;
             Ok(json!({"large_capable":true}))
+        }
+        Request::TransientOnly {} => {
+            sqlx::query(
+                "INSERT INTO ss_transient_clients(account) VALUES($1) ON CONFLICT(account) DO NOTHING",
+            )
+            .bind(caller)
+            .execute(&mut *conn)
+            .await?;
+            Ok(json!({"transient_only":true}))
         }
         Request::Received { id, sender } => {
             remove(conn, caller, &id, true, sender.as_deref()).await
@@ -559,13 +575,23 @@ pub(crate) async fn forget(
                 .execute(&mut *conn)
                 .await?;
         }
+        let transient: bool =
+            sqlx::query_scalar("SELECT to_regclass('public.ss_transient_clients') IS NOT NULL")
+                .fetch_one(&mut *conn)
+                .await?;
+        if transient {
+            sqlx::query("DELETE FROM ss_transient_clients WHERE account=ANY($1)")
+                .bind(accounts)
+                .execute(&mut *conn)
+                .await?;
+        }
     }
     Ok(())
 }
 
 /// Delete expired objects and those of accounts that are no longer active
-/// (a banned member, a replaced phone), and such accounts' album and
-/// large-file flags.
+/// (a banned member, a replaced phone), and such accounts' album,
+/// large-file and transient-only flags.
 /// Runs at start and every hour.
 pub(crate) async fn sweep(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
     let now = now();
@@ -582,6 +608,9 @@ pub(crate) async fn sweep(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
         .execute(pool)
         .await?;
     sqlx::query("DELETE FROM ss_large_clients c WHERE NOT EXISTS(SELECT 1 FROM ss_accounts s WHERE s.account=c.account AND s.mode='active')")
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM ss_transient_clients c WHERE NOT EXISTS(SELECT 1 FROM ss_accounts s WHERE s.account=c.account AND s.mode='active')")
         .execute(pool)
         .await?;
     Ok(deleted.rows_affected())

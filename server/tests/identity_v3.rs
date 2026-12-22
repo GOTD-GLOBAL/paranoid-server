@@ -11183,7 +11183,8 @@ async fn an_object_keeps_the_time_it_was_reserved_with() {
 }
 
 /// ADR-0065: a reservation keeps the fact `transient` the phone told, a
-/// retry must repeat it, and such an object goes as soon as it is received.
+/// retry may leave it out but never add it (ADR-0068), and such an object
+/// goes as soon as it is received.
 #[tokio::test]
 async fn a_transient_object_keeps_its_fact_and_goes_when_received() {
     let s = server().await;
@@ -11233,12 +11234,12 @@ async fn a_transient_object_keeps_its_fact_and_goes_when_received() {
         )
     );
     assert_eq!(stored(id.clone()).await, Some(true));
-    // An exact retry answers the same; one without the fact is another
-    // request, and changes nothing stored.
+    // An exact retry answers the same; one without the fact answers too
+    // (ADR-0068) and changes nothing stored.
     let (status, v) = attachments(&s, &alice, transient(&id)).await;
     assert_eq!((status, &v["chunks"]), (200, &json!(1)), "{v}");
     let (status, v) = reserve(&s, &alice, &id, account(&bob)).await;
-    assert_eq!((status, v), (409, json!({"error":"idempotency_conflict"})));
+    assert_eq!((status, &v["chunks"]), (200, &json!(1)), "{v}");
     assert_eq!(stored(id.clone()).await, Some(true));
     // And the other way round: an ordinary reservation is not made
     // transient by a retry.
@@ -11266,6 +11267,83 @@ async fn a_transient_object_keeps_its_fact_and_goes_when_received() {
     let (status, v) = attachments(&s, &bob, json!({"op":"received","id":id})).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(stored(id).await, None);
+}
+
+/// ADR-0065 point 1: an app that takes objects only as `transient` gets
+/// every object so, whatever the sender's phone told, and a retry without
+/// the fact still answers; the flag goes with the account.
+#[tokio::test]
+async fn a_transient_only_recipient_gets_every_object_transient() {
+    let s = server().await;
+    let alice = member(&s, "alice_tonly").await;
+    let bob = member(&s, "bob_tonly").await;
+    for m in [&alice, &bob] {
+        let (status, v) = attachments(&s, m, json!({"op":"capable"})).await;
+        assert_eq!(status, 200, "{v}");
+    }
+    let stored = |id: String| {
+        let db = s.db.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>("SELECT transient FROM ss_attachments WHERE id=$1")
+                .bind(id)
+                .fetch_optional(&db)
+                .await
+                .unwrap()
+        }
+    };
+    // Reserved before it said so: kept as told, and a retry still answers.
+    let before = uuid::Uuid::new_v4().to_string();
+    let (status, v) = reserve(&s, &alice, &before, account(&bob)).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = attachments(&s, &bob, json!({"op":"transient_only","x":1})).await;
+    assert_eq!(status, 400, "{v}");
+    let (status, v) = attachments(&s, &bob, json!({"op":"transient_only"})).await;
+    assert_eq!((status, v), (200, json!({"transient_only": true})));
+    let (status, v) = reserve(&s, &alice, &before, account(&bob)).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(stored(before).await, Some(false));
+    // From now on: transient without the fact, and a retry with or without
+    // it answers the same.
+    let id = uuid::Uuid::new_v4().to_string();
+    let (status, v) = reserve(&s, &alice, &id, account(&bob)).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(stored(id.clone()).await, Some(true));
+    let (status, v) = reserve(&s, &alice, &id, account(&bob)).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = attachments(
+        &s,
+        &alice,
+        json!({"op":"create","id":id,"recipient":account(&bob),"size":4096,"fact":"transient"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    // Not for anyone else: alice did not say it.
+    let back = uuid::Uuid::new_v4().to_string();
+    let (status, v) = reserve(&s, &bob, &back, account(&alice)).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(stored(back).await, Some(false));
+    // Still answered without the fact once the flag is gone (a replaced
+    // phone swept), and still transient.
+    sqlx::query("DELETE FROM ss_transient_clients")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (status, v) = reserve(&s, &alice, &id, account(&bob)).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(stored(id.clone()).await, Some(true));
+    let (status, v) = attachments(&s, &bob, json!({"op":"transient_only"})).await;
+    assert_eq!(status, 200, "{v}");
+    // Gone with the account.
+    assert!(
+        paranoid_server::account_deletion::delete_by_name(&s.db, "bob_tonly")
+            .await
+            .unwrap()
+    );
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM ss_transient_clients")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
 }
 
 /// ADR-0042: `account-delete` on a database the server with albums has not

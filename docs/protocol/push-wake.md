@@ -186,7 +186,7 @@ carries one. Nothing else varies.
 
 | Kind | APNs | FCM `data` | Huawei Push `data` |
 | --- | --- | --- | --- |
-| `message` | `apns-push-type: alert`, topic = bundle id, expiration 1 hour, `{"aps":{"alert":{"loc-key":"PUSH_NEW_MESSAGE"},"sound":"default","mutable-content":1,"content-available":1},"s":tag}` | `{"t":"wake","s":tag}`, high priority, TTL 60 s | `{"t":"wake","s":tag}` as a string, urgency `HIGH`, TTL 60 s |
+| `message` | `apns-push-type: alert`, topic = bundle id, expiration 7 days, `{"aps":{"alert":{"loc-key":"PUSH_NEW_MESSAGE"},"sound":"default","mutable-content":1,"content-available":1},"s":tag}` | `{"t":"wake","s":tag}`, high priority, TTL 60 s | `{"t":"wake","s":tag}` as a string, urgency `HIGH`, TTL 60 s |
 | `call` | `apns-push-type: voip`, topic = bundle id + `.voip`, expiration 30 s, `{"t":"call","s":tag}` | `{"t":"call","s":tag}`, high priority, TTL 30 s | `{"t":"call","s":tag}` as a string, urgency `HIGH`, TTL 30 s |
 
 `content-available` in a message wake asks iOS to run the app in the

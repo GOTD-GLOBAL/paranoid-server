@@ -141,12 +141,26 @@ pub(crate) enum Outcome {
     Gone,
     /// Over the relay's interval: worth one more try when it ends.
     Limited,
-    /// Accepted by the relay, or refused for this server's address: keep the
-    /// handle, nothing more to do for this wake.
+    /// Accepted by the relay: nothing more to do for this wake.
     Kept,
+    /// Refused for this server's address: keep the handle, and do not try
+    /// this wake again.
+    Refused,
     /// The relay could not be reached or failed for now: worth another try
     /// for a wake that is already pending.
     Failed,
+}
+
+impl Outcome {
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Outcome::Gone => "gone",
+            Outcome::Limited => "limited",
+            Outcome::Kept => "taken",
+            Outcome::Refused => "refused",
+            Outcome::Failed => "failed",
+        }
+    }
 }
 
 pub(crate) fn valid_handle(handle: &str) -> bool {
@@ -200,7 +214,8 @@ impl Relay {
         match result.as_str() {
             Some("gone") => Outcome::Gone,
             Some("limited") => Outcome::Limited,
-            Some("sent" | "refused") => Outcome::Kept,
+            Some("sent") => Outcome::Kept,
+            Some("refused") => Outcome::Refused,
             _ => Outcome::Failed,
         }
     }

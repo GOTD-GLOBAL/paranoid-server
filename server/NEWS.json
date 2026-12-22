@@ -180,5 +180,26 @@
         "Сервер не может переехать на другую машину под своим именем."
       ]
     }
+  },
+  {
+    "release": 39,
+    "new": {
+      "en": [
+        "A failed notification of a new message is sent again.",
+        "One more notification comes when a message is not received in 15 minutes."
+      ],
+      "ru": [
+        "Уведомление о новом сообщении, которое не удалось отправить, отправляется снова.",
+        "Если сообщение не получено за 15 минут, приходит ещё одно уведомление."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "A notification of a new message can be lost when the connection fails for a moment."
+      ],
+      "ru": [
+        "Уведомление о новом сообщении может потеряться, если связь на мгновение прервётся."
+      ]
+    }
   }
 ]

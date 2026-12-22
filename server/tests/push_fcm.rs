@@ -622,7 +622,9 @@ async fn fake_relay_timed(
                                     .unwrap();
                                 let earlier =
                                     s.lock().unwrap().iter().filter(|seen| *seen == h).count();
-                                if raw.ends_with(b"flaky") && earlier < 2 {
+                                if raw.ends_with(b"failing") && earlier == 0 {
+                                    "failed"
+                                } else if raw.ends_with(b"flaky") && earlier < 2 {
                                     if earlier == 0 {
                                         "limited"
                                     } else {
@@ -1444,6 +1446,108 @@ async fn a_long_poll_nobody_reads_does_not_swallow_the_wake() {
     rang_late(sent, 2).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(seen.lock().unwrap().len(), 2, "one knock rang twice");
+}
+
+/// A message wake the relay could not send at all is tried again without
+/// another message; one that was sent is followed by one reminder, and no
+/// more, while the message still waits; a phone that has the message is not
+/// reminded, whatever else that wakes nobody waits for it.
+#[tokio::test]
+async fn a_message_is_not_lost_with_its_wake() {
+    use paranoid_server::self_service::RelayConfig;
+    let db = database().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let relay_url = fake_relay(seen.clone()).await;
+    let relay = RelayConfig::from_option(Some(&relay_url), true).unwrap();
+    let timing = paranoid_server::identity_v3::Timing {
+        remind: Duration::from_secs(25),
+        ..Default::default()
+    };
+    let router = paranoid_server::identity_v3::app_with_timing(
+        db.clone(),
+        None,
+        PushConfig::with_relay(None, relay),
+        Arc::new(common::NoRegistry),
+        timing,
+    )
+    .await
+    .unwrap();
+    let url = common::serve(&db, router).await.0;
+    let http = reqwest::Client::new();
+    let (alice, bob, carol) = (seed(&db).await, seed(&db).await, seed(&db).await);
+    let sa = session(&http, &url, &alice).await;
+    let (sb, sc) = (
+        session(&http, &url, &bob).await,
+        session(&http, &url, &carol).await,
+    );
+    let dave = seed(&db).await;
+    let sd = session(&http, &url, &dave).await;
+    // Every first wake fails.
+    let (failing, fetched) = (handle("failing"), handle("fetched-failing"));
+    let removed = handle("removed-failing");
+    for (who, session, handle) in [
+        (&bob, &sb, &failing),
+        (&carol, &sc, &fetched),
+        (&dave, &sd, &removed),
+    ] {
+        let body = json!({"relay":{"message":handle,"call":""}}).to_string();
+        let r = call(&http, &url, who, session, "POST", "/v2/push", &body).await;
+        assert_eq!(r.status(), 200);
+    }
+    let send = |to: &Identity, wake: &str| {
+        let body = json!({"id":uuid::Uuid::new_v4().to_string(),
+            "recipient":to.credential.account,"ciphertext":"AQID","wake":wake})
+        .to_string();
+        let (http, url, alice, sa) = (&http, &url, &alice, &sa);
+        async move {
+            let r = call(http, url, alice, sa, "POST", "/v2/messages", &body).await;
+            assert_eq!(r.status(), 200);
+        }
+    };
+    send(&bob, "message").await;
+    send(&carol, "message").await;
+    send(&dave, "message").await;
+    // Carol's phone reads her inbox and says so with its next request; a
+    // receipt stored later waits for it.
+    let events = |after: i64| {
+        let (http, url, carol, sc) = (&http, &url, &carol, &sc);
+        async move {
+            let path = format!("/v2/messages?after={after}&limit=20");
+            let page: Value = call(http, url, carol, sc, "GET", &path, "")
+                .await
+                .json()
+                .await
+                .unwrap();
+            page["cursor"].as_i64().unwrap()
+        }
+    };
+    let cursor = events(0).await;
+    assert!(cursor > 0);
+    events(cursor).await;
+    send(&carol, "none").await;
+
+    let count = |handle: &String| seen.lock().unwrap().iter().filter(|h| *h == handle).count();
+    // Dave is removed before his wake is tried again.
+    assert_eq!(relay_seen(&seen, 3).await.len(), 3);
+    sqlx::query("UPDATE ss_accounts SET mode='revoked' WHERE account=$1")
+        .bind(&dave.credential.account)
+        .execute(&db)
+        .await
+        .unwrap();
+    // Failed, then tried again after 11 seconds, then the one reminder.
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert_eq!(count(&failing), 2, "a failed wake was given up");
+    for _ in 0..200 {
+        if count(&failing) >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(count(&failing), 3, "nobody reminded the phone");
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(count(&failing), 3, "reminded more than once");
+    assert_eq!(count(&fetched), 1, "a phone that has the message was woken");
+    assert_eq!(count(&removed), 1, "a removed member was woken");
 }
 
 /// A phone moving from a direct FCM token to relay handles is woken once,
