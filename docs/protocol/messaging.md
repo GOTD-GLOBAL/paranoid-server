@@ -109,24 +109,24 @@ kind with either of them is `unsupported_message`. Code:
 | `reply` | `{id, author, snippet, kind?}`: the message this one answers |
 | `forwarded` | `{from}`: the message was forwarded |
 
-`reply.id` is the canonical UUID of the quoted message and `reply.author` the
-account of its author, which must be the sender or the recipient of this
-message. `snippet` is the start of the quoted text or caption, at most 200
-UTF-8 bytes, cut on a character boundary, without control characters other
-than line breaks and tabs. `kind` is present when the quoted message is an
-attachment (`photo`, `video`, `file`, `voice` or `round`); `snippet` may then
-be empty, otherwise it may not. The quote travels with the reply, so it shows
-even where the quoted message is gone. The sender's core builds it from its
-own history: `send_v2` and `send_attachment_v1` take `reply_to`
-`{id, mine}`, the quoted message's ID and whether this phone's account wrote
-it (an ID names a message only together with its author, since the contact
-may send an ID this phone already used), and a message that is not in the
-conversation is refused with `unknown_reply_target`. The person's own
-attachment is in the history only once its upload has finished; before
-that, `reply_to` also carries `pending` `{snippet, kind}` (its caption and
-kind as the phone knows them) and the core quotes those. They are the
-sender's own words; the receiver shows such a quote as unverified until the
-attachment itself is on the phone, and then from the attachment.
+`reply.id` is the canonical UUID of the quoted message and `reply.author` the account of its
+author, which must be the sender or the recipient of this message. `snippet` is the start of
+the quoted text or caption, at most 200 UTF-8 bytes, cut on a character boundary, without
+control characters other than line breaks and tabs. `kind` is present when the quoted
+message is an attachment (`photo`, `video`, `file`, `voice` or `round`); `snippet` may then
+be empty, otherwise it may not. The quote travels with the reply, so it shows even where the
+quoted message is gone. The sender's core builds it from its own history: `send_v2` and
+`send_attachment_v1` take `reply_to` `{id, mine}`, the quoted message's ID and whether this
+phone's account wrote it (an ID names a message only together with its author, since the
+contact may send an ID this phone already used), and a message that is not in the
+conversation is refused with `unknown_reply_target`. The person's own attachment is in the
+history only once its upload has finished; before that, `reply_to` also carries `pending`
+`{snippet, kind}` (its caption and kind as the phone knows them) and the core quotes those.
+They are the sender's own words; the receiver shows such a quote as unverified until the
+attachment itself is on the phone, and then from the attachment. `send_v2` also takes an
+`id`, a canonical UUID (else `invalid_message_id`) the engine stored before asking: a text
+of this phone's account that has it already, a deleted one included, is refused with
+`duplicate_message`, so a text asked for again after a crash goes once.
 
 `forwarded.from` is the name of the original author as the forwarding phone
 showed it (a nickname), at most 64 bytes without control characters, or
