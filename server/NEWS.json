@@ -315,5 +315,24 @@
         "Когда приложения научатся работать на нескольких устройствах, сообщения с новых у скрытых людей могут теряться."
       ]
     }
+  },
+  {
+    "release": 46,
+    "new": {
+      "en": [
+        "After a long stop the server is soon in step with the nickname registry, however much changed there."
+      ],
+      "ru": [
+        "После долгого простоя сервер быстро догоняет реестр никнеймов, сколько бы в нём ни изменилось."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "After a long stop the server may refuse to connect phones until it has read all changes of the registry."
+      ],
+      "ru": [
+        "После долгого простоя сервер может не подключать телефоны, пока не прочитает все изменения реестра."
+      ]
+    }
   }
 ]

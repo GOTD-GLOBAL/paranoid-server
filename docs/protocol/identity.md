@@ -305,10 +305,10 @@ real 60 seconds.
    a membership (`429 mutation_budget` beyond them). The requests
    themselves are counted where they are sent, for each endpoint apart,
    each attempt of each: a verification is two to each endpoint (step 3), and a login whose request would be beyond
-   8 to 20 of its method (by the host) or the 60th of all the server's
+   8 to 20 of its method by logins (by the host) or 90 (80 on a registrar) of all the server's
    requests in any ten seconds sends none and is answered
-   `429 verification_budget`. The feed (below) waits beyond 30 of a method
-   and 80 in all, so the server stays within the 40 of a method and 100
+   `429 verification_budget`. The feed (below), whose requests of a method are counted apart from the logins', waits beyond 30 of a method, 20 of each of the two that read records (10 on a server that is a registrar too, whose own requests are not counted),
+   and 80 (70) in all, so the server stays within the 40 of a method and 100
    requests a public endpoint gives one address in ten seconds.
 3. The server reads the name record from its network's endpoints (two agreeing) together with
    the program account and its ProgramData, in one finalized request, parses
@@ -367,9 +367,9 @@ login proved for an older generation of that record is refused from then on
 behind. Only then it stores the new cursor and the time of the reading.
 
 Passes begin 60 seconds apart; one that took 60 seconds or longer is
-followed after 5 seconds. Nobody waits for the feed, so each of its requests
+followed after 5 seconds. Nobody waits for the feed, so each of its requests (up to eight transactions, or batches of records, at once)
 to the RPC gets 15 seconds and is made up to three times, one second apart,
-(history and transactions to the network's own endpoint only, never a mirror; the records it reads again from all endpoints, two agreeing; ADR-0045), before the pass fails: the public endpoint refuses some of a server's steady
+(history and transactions to the network's own endpoint only, never a mirror; the records it reads again from all endpoints, two agreeing, up to 98 in one request with the program and its ProgramData, checked as at a login; ADR-0045, ADR-0078), before the pass fails: the public endpoint refuses some of a server's steady
 requests, and a login's budget of 6 seconds is too short for a slow node.
 
 A pass that cannot be completed leaves the cursor where it was and is tried
@@ -390,7 +390,7 @@ connection to Solana.
 A server without a cursor does not walk through the history: it notes the
 newest transaction, reads every member at a slot not older than it, and
 takes it as the cursor. The same happens when the cursor is no longer in
-the history. One transaction that the node cannot show must not hold the cursor for good: once the registry has left three passes in a row incomplete, the next pass reads every member that way in place of a transaction it cannot read, and the cursor moves. A page of the history is read up to 16 MiB and a transaction up to 8 MiB: an entry of the history carries its transaction's memo, and a transaction's answer the inner instructions and the log of whatever other program it called. The position never goes back: a history whose newest
+the history, and when the new transactions that did not fail are more than one and a half times the batches of 98 that hold the server's members (the feed's pace lets three transactions go in the time of two batches; beside a registrar three times the batches, at half that pace) and more than 30, a page of the history that does not reach the cursor counting as one more: the pass then reads neither them nor further back. A pass that reads every member also reads those bound while it ran before the cursor moves; a pass that read transactions leaves them, where it touched their records, to the next one. One transaction that the node cannot show must not hold the cursor for good: a pass that cannot read what it reads first goes the other way at once, from the same look at the history: every member in place of a transaction or a further page of the history, or the transactions, up to 180 of them and pages of the history (a repeated request is not counted), in place of members that cannot be read or that logins keep binding meanwhile; then the cursor moves. A page of the history is read up to 16 MiB and a transaction up to 8 MiB: an entry of the history carries its transaction's memo, and a transaction's answer the inner instructions and the log of whatever other program it called. The position never goes back: a history whose newest
 transaction is older than the one already applied comes from a node that
 lags behind, and the pass is incomplete.
 

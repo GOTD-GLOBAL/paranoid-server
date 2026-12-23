@@ -2718,10 +2718,18 @@ mod tests {
         // What the largest host sends to a public endpoint in ten seconds
         // stays within what the endpoint gives one address: 100 requests,
         // 40 of one method.
-        use crate::identity_v3::{FEED_REQUESTS, LOGIN_REQUESTS, REGISTRY_REQUESTS};
+        use crate::identity_v3::{
+            FEED_RECORDS, FEED_RECORDS_BESIDE_REGISTRAR, FEED_REQUESTS, LOGIN_REQUESTS,
+            REGISTRY_REQUESTS,
+        };
         assert!(huge.verification_burst * REGISTRY_REQUESTS <= LOGIN_REQUESTS);
-        assert!(huge.verification_burst <= FEED_REQUESTS.0 && FEED_REQUESTS.0 <= 40);
-        assert!(LOGIN_REQUESTS <= FEED_REQUESTS.1 && FEED_REQUESTS.1 <= 100);
+        assert!(huge.verification_burst + FEED_RECORDS <= 40 && FEED_REQUESTS.0 <= 40);
+        // A registrar on the same host keeps ten.
+        assert!(huge.verification_burst + FEED_RECORDS_BESIDE_REGISTRAR <= 30);
+        assert!(FEED_REQUESTS.1 < LOGIN_REQUESTS && LOGIN_REQUESTS <= 100);
+        // The logins at their most leave the feed its records.
+        let logins = huge.verification_burst * REGISTRY_REQUESTS;
+        assert!(logins + FEED_RECORDS * REGISTRY_REQUESTS <= FEED_REQUESTS.1);
         assert_eq!(huge.relay_credentials, 15_000);
         assert_eq!(huge.directory_searches, 300_000);
         // The floors: a tiny host still lets everyone log in at once.

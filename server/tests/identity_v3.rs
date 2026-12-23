@@ -99,21 +99,22 @@ impl paranoid_server::registry_feed::RegistryFeed for FakeRegistry {
     }
     fn current<'a>(
         &'a self,
-        name: &'a str,
+        names: &'a [&'a str],
         _: Option<u64>,
-    ) -> paranoid_server::registry_feed::Reading<'a, paranoid_server::registry_feed::Current> {
+    ) -> paranoid_server::registry_feed::Reading<
+        'a,
+        Vec<Result<paranoid_server::registry_feed::Current, RegistryFailure>>,
+    > {
         Box::pin(async move {
-            self.names
-                .lock()
-                .unwrap()
-                .get(name)
-                .map(
-                    |(device, generation)| paranoid_server::registry_feed::Current {
-                        device: *device,
-                        generation: *generation,
-                    },
-                )
-                .ok_or(RegistryFailure::Invalid)
+            let known = self.names.lock().unwrap();
+            let current = |name: &&str| {
+                let (device, generation) = known.get(*name).ok_or(RegistryFailure::Invalid)?;
+                Ok(paranoid_server::registry_feed::Current {
+                    device: *device,
+                    generation: *generation,
+                })
+            };
+            Ok(names.iter().map(current).collect())
         })
     }
 }

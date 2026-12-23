@@ -189,12 +189,33 @@ pub const REGISTRY_REQUESTS: usize = 2;
 /// it gives 100 requests, 40 of one method.
 pub const REGISTRY_INTERVAL: Duration = Duration::from_secs(10);
 /// Requests in `REGISTRY_INTERVAL` beyond which a login sends none, whatever
-/// sent them; of one method it is the host's `Timing::verification_burst`.
-pub const LOGIN_REQUESTS: usize = 60;
+/// sent them; of one method the logins together send no more than the host's
+/// `Timing::verification_burst`. Above the feed's, so that a feed that reads
+/// every member leaves room for logins.
+pub const LOGIN_REQUESTS: usize = 90;
 /// Requests of one method, and requests in all, in `REGISTRY_INTERVAL`
-/// beyond which the feed waits. Above the logins' ceilings, so that logins
-/// cannot hold the feed up for long, and below the endpoint's.
+/// beyond which the feed waits.
 pub const FEED_REQUESTS: (usize, usize) = (30, 80);
+/// The same for each of the two methods that read a record, which logins
+/// send too: the feed's and the logins' are counted apart, and together they
+/// stay within the endpoint's 40.
+pub const FEED_RECORDS: usize = 20;
+/// The feed's share of those two on a server that is a registrar too. The
+/// registrar asks the same endpoint, two `getMultipleAccounts` for a change
+/// of a profile, and its requests are not counted: ten stay free for it.
+pub const FEED_RECORDS_BESIDE_REGISTRAR: usize = 10;
+/// What such a server gives up of its requests in all (`LOGIN_REQUESTS`,
+/// `FEED_REQUESTS`), so that the registrar has twenty of the endpoint's 100.
+pub const REGISTRAR_RESERVE: usize = 10;
+
+/// The feed's ceiling of one method, `records` being that of the two that
+/// read a record.
+pub(crate) fn feed_share(method: &str, records: usize) -> usize {
+    match method {
+        "getMultipleAccounts" | "getGenesisHash" => records,
+        _ => FEED_REQUESTS.0,
+    }
+}
 
 /// Registry calls per minute a closed server grants to logins without admission.
 const RETURNING_PER_MINUTE: u32 = 2;
@@ -1639,6 +1660,8 @@ pub struct SolanaRegistry {
     /// Whether this reader waits for its turn (the feed) or gives up
     /// (`RegistryFailure::Busy`, a login).
     waits: bool,
+    /// The feed's share of the methods that read a record.
+    records: usize,
     /// The profile program `profile_record` reads: the one the network pins
     /// (`network::profile`), or none.
     profile: Option<&'static paranoid_key_protocol::network::ProfileProgram>,
@@ -1646,6 +1669,9 @@ pub struct SolanaRegistry {
 
 const PROGRAMDATA_HEADER: usize = 45;
 const RESPONSE_CAP: usize = 65_536;
+/// One name record in an answer: its 160 bytes in base64 and the JSON around
+/// them, about 450 bytes.
+const RECORD_CAP: usize = 1024;
 
 /// The pins of one deployed program binary.
 #[derive(Clone, Copy)]
@@ -1765,6 +1791,7 @@ impl SolanaRegistry {
             dispatches: None,
             ceiling: FEED_REQUESTS,
             waits: true,
+            records: FEED_RECORDS,
             profile: paranoid_key_protocol::network::profile(net),
         };
         Ok(Self {
@@ -1782,6 +1809,7 @@ impl SolanaRegistry {
             dispatches: None,
             ceiling: (usize::MAX, usize::MAX),
             waits: false,
+            records: FEED_RECORDS,
             profile: paranoid_key_protocol::network::profile(net),
         })
     }
@@ -1859,8 +1887,9 @@ impl SolanaRegistry {
     /// Keeps what this server sends to each endpoint within what a public
     /// endpoint gives one address in `REGISTRY_INTERVAL`. Every request is
     /// counted when it is sent, a repeated one again. A login sends none
-    /// beyond `burst` of its method or `LOGIN_REQUESTS` in all and fails
-    /// with `Busy`; the feed waits beyond `FEED_REQUESTS`.
+    /// beyond `burst` of its method by logins or `LOGIN_REQUESTS` in all and
+    /// fails with `Busy`; the feed waits beyond `FEED_RECORDS` and
+    /// `FEED_REQUESTS`.
     pub fn paced(mut self, burst: usize) -> Self {
         let dispatches: Vec<_> = self
             .urls
@@ -1879,16 +1908,36 @@ impl SolanaRegistry {
         self
     }
 
+    /// Leaves room for the registrar when this server is one: both readers
+    /// send less in all, and the feed, for which nobody waits, reads records
+    /// at half its pace. After `paced`, which sets the ceilings.
+    pub fn beside_registrar(mut self, registrar: bool) -> Self {
+        if registrar {
+            self.ceiling.1 = LOGIN_REQUESTS - REGISTRAR_RESERVE;
+            if let Some(feeder) = self.feeder.as_mut() {
+                feeder.ceiling.1 = FEED_REQUESTS.1 - REGISTRAR_RESERVE;
+                feeder.records = FEED_RECORDS_BESIDE_REGISTRAR;
+            }
+        }
+        self
+    }
+
     /// Waits for, or is refused, the place of one request among those sent.
     async fn dispatch(&self, endpoint: usize, method: &str) -> Result<(), RegistryFailure> {
         let Some(dispatches) = self.dispatches.as_ref().and_then(|all| all.get(endpoint)) else {
             return Ok(());
         };
+        // Logins and the feed each have their own share of a method.
+        let (share, of_method) = match self.waits {
+            true => ("feed", feed_share(method, self.records)),
+            false => ("login", self.ceiling.0),
+        };
+        let counted = format!("{share} {method}");
         loop {
             let refused = dispatches
                 .lock()
                 .map_err(|_| RegistryFailure::Unavailable)?
-                .take(method, self.ceiling.0, self.ceiling.1, Instant::now());
+                .take(&counted, of_method, self.ceiling.1, Instant::now());
             match refused {
                 Ok(()) => return Ok(()),
                 Err(_) if !self.waits => return Err(RegistryFailure::Busy),
@@ -2049,9 +2098,9 @@ impl SolanaRegistry {
     /// bank), or as one public endpoint and the service show them
     /// (`with_service`). One endpoint's word alone is not taken where there
     /// are more, and what is taken is always a public endpoint's answer.
-    async fn accounts<const N: usize>(
+    async fn accounts(
         &self,
-        keys: [&str; N],
+        keys: &[&str],
         cap: usize,
         min_slot: Option<u64>,
     ) -> Result<Vec<Value>, RegistryFailure> {
@@ -2072,13 +2121,13 @@ impl SolanaRegistry {
             let reading = self
                 .ask_all(
                     "getMultipleAccounts",
-                    json!([keys.as_slice(), config.clone()]),
+                    json!([keys, config.clone()]),
                     cap,
                     Some(&kept),
                     |endpoint, result| {
                         let values = result["value"]
                             .as_array()
-                            .filter(|values| values.len() == N)?;
+                            .filter(|values| values.len() == keys.len())?;
                         // An answer from a bank older than asked for proves nothing.
                         if min_slot.is_some_and(|min| {
                             result["context"]["slot"]
@@ -2106,7 +2155,7 @@ impl SolanaRegistry {
                         // Put in the service's shape only when there is a
                         // service to compare it with.
                         let shaped = (self.voice < self.urls.len())
-                            .then(|| crate::registry_service::as_answered(&keys, values, &programs))
+                            .then(|| crate::registry_service::as_answered(keys, values, &programs))
                             .flatten();
                         if shaped
                             .as_ref()
@@ -2155,12 +2204,33 @@ impl SolanaRegistry {
         name: &str,
         min_slot: Option<u64>,
     ) -> Result<NameRecord, RegistryFailure> {
+        let mut records = self.records_at(&[name], min_slot).await?;
+        records.pop().unwrap_or(Err(RegistryFailure::Unavailable))
+    }
+
+    /// The records of `names` in their order, all read in one request from
+    /// one bank with the program and its ProgramData, which are checked once
+    /// for all of them, as is the genesis (ADR-0078). What is `Invalid` for
+    /// one name is in its place; anything else fails the reading.
+    async fn records_at(
+        &self,
+        names: &[&str],
+        min_slot: Option<u64>,
+    ) -> Result<Vec<Result<NameRecord, RegistryFailure>>, RegistryFailure> {
         use base64::{engine::general_purpose::STANDARD, Engine};
         use RegistryFailure::{Invalid, Unavailable};
         let v2 = self.net.v2.as_ref().ok_or(Unavailable)?;
         let decode = paranoid_key_protocol::identity_v3::base58_decode32;
         let program = decode(v2.program).map_err(|_| Unavailable)?;
-        let (address, _) = name_address(&program, name).map_err(|_| Invalid)?;
+        let addresses = names
+            .iter()
+            .map(|name| match name_address(&program, name) {
+                Ok((address, _)) => Ok(base58_encode(&address)),
+                Err(_) => Err(Invalid),
+            })
+            .collect::<Result<Vec<String>, RegistryFailure>>()?;
+        let mut keys: Vec<&str> = addresses.iter().map(String::as_str).collect();
+        keys.extend([v2.program, v2.programdata]);
         let data = |account: &Value, expected_owner: &str| -> Result<Vec<u8>, RegistryFailure> {
             if account["owner"] != expected_owner || account["data"][1] != "base64" {
                 return Err(Invalid);
@@ -2170,19 +2240,27 @@ impl SolanaRegistry {
         };
         let snapshot = self
             .accounts(
-                [&base58_encode(&address), v2.program, v2.programdata],
-                programdata_cap(v2.sbf_size + V2_ZERO_TAIL),
+                &keys,
+                programdata_cap(v2.sbf_size + V2_ZERO_TAIL) + names.len() * RECORD_CAP,
                 min_slot,
             )
             .await?;
-        let (account, code, meta) = (&snapshot[0], &snapshot[1], &snapshot[2]);
-        if account.is_null() || account["executable"] != false {
-            return Err(Invalid);
+        let (accounts, deployed) = snapshot.split_at(names.len());
+        let records: Vec<Result<NameRecord, RegistryFailure>> = names
+            .iter()
+            .zip(accounts)
+            .map(|(name, account)| {
+                if account.is_null() || account["executable"] != false {
+                    return Err(Invalid);
+                }
+                NameRecord::parse(&program, name, &data(account, v2.program)?).map_err(|_| Invalid)
+            })
+            .collect();
+        // Without a record there is nothing the program has to answer for.
+        if records.iter().any(Result::is_ok) {
+            self.deployment_of(&deployed[0], &deployed[1]).await?;
         }
-        let record =
-            NameRecord::parse(&program, name, &data(account, v2.program)?).map_err(|_| Invalid)?;
-        self.deployment_of(code, meta).await?;
-        Ok(record)
+        Ok(records)
     }
 
     /// The finalized profile of `name` (ADR-0034): the name record, its
@@ -2211,7 +2289,7 @@ impl SolanaRegistry {
         };
         let snapshot = self
             .accounts(
-                [
+                &[
                     &base58_encode(&record),
                     &base58_encode(&address),
                     pins.program,
@@ -2339,7 +2417,7 @@ impl SolanaRegistry {
         let v2 = self.net.v2.as_ref().ok_or(RegistryFailure::Unavailable)?;
         let snapshot = self
             .accounts(
-                [v2.program, v2.programdata],
+                &[v2.program, v2.programdata],
                 programdata_cap(v2.sbf_size + V2_ZERO_TAIL),
                 None,
             )
@@ -2435,6 +2513,9 @@ const HISTORY_CAP: usize = 16 * 1024 * 1024;
 const TRANSACTION_CAP: usize = 8 * 1024 * 1024;
 
 impl crate::registry_feed::RegistryFeed for SolanaRegistry {
+    fn records(&self) -> usize {
+        self.records
+    }
     fn page<'a>(
         &'a self,
         before: Option<&'a str>,
@@ -2507,15 +2588,23 @@ impl crate::registry_feed::RegistryFeed for SolanaRegistry {
 
     fn current<'a>(
         &'a self,
-        name: &'a str,
+        names: &'a [&'a str],
         min_slot: Option<u64>,
-    ) -> crate::registry_feed::Reading<'a, crate::registry_feed::Current> {
+    ) -> crate::registry_feed::Reading<
+        'a,
+        Vec<Result<crate::registry_feed::Current, RegistryFailure>>,
+    > {
         Box::pin(async move {
-            let record = self.record_at(name, min_slot).await?;
-            Ok(crate::registry_feed::Current {
-                device: record.device,
-                generation: record.generation,
-            })
+            let records = self.records_at(names, min_slot).await?;
+            Ok(records
+                .into_iter()
+                .map(|record| {
+                    record.map(|record| crate::registry_feed::Current {
+                        device: record.device,
+                        generation: record.generation,
+                    })
+                })
+                .collect())
         })
     }
 }
@@ -2621,6 +2710,40 @@ mod tests {
         let mut m = meta.clone();
         m[4..12].copy_from_slice(&7u64.to_le_bytes());
         assert!(check_artifact(pins(), &code, true, &m, false, &sha));
+    }
+
+    /// A login whose public endpoints are all refused by pacing does not
+    /// wait for the service, whose word alone could prove nothing.
+    #[tokio::test]
+    async fn a_login_does_not_wait_for_the_service_alone() {
+        use super::{RegistryFailure, SolanaRegistry};
+        const METHOD: &str = "getMultipleAccounts";
+        // Takes connections and never answers.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let net = &paranoid_key_protocol::network::DEVNET;
+        let mut registry = SolanaRegistry::new_loopback_fixture(net, "http://127.0.0.1:9/")
+            .unwrap()
+            .with_mirrors(&["http://127.0.0.1:10/"])
+            .unwrap();
+        let service = format!("http://{}/", silent.local_addr().unwrap());
+        registry.urls.push(service);
+        registry.clients.push(registry.http.clone());
+        let registry = registry.paced(1).beside_registrar(true);
+        assert_eq!(registry.feeder.as_ref().unwrap().records, 10);
+        assert_eq!(registry.feeder.as_ref().unwrap().ceiling.1, 70);
+        assert_eq!(registry.ceiling, (1, 80));
+        // What the feed sends does not spend the logins' share.
+        let feeder = registry.feeder.as_ref().unwrap();
+        for public in 0..2 {
+            assert_eq!(feeder.dispatch(public, METHOD).await, Ok(()));
+            assert_eq!(registry.dispatch(public, METHOD).await, Ok(()));
+        }
+        let started = std::time::Instant::now();
+        let refused = registry.record("alice").await.map(|r| r.generation);
+        assert_eq!(refused, Err(RegistryFailure::Busy));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // It could have been asked: its own pacing had room.
+        assert_eq!(registry.dispatch(2, METHOD).await, Ok(()));
     }
 
     #[tokio::test]

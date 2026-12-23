@@ -383,6 +383,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             services,
         ),
     };
+    // Optional registrar of the registry v2 program (ADR-0026): approves and
+    // pays for nickname registrations of any app, whatever server it uses.
+    let registrar_key =
+        env::var_os("PARANOID_REGISTRAR_KEYPAIR_FILE").map(std::path::PathBuf::from);
     let registry: std::sync::Arc<dyn paranoid_server::identity_v3::RegistryVerifier> =
         match env::var_os("PARANOID_REGISTRY_FIXTURE") {
             // Loopback test profile only; never the phone-facing mode.
@@ -396,7 +400,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let registry = paranoid_server::identity_v3::SolanaRegistry::new(network, &rpc)?
                     .with_mirrors(mirrors)?
                     .with_service(services)?
-                    .paced(timing.verification_burst);
+                    .paced(timing.verification_burst)
+                    .beside_registrar(registrar_key.is_some());
                 // The loopback test mode proves logins but does not follow the
                 // registry: it must work without reaching a cluster.
                 std::sync::Arc::new(if local {
@@ -456,10 +461,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         trial,
     )
     .await?;
-    // Optional registrar of the registry v2 program (ADR-0026): approves and
-    // pays for nickname registrations of any app, whatever server it uses.
-    let registrar_key =
-        env::var_os("PARANOID_REGISTRAR_KEYPAIR_FILE").map(std::path::PathBuf::from);
     // The registrar's limits are read only for a server that is one: an
     // unused setting must not keep a messaging server from starting.
     let limit = |name: &str| {

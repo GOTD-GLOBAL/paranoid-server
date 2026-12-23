@@ -304,7 +304,7 @@ async fn the_reader_accepts_the_devnet_deployment_and_a_real_record() {
 #[tokio::test]
 #[ignore = "public Devnet network access"]
 async fn the_feed_reads_the_devnet_programs_history() {
-    use paranoid_server::identity_v3::{RegistryVerifier, SolanaRegistry};
+    use paranoid_server::identity_v3::{RegistryFailure, RegistryVerifier, SolanaRegistry};
     let url = std::env::var("PARANOID_REGISTRY_RPC").unwrap_or(DEVNET.rpc.into());
     let registry = SolanaRegistry::new(&DEVNET, &url).unwrap();
     let feed = registry.feed().expect("a followed registry");
@@ -329,11 +329,11 @@ async fn the_feed_reads_the_devnet_programs_history() {
         }
     }
     let entry = found.expect("the registration of live_f887cb69b1");
-    let current = feed
-        .current("live_f887cb69b1", Some(entry.slot))
-        .await
-        .unwrap();
-    assert_eq!(current.generation, 1);
+    // With a name nobody has, in one request.
+    let names = ["live_f887cb69b1", "nobody_has_this_name"];
+    let current = feed.current(&names, Some(entry.slot)).await.unwrap();
+    assert_eq!(current[0].as_ref().map(|c| c.generation), Ok(1));
+    assert_eq!(current[1], Err(RegistryFailure::Invalid));
     // Paging: what is older than the newest entry does not contain it.
     let older = feed.page(Some(&page[0].signature)).await.unwrap();
     assert!(older.iter().all(|e| e.signature != page[0].signature));

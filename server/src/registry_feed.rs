@@ -24,18 +24,24 @@
 //! re-read at a slot not older than it, and only then it becomes the cursor,
 //! so a change made meanwhile lies after the cursor and is seen next time.
 //!
-//! One transaction that the node cannot show must not hold the cursor for
-//! good. Reading every member answers for any transaction, so once the
-//! registry has left `PATIENCE` passes in a row incomplete, the next pass
-//! does that in place of a transaction it cannot read, as a rebuild does,
-//! and the cursor moves as after any complete pass. It costs what a rebuild
-//! costs, which is why it is the last resort and not the usual way.
-use crate::identity_v3::RegistryFailure;
+//! Records are read `BATCH` at a time (ADR-0078), so reading every member
+//! costs a request for each batch, and it answers for any number of
+//! transactions. When reading the new ones one by one would take longer
+//! than that, and more requests than a `FEW`, the pass reads every member
+//! instead, as a rebuild does, and the cursor moves as after any complete
+//! pass: a server that was down for long is current again within a pass.
+//!
+//! What cannot be read must not hold the cursor for good while something
+//! else answers for it. A pass whose way fails goes the other at once, from
+//! the same look at the history: every member in place of a transaction or a page of
+//! the history, or up to `LONG` transactions in place of the members.
+use crate::identity_v3::{RegistryFailure, FEED_RECORDS, FEED_REQUESTS};
 use sqlx::{PgConnection, PgPool};
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 /// Seconds between passes.
@@ -48,15 +54,25 @@ const RETRY: Duration = Duration::from_secs(15);
 pub(crate) const STALE: i64 = 120;
 /// Transactions one page of the program's history holds at most.
 pub const PAGE: usize = 1000;
-/// Pages one pass reads at most; more means the history cannot be trusted to
-/// end, and the pass fails.
-const PAGES: usize = 500;
-/// Members re-read in one batch when every member is read.
-const MEMBERS: i64 = 500;
-/// After this many passes in a row that the registry left incomplete, the
-/// next one steps over a transaction it cannot read by reading every member.
-const PATIENCE: u32 = 3;
-
+/// Records read in one request: with the program and its ProgramData they
+/// make the 100 accounts an endpoint answers at once.
+pub const BATCH: usize = 98;
+/// Requests a pass spends on the new transactions before it considers
+/// reading every member instead: ten seconds of them at the feed's pace.
+/// Transactions need one endpoint and members two that agree, so the usual
+/// few are read one by one however small the server is.
+pub const FEW: usize = 30;
+/// Transactions, and pages of them, that a pass reads when the members could
+/// not be read: a minute of them, longer where requests have to be repeated.
+pub const LONG: usize = 180;
+/// Transactions, or batches of records, read at once. One after another, a
+/// slow answer would set the pace instead of the ceilings by which the two
+/// ways are weighed (`FEED_REQUESTS`, `FEED_RECORDS`): with eight, answers
+/// may take some three seconds.
+pub const ABREAST: usize = 8;
+/// How often a pass that reads every member goes back for those that logins
+/// have bound meanwhile, before it leaves them to the next pass.
+const LATE: usize = 8;
 pub type Reading<'a, T> = Pin<Box<dyn Future<Output = Result<T, RegistryFailure>> + Send + 'a>>;
 
 /// One finalized transaction of the registry program.
@@ -84,8 +100,19 @@ pub trait RegistryFeed: Send + Sync + 'static {
     fn page<'a>(&'a self, before: Option<&'a str>) -> Reading<'a, Vec<Entry>>;
     /// The addresses of all accounts of a transaction.
     fn accounts<'a>(&'a self, signature: &'a str) -> Reading<'a, Vec<String>>;
-    /// The record of `name`, read at a slot not older than `min_slot`.
-    fn current<'a>(&'a self, name: &'a str, min_slot: Option<u64>) -> Reading<'a, Current>;
+    /// The records of `names`, at most `BATCH`, in their order, all of one
+    /// bank not older than `min_slot`. A name without a well-formed record
+    /// has its failure in its place.
+    fn current<'a>(
+        &'a self,
+        names: &'a [&'a str],
+        min_slot: Option<u64>,
+    ) -> Reading<'a, Vec<Result<Current, RegistryFailure>>>;
+    /// Batches of records this feed may ask an endpoint for in the time of
+    /// `FEED_REQUESTS.0` transactions.
+    fn records(&self) -> usize {
+        FEED_RECORDS
+    }
     /// Unix time, by which the age of the last complete pass is judged.
     fn now(&self) -> i64 {
         now()
@@ -115,7 +142,8 @@ impl From<sqlx::Error> for Incomplete {
 /// What a complete pass did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Pass {
-    /// Transactions of the program read since the cursor.
+    /// Transactions of the program seen since the cursor. When there were
+    /// too many (`many`), the pass may not have looked for all of them.
     pub transactions: usize,
     /// Members whose records were read again.
     pub reread: usize,
@@ -123,7 +151,11 @@ pub struct Pass {
     pub revoked: Vec<String>,
     /// The cursor was not found and was rebuilt from all members.
     pub rebuilt: bool,
-    /// A transaction could not be read: every member was read in its place.
+    /// Reading the new transactions would have cost more than reading every
+    /// member, which was done instead.
+    pub many: bool,
+    /// A transaction, or the history down to the cursor, could not be read:
+    /// every member was read in its place.
     pub unread: bool,
 }
 
@@ -141,7 +173,7 @@ impl Freshness {
     }
 }
 
-type MemberRow = (String, String, String, i64, String, i64);
+type MemberRow = (String, String, String, i64, String, i64, bool);
 
 /// A member whose record must be compared with its binding.
 struct Member {
@@ -152,11 +184,13 @@ struct Member {
     account: String,
     /// The newest generation of the record the feed has seen.
     record_floor: i64,
+    /// Whether that account is revoked already.
+    revoked: bool,
 }
 
 impl From<MemberRow> for Member {
     fn from(
-        (membership, name, owner, record_generation, account, record_floor): MemberRow,
+        (membership, name, owner, record_generation, account, record_floor, revoked): MemberRow,
     ) -> Self {
         Self {
             membership,
@@ -165,6 +199,7 @@ impl From<MemberRow> for Member {
             record_generation,
             account,
             record_floor,
+            revoked,
         }
     }
 }
@@ -174,27 +209,28 @@ impl From<MemberRow> for Member {
 /// the meantime has already done this. A record that names the same device
 /// key at a higher generation revokes nothing: its master key was replaced
 /// (`FinishMaster`), or the words named this device again, and either way
-/// the registry says that this is the nickname's device now. Returns the
-/// accounts it revoked, those of linked devices too.
+/// the registry says that this is the nickname's device now. `told` hears
+/// the accounts it revoked, those of linked devices too.
 async fn compare(
     pool: &PgPool,
-    feed: &dyn RegistryFeed,
     member: &Member,
-    min_slot: Option<u64>,
+    current: &Current,
     told: &(dyn Fn(&str) + Sync),
-) -> Result<Vec<String>, Incomplete> {
-    let current = feed.current(&member.name, min_slot).await?;
+) -> Result<(), Incomplete> {
     // The record only moves forward. A reading below the generation this
     // binding was proved for, or below one already seen for this record
     // (the same device at a higher generation revokes nothing, so the two
     // can differ), is of a node that lags behind: it is no ground to retire
     // a device for good, and no ground to count the pass as a fresh look.
-    if (current.generation as i64) < member.record_generation.max(member.record_floor) {
+    let seen = member.record_generation.max(member.record_floor);
+    if (current.generation as i64) < seen {
         return Err(Incomplete::Registry(RegistryFailure::Unavailable));
     }
     let device = paranoid_key_protocol::identity_v3::base58_encode(&current.device);
-    if device == member.owner && current.generation as i64 == member.record_generation {
-        return Ok(Vec::new());
+    // Nothing new, or what an earlier pass has applied: a nickname that
+    // moved keeps its old binding until the new phone logs in.
+    if current.generation as i64 == seen && (device == member.owner || member.revoked) {
+        return Ok(());
     }
     let mut tx = pool.begin().await?;
     sqlx::query("SET LOCAL synchronous_commit=on")
@@ -210,7 +246,7 @@ async fn compare(
     .fetch_optional(&mut *tx)
     .await?;
     let Some((owner, generation, account, floor)) = still else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     if (owner, generation, account)
         != (
@@ -219,7 +255,7 @@ async fn compare(
             member.account.clone(),
         )
     {
-        return Ok(Vec::new());
+        return Ok(());
     }
     // The newest generation ever seen of this record may be above the one
     // the binding was proved for: the same device at a higher generation
@@ -250,7 +286,16 @@ async fn compare(
     for account in &revoked {
         told(account);
     }
-    Ok(revoked)
+    Ok(())
+}
+
+/// A transaction that holds the lock under which logins bind.
+async fn locked(pool: &PgPool) -> Result<Locked, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT id FROM ss_meta WHERE id=1 FOR UPDATE")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
 }
 
 /// Ends a transport account: it authenticates nothing and receives nothing
@@ -304,27 +349,256 @@ pub async fn pass_with(
     feed: &dyn RegistryFeed,
     revoked: &(dyn Fn(&str) + Sync),
 ) -> Result<Pass, Incomplete> {
-    pass_as(pool, feed, revoked, false).await
+    let (done, _) = pass_as(pool, feed, revoked).await?;
+    Ok(done)
 }
 
-/// `pass_with` for a feed that has waited long enough: a transaction that
-/// cannot be read does not end the pass. Every member is read instead, at a
-/// slot not older than the newest transaction, which answers for whatever
-/// that transaction changed.
-pub async fn pass_through(
-    pool: &PgPool,
-    feed: &dyn RegistryFeed,
-    revoked: &(dyn Fn(&str) + Sync),
-) -> Result<Pass, Incomplete> {
-    pass_as(pool, feed, revoked, true).await
+/// The program's transactions from the newest back to the cursor, as far as a
+/// pass has walked.
+#[derive(Default)]
+struct History {
+    newest: Option<Entry>,
+    /// The signatures of the successful ones, newest first: a failed
+    /// transaction changed nothing and is not read.
+    newer: Vec<String>,
+    /// All transactions seen, and the oldest of them.
+    seen: usize,
+    oldest: Option<String>,
+    pages: usize,
+    /// The cursor was reached.
+    found: bool,
+    /// There is nothing further back to look for.
+    ended: bool,
 }
 
+impl History {
+    /// The requests that reading these transactions takes. A page without
+    /// the cursor counts as one of them.
+    fn cost(&self) -> usize {
+        self.newer.len() + self.pages - usize::from(self.found)
+    }
+
+    /// Walks on until the cursor, the end, or a cost above `bearable`:
+    /// then it does not matter whether the cursor is further back or lost.
+    /// Without a cursor there is nothing to walk back to: the newest
+    /// transaction is enough, and a server that starts on a registry with a
+    /// long history does not page through it.
+    async fn walk(
+        &mut self,
+        feed: &dyn RegistryFeed,
+        cursor: Option<&str>,
+        bearable: usize,
+    ) -> Result<(), RegistryFailure> {
+        while !self.found && !self.ended && self.cost() <= bearable {
+            let page = feed.page(self.oldest.as_deref()).await?;
+            self.pages += 1;
+            self.ended = page.len() < PAGE || cursor.is_none();
+            for entry in page {
+                if cursor == Some(entry.signature.as_str()) {
+                    self.found = true;
+                    break;
+                }
+                self.seen += 1;
+                self.oldest = Some(entry.signature.clone());
+                if !entry.failed {
+                    self.newer.push(entry.signature.clone());
+                }
+                self.newest.get_or_insert(entry);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The two ways of a pass to apply what the new transactions changed. Each
+/// ends with the lock that logins hold, under which the cursor may move.
+struct Reader<'a> {
+    pool: &'a PgPool,
+    feed: &'a dyn RegistryFeed,
+    min_slot: Option<u64>,
+    told: &'a (dyn Fn(&str) + Sync),
+}
+
+type Locked = sqlx::Transaction<'static, sqlx::Postgres>;
+
+impl Reader<'_> {
+    /// The accounts that `transactions` name.
+    async fn named(&self, transactions: &[String]) -> Result<Vec<String>, RegistryFailure> {
+        let mut named = HashSet::new();
+        // Those next to the cursor first: one that cannot be read is met
+        // where the last pass met it, not after all that came since.
+        for window in transactions.rchunks(ABREAST) {
+            let mut readings =
+                Abreast::of(window.iter().map(|signature| self.feed.accounts(signature)));
+            while let Some((_, accounts)) = readings.next().await {
+                named.extend(accounts?);
+            }
+        }
+        Ok(named.into_iter().collect())
+    }
+
+    /// Reads the members whose records are at `addresses`. A binding of one
+    /// of them made after `bound` was not in what was read: the cursor stays,
+    /// and the next pass takes that binding in.
+    async fn touched(
+        &self,
+        addresses: &[String],
+        bound: i64,
+        done: &mut Pass,
+    ) -> Result<Locked, Incomplete> {
+        let rows: Vec<MemberRow> = sqlx::query_as(
+            "SELECT membership,name,owner,record_generation,account,record_floor,mode='revoked' FROM id_memberships JOIN ss_accounts USING(account) WHERE identity = ANY($1)",
+        )
+        .bind(addresses)
+        .fetch_all(self.pool)
+        .await?;
+        let touched: Vec<Member> = rows.into_iter().map(Member::from).collect();
+        self.reread(&touched, done).await?;
+        let mut tx = locked(self.pool).await?;
+        let raced: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM id_memberships WHERE bound_seq > $1 AND identity = ANY($2))",
+        )
+        .bind(bound)
+        .bind(addresses)
+        .fetch_one(&mut *tx)
+        .await?;
+        if raced {
+            return Err(Incomplete::Raced);
+        }
+        Ok(tx)
+    }
+
+    /// Reads every member, then those bound meanwhile, for the first time or
+    /// again, until a round finds none.
+    async fn members(&self, done: &mut Pass) -> Result<Locked, Incomplete> {
+        let mut after = -1i64;
+        for round in 0.. {
+            // Seen under the lock, so a binding made from here on has a
+            // higher number, and the next round reads it.
+            let mut tx = locked(self.pool).await?;
+            let upto: i64 =
+                sqlx::query_scalar("SELECT COALESCE(max(bound_seq),-1) FROM id_memberships")
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if upto <= after {
+                return Ok(tx);
+            }
+            drop(tx);
+            if round > LATE {
+                break;
+            }
+            let mut last = String::new();
+            loop {
+                let rows: Vec<MemberRow> = sqlx::query_as(
+                    "SELECT membership,name,owner,record_generation,account,record_floor,mode='revoked' FROM id_memberships JOIN ss_accounts USING(account) WHERE bound_seq > $1 AND bound_seq <= $2 AND membership > $3 ORDER BY membership LIMIT $4",
+                )
+                .bind(after)
+                .bind(upto)
+                .bind(&last)
+                .bind((BATCH * ABREAST) as i64)
+                .fetch_all(self.pool)
+                .await?;
+                let window: Vec<Member> = rows.into_iter().map(Member::from).collect();
+                let Some(member) = window.last() else { break };
+                last = member.membership.clone();
+                self.reread(&window, done).await?;
+            }
+            after = upto;
+        }
+        Err(Incomplete::Raced)
+    }
+
+    /// Reads the records of `members` again, `ABREAST` batches at a time, and
+    /// compares each with its binding as soon as its batch is there: a device
+    /// to revoke does not wait for the slowest answer. A record that proves
+    /// nothing fails the pass, after the others read with it have been applied.
+    async fn reread(&self, members: &[Member], done: &mut Pass) -> Result<(), Incomplete> {
+        for window in members.chunks(BATCH * ABREAST) {
+            let batches: Vec<&[Member]> = window.chunks(BATCH).collect();
+            let names: Vec<Vec<&str>> = batches
+                .iter()
+                .map(|batch| batch.iter().map(|m| m.name.as_str()).collect())
+                .collect();
+            let mut readings = Abreast::of(
+                names
+                    .iter()
+                    .map(|names| self.feed.current(names, self.min_slot)),
+            );
+            let mut failed = None;
+            while let Some((nth, records)) = readings.next().await {
+                let batch = batches[nth];
+                let records = match records {
+                    Ok(records) if records.len() == batch.len() => records,
+                    Ok(_) => vec![Err(RegistryFailure::Unavailable); batch.len()],
+                    Err(failure) => {
+                        failed = failed.or(Some(failure));
+                        continue;
+                    }
+                };
+                for (member, record) in batch.iter().zip(records) {
+                    done.reread += 1;
+                    let compared = match record {
+                        Ok(current) => compare(self.pool, member, &current, self.told).await,
+                        Err(failure) => Err(failure.into()),
+                    };
+                    match compared {
+                        Ok(()) => {}
+                        Err(Incomplete::Registry(failure)) => failed = failed.or(Some(failure)),
+                        Err(other) => return Err(other),
+                    }
+                }
+            }
+            if let Some(failure) = failed {
+                return Err(failure.into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Readings that go on at once, each with its place among them.
+struct Abreast<'a, T>(Vec<(usize, Reading<'a, T>)>);
+
+impl<'a, T> Abreast<'a, T> {
+    fn of(readings: impl Iterator<Item = Reading<'a, T>>) -> Self {
+        Self(readings.enumerate().collect())
+    }
+
+    /// The next one to end, whichever it is, and what it came to.
+    async fn next(&mut self) -> Option<(usize, Result<T, RegistryFailure>)> {
+        std::future::poll_fn(|cx| {
+            for at in 0..self.0.len() {
+                let (nth, reading) = &mut self.0[at];
+                if let Poll::Ready(outcome) = reading.as_mut().poll(cx) {
+                    let nth = *nth;
+                    drop(self.0.swap_remove(at));
+                    return Poll::Ready(Some((nth, outcome)));
+                }
+            }
+            match self.0.is_empty() {
+                true => Poll::Ready(None),
+                false => Poll::Pending,
+            }
+        })
+        .await
+    }
+}
+
+/// A pass, with the time of the feed's clock at which it began. When the way
+/// that costs less fails, the pass goes the other: every member, read at a
+/// slot not older than the newest transaction, answers for whatever a
+/// transaction or a page that cannot be read changed; and the transactions,
+/// unless they are too many, answer for the members they do not touch, when
+/// those cannot be read or logins outrun the reading. Both ways go by one
+/// look at the history, so the second cannot miss what the first has seen.
 async fn pass_as(
     pool: &PgPool,
     feed: &dyn RegistryFeed,
     revoked: &(dyn Fn(&str) + Sync),
-    through: bool,
-) -> Result<Pass, Incomplete> {
+) -> Result<(Pass, i64), Incomplete> {
+    // A pass is as fresh as the moment it began to read: one that took long
+    // must not count as a recent look.
+    let began = feed.now();
     // The reading is as old as its first look at the history: whatever the
     // registry does after that is the next pass's, however long this one
     // takes. That moment, not the end of the pass, is stored as its time.
@@ -335,165 +609,88 @@ async fn pass_as(
     .await?;
     // Every binding written from here on has a higher number. Read under the
     // lock that logins hold, so none with a lower one is still on its way.
-    let bound: i64 = {
-        let mut tx = pool.begin().await?;
-        sqlx::query("SELECT id FROM ss_meta WHERE id=1 FOR UPDATE")
-            .execute(&mut *tx)
+    let (bound, members): (i64, i64) =
+        sqlx::query_as("SELECT COALESCE(max(bound_seq),0),count(*) FROM id_memberships")
+            .fetch_one(&mut *locked(pool).await?)
             .await?;
-        sqlx::query_scalar("SELECT COALESCE(max(bound_seq),0) FROM id_memberships")
-            .fetch_one(&mut *tx)
-            .await?
-    };
-    // The program's transactions from the newest back to the cursor. Without
-    // a cursor there is nothing to walk back to: the newest transaction is
-    // enough, and every member is read at its slot. A server that starts on a
-    // registry with a long history does not page through it.
-    let mut newer: Vec<Entry> = Vec::new();
-    let mut found = false;
-    let mut before: Option<String> = None;
-    let pages = if cursor.is_some() { PAGES } else { 1 };
-    for _ in 0..pages {
-        let page = feed.page(before.as_deref()).await?;
-        let full = page.len() >= PAGE;
-        for entry in page {
-            if cursor.as_deref() == Some(entry.signature.as_str()) {
-                found = true;
-                break;
-            }
-            newer.push(entry);
-        }
-        if found || !full {
-            break;
-        }
-        before = newer.last().map(|e| e.signature.clone());
-    }
-    // A cursor that is not among the newest `PAGES` pages counts as lost,
-    // like one the history no longer holds.
-    if !found {
-        newer.truncate(1);
+    // Requests the new transactions may cost before every member is read in
+    // their place: as many as the feed's pace lets go in the time that the
+    // members' batches take.
+    let batches = (members as usize).div_ceil(BATCH);
+    let bearable = (batches * FEED_REQUESTS.0 / feed.records()).max(FEW);
+    let mut done = Pass::default();
+    let mut history = History::default();
+    match history.walk(feed, cursor.as_deref(), bearable).await {
+        // What was read of the history names the newest transaction, and
+        // every member answers for the rest.
+        Err(_) if history.newest.is_some() => done.unread = true,
+        walked => walked?,
     }
     // The registry does not go back. A history whose newest transaction is
     // older than the one already applied comes from a node that lags behind:
-    // nothing read from it may count as fresh.
-    if let Some(applied) = applied {
-        let behind = match newer.first() {
-            Some(newest) => (newest.slot as i64) < applied,
-            None => !found,
-        };
-        if behind {
-            return Err(Incomplete::Registry(RegistryFailure::Unavailable));
-        }
-    }
-    let mut done = Pass {
-        transactions: if found { newer.len() } else { 0 },
-        ..Pass::default()
+    // nothing read from it may count as fresh. When the cursor is the
+    // newest, that is the one applied.
+    let applied = applied.map(|slot| slot as u64);
+    let shown = match &history.newest {
+        Some(newest) => Some(newest.slot),
+        None if history.found => applied,
+        None => None,
     };
-    let newest = newer.first().cloned();
-    // The records this pass answers for: those the new transactions touch, or
-    // all of them when the cursor is rebuilt.
-    let mut answered: Option<Vec<String>> = None;
-    // The accounts the new transactions name, or `None` where every member
-    // is read instead.
-    let mut touched: Option<HashSet<String>> = None;
-    if found {
-        // Oldest first, so that a failure leaves the earlier state untouched.
-        let mut named = HashSet::new();
-        for entry in newer.iter().rev().filter(|e| !e.failed) {
-            match feed.accounts(&entry.signature).await {
-                Ok(accounts) => named.extend(accounts),
-                // Every member is read in place of this transaction and of
-                // those after it.
-                Err(_) if through => {
-                    done.unread = true;
-                    break;
+    if shown < applied {
+        return Err(Incomplete::Registry(RegistryFailure::Unavailable));
+    }
+    done.rebuilt = history.ended && !history.found;
+    done.many = !done.rebuilt && !done.unread && history.cost() > bearable;
+    // Records are read at a slot not older than the newest transaction: a
+    // node whose accounts lag behind its history must not show a record from
+    // before a change this pass is about to step over.
+    //
+    // Everything the new transactions could have changed is applied before
+    // the cursor moves, under the lock that logins hold. A login that gave
+    // one of these records a binding while the pass ran was proved from a
+    // state the pass may have been ahead of. From the moment the cursor has
+    // moved, a login needs a proof that is not older than it
+    // (`identity_v3::commit`). An empty history keeps an absent cursor.
+    let min_slot = shown.max(applied);
+    let gone = std::sync::Mutex::new(Vec::new());
+    let tell = |account: &str| {
+        gone.lock().unwrap().push(account.to_owned());
+        revoked(account);
+    };
+    let reading = Reader {
+        pool,
+        feed,
+        min_slot,
+        told: &tell,
+    };
+    let mut named = None;
+    if !(done.rebuilt || done.many || done.unread) {
+        named = reading.named(&history.newer).await.ok();
+        done.unread = named.is_none();
+    }
+    let mut tx = match named {
+        // A record that proves nothing is not read better among all others.
+        Some(addresses) => reading.touched(&addresses, bound, &mut done).await?,
+        None => match reading.members(&mut done).await {
+            Err(failure @ (Incomplete::Registry(_) | Incomplete::Raced)) if done.many => {
+                // The members may be what cannot be read, when no second
+                // endpoint answers or logins keep binding them, and the
+                // transactions still can.
+                history.walk(feed, cursor.as_deref(), LONG).await?;
+                if !history.found || history.cost() > LONG {
+                    return Err(failure);
                 }
-                Err(failure) => return Err(failure.into()),
+                done.many = false;
+                let addresses = reading.named(&history.newer).await?;
+                reading.touched(&addresses, bound, &mut done).await?
             }
-        }
-        touched = (!done.unread).then_some(named);
-    } else {
-        done.rebuilt = true;
-    }
-    if let Some(touched) = touched {
-        let addresses: Vec<String> = touched.into_iter().collect();
-        answered = Some(addresses.clone());
-        if !addresses.is_empty() {
-            let rows: Vec<MemberRow> = sqlx::query_as(
-                "SELECT membership,name,owner,record_generation,account,record_floor FROM id_memberships WHERE identity = ANY($1)",
-            )
-            .bind(&addresses)
-            .fetch_all(pool)
-            .await?;
-            // Not older than the newest transaction read: a node whose
-            // accounts lag behind its history must not show the record from
-            // before a change this pass is about to step over.
-            let min_slot = newest.as_ref().map(|e| e.slot);
-            for member in rows.into_iter().map(Member::from) {
-                done.reread += 1;
-                done.revoked
-                    .extend(compare(pool, feed, &member, min_slot, revoked).await?);
-            }
-        }
-    } else {
-        // No cursor yet, or it is not in the history any more, or a
-        // transaction cannot be read: every member is compared, at a slot
-        // not older than the transaction that becomes the cursor. A login
-        // that bound any membership meanwhile keeps the cursor, since what
-        // it was proved from may be older than what was not read.
-        let min_slot = newest
-            .as_ref()
-            .map(|e| e.slot)
-            .max(applied.map(|slot| slot as u64));
-        let mut after = String::new();
-        loop {
-            let rows: Vec<MemberRow> = sqlx::query_as(
-                "SELECT membership,name,owner,record_generation,account,record_floor FROM id_memberships WHERE membership > $1 ORDER BY membership LIMIT $2",
-            )
-            .bind(&after)
-            .bind(MEMBERS)
-            .fetch_all(pool)
-            .await?;
-            let Some(last) = rows.last() else { break };
-            after = last.0.clone();
-            for member in rows.into_iter().map(Member::from) {
-                done.reread += 1;
-                done.revoked
-                    .extend(compare(pool, feed, &member, min_slot, revoked).await?);
-            }
-        }
-    }
-    // Everything the new transactions could have changed is applied: only now
-    // does the cursor move, under the lock that logins hold. A login that
-    // gave one of these records a binding while the pass ran was proved from
-    // a state the pass may have been ahead of, and was not in what the pass
-    // read: the cursor stays, and the next pass takes that binding in. From
-    // the moment the cursor has moved, a login needs a proof that is not
-    // older than it (`identity_v3::commit`). An empty history keeps an absent
-    // cursor.
-    let mut tx = pool.begin().await?;
-    sqlx::query("SELECT id FROM ss_meta WHERE id=1 FOR UPDATE")
-        .execute(&mut *tx)
-        .await?;
-    let raced: bool = match &answered {
-        Some(addresses) => {
-            sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM id_memberships WHERE bound_seq > $1 AND identity = ANY($2))",
-            )
-            .bind(bound)
-            .bind(addresses)
-            .fetch_one(&mut *tx)
-            .await?
-        }
-        None => {
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM id_memberships WHERE bound_seq > $1)")
-                .bind(bound)
-                .fetch_one(&mut *tx)
-                .await?
-        }
+            read => read?,
+        },
     };
-    if raced {
-        return Err(Incomplete::Raced);
+    if !done.rebuilt {
+        done.transactions = history.seen;
     }
+    let newest = history.newest;
     let slot = newest.as_ref().map(|e| e.slot as i64);
     let signature = newest.map(|e| e.signature).or(cursor);
     sqlx::query(
@@ -505,20 +702,8 @@ async fn pass_as(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(done)
-}
-
-/// A pass with the time of the feed's clock at which it began. A pass is as
-/// fresh as the moment it began to read: one that took long must not count
-/// as a recent look.
-async fn dated(
-    pool: &PgPool,
-    source: &dyn RegistryFeed,
-    revoked: &(dyn Fn(&str) + Sync),
-    through: bool,
-) -> Result<(Pass, i64), Incomplete> {
-    let sampled = source.now();
-    Ok((pass_as(pool, source, revoked, through).await?, sampled))
+    done.revoked = gone.into_inner().unwrap();
+    Ok((done, began))
 }
 
 /// Runs passes for the life of the server, `period` apart. `revoked` is
@@ -532,17 +717,15 @@ pub(crate) async fn run<F>(
 ) where
     F: Fn(&str) + Send + Sync + 'static,
 {
-    let mut waited = 0u32;
     loop {
         // Passes begin `period` apart, however long one takes: the age of a
         // reading counts from its beginning, so a slow pass followed by a
         // full pause would leave the server stale between two good passes.
         let began = std::time::Instant::now();
         let wait = match feed.feed() {
-            Some(source) => match dated(&pool, source, &revoked, waited >= PATIENCE).await {
-                Ok((done, sampled)) => {
-                    waited = patience(waited, None);
-                    freshness.set(sampled);
+            Some(source) => match pass_as(&pool, source, &revoked).await {
+                Ok((done, began_at)) => {
+                    freshness.set(began_at);
                     if done.rebuilt || done.unread || !done.revoked.is_empty() {
                         println!(
                             "registry feed: {} transactions, {} records read, {} devices revoked{}{}",
@@ -560,7 +743,6 @@ pub(crate) async fn run<F>(
                     pause(period, began.elapsed())
                 }
                 Err(reason) => {
-                    waited = patience(waited, Some(&reason));
                     eprintln!("registry feed: pass incomplete: {reason:?}");
                     period.min(RETRY)
                 }
@@ -568,17 +750,6 @@ pub(crate) async fn run<F>(
             None => return,
         };
         tokio::time::sleep(wait).await;
-    }
-}
-
-/// Passes in a row that the registry left incomplete, after one more pass:
-/// a complete one (`None`), or one that was incomplete for `reason`. Only a
-/// run of the registry's own failures counts; the database's, or a login
-/// that raced the pass, begin it anew.
-fn patience(waited: u32, reason: Option<&Incomplete>) -> u32 {
-    match reason {
-        Some(Incomplete::Registry(_)) => waited.saturating_add(1),
-        _ => 0,
     }
 }
 
@@ -601,29 +772,8 @@ pub(crate) fn now() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{patience, pause, Incomplete, BREATH, PATIENCE, PERIOD, STALE};
-    use crate::identity_v3::RegistryFailure;
+    use super::{pause, BREATH, PERIOD, STALE};
     use std::time::Duration;
-
-    #[test]
-    fn only_a_run_of_the_registrys_own_failures_uses_up_the_patience() {
-        let registry = Incomplete::Registry(RegistryFailure::Unavailable);
-        let mut waited = 0;
-        for _ in 0..PATIENCE {
-            assert!(waited < PATIENCE);
-            waited = patience(waited, Some(&registry));
-        }
-        assert_eq!(waited, PATIENCE);
-        // It stays used up while the registry keeps failing.
-        assert_eq!(patience(u32::MAX, Some(&registry)), u32::MAX);
-        // A complete pass, the database or a login that raced begin anew.
-        assert_eq!(patience(waited, None), 0);
-        assert_eq!(patience(waited, Some(&Incomplete::Storage)), 0);
-        assert_eq!(patience(waited, Some(&Incomplete::Raced)), 0);
-        let two = patience(patience(0, Some(&registry)), Some(&registry));
-        let broken = patience(two, Some(&Incomplete::Storage));
-        assert_eq!(patience(broken, Some(&registry)), 1);
-    }
 
     #[test]
     fn passes_begin_a_period_apart_and_a_long_one_is_followed_by_a_breath() {

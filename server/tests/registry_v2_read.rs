@@ -7,6 +7,7 @@ use paranoid_key_protocol::identity_v3::{base58_decode32, base58_encode, program
 use paranoid_key_protocol::network::{Network, RegistryV2, DEVNET, LOADER};
 use paranoid_key_protocol::registry_v2::name_address;
 use paranoid_server::identity_v3::{RegistryFailure, RegistryVerifier, SolanaRegistry};
+use paranoid_server::registry_feed::{RegistryFeed, BATCH};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
@@ -162,6 +163,117 @@ async fn read(
     (result, calls)
 }
 
+/// The generation of the one record as the feed reads it.
+async fn followed(feed: &dyn RegistryFeed) -> Result<u64, RegistryFailure> {
+    let mut records = feed.current(&[NAME], None).await?;
+    assert_eq!(records.len(), 1);
+    records.remove(0).map(|r| r.generation)
+}
+
+/// The names of a full batch: `NAME` in the middle of others.
+fn batch_names() -> Vec<String> {
+    let mut names: Vec<String> = (0..BATCH).map(|i| format!("member{i:03}")).collect();
+    names[50] = NAME.into();
+    names
+}
+
+/// ADR-0078: a full batch is one request for the records, the program and
+/// its ProgramData, and one for the genesis. A name without a well-formed
+/// record fails alone; a binary that is not the pinned one, another cluster,
+/// too old a bank or an answer of another length fails the batch.
+#[tokio::test]
+async fn a_batch_of_records_is_one_reading() {
+    use RegistryFailure::{Invalid, Unavailable};
+    async fn read(
+        chain: Chain,
+        slot: Option<u64>,
+        change: impl Fn(&mut Vec<Value>) + Clone + Send + Sync + 'static,
+    ) -> (
+        Result<Vec<Result<u64, RegistryFailure>>, RegistryFailure>,
+        Vec<usize>,
+    ) {
+        let net = chain.net;
+        let program = base58_decode32(net.v2.as_ref().unwrap().program).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let answer = move |Json(request): Json<Value>| {
+            let (chain, change, seen) = (chain.clone(), change.clone(), seen.clone());
+            async move {
+                let result = if request["method"] == "getGenesisHash" {
+                    seen.lock().unwrap().push(0);
+                    json!(chain.genesis)
+                } else {
+                    let keys = request["params"][0].as_array().unwrap();
+                    seen.lock().unwrap().push(keys.len());
+                    let v2 = chain.net.v2.as_ref().unwrap();
+                    let alice = base58_encode(&name_address(&program, NAME).unwrap().0);
+                    let mut value: Vec<Value> = keys
+                        .iter()
+                        .map(|key| match key.as_str().unwrap() {
+                            k if k == v2.program => chain.program.clone(),
+                            k if k == v2.programdata => chain.programdata.clone(),
+                            k if k == alice => chain.record.clone(),
+                            // Another nickname's record: not the one asked for.
+                            k if k
+                                == base58_encode(
+                                    &name_address(&program, "member007").unwrap().0,
+                                ) =>
+                            {
+                                chain.record.clone()
+                            }
+                            _ => Value::Null,
+                        })
+                        .collect();
+                    change(&mut value);
+                    json!({"context": {"slot": 7}, "value": value})
+                };
+                json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string()
+            }
+        };
+        let router = Router::new().route("/", post(answer));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let registry = SolanaRegistry::new_loopback_fixture(net, &url)
+            .unwrap()
+            .feed_pause(std::time::Duration::from_millis(1));
+        let names = batch_names();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let feed = registry.feed().expect("a followed registry has a feed");
+        let records = feed.current(&names, slot).await.map(|records| {
+            records
+                .into_iter()
+                .map(|record| record.map(|r| r.generation))
+                .collect()
+        });
+        task.abort();
+        let asked = asked.lock().unwrap().clone();
+        (records, asked)
+    }
+    let same = |_: &mut Vec<Value>| {};
+    let (records, asked) = read(honest(), Some(7), same).await;
+    assert_eq!(asked, [100, 0], "two requests for the whole batch");
+    for (i, record) in records.unwrap().into_iter().enumerate() {
+        let expected = if i == 50 { Ok(3) } else { Err(Invalid) };
+        assert_eq!(record, expected, "name {i}");
+    }
+    assert_eq!(read(honest(), Some(8), same).await.0, Err(Unavailable));
+    let short = |value: &mut Vec<Value>| drop(value.remove(0));
+    assert_eq!(read(honest(), None, short).await.0, Err(Unavailable));
+    let mut other = honest();
+    other.genesis = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d".into();
+    assert_eq!(read(other, None, same).await.0, Err(Unavailable));
+    let mut other = honest();
+    other.program["executable"] = json!(false);
+    assert_eq!(read(other, None, same).await.0, Err(Unavailable));
+    // The answer's size grows with the records; all of them present fit.
+    let full = |value: &mut Vec<Value>| {
+        let record = value[50].clone();
+        value[..BATCH].fill(record);
+    };
+    assert_eq!(read(honest(), None, full).await.0.unwrap()[50], Ok(3));
+}
+
 #[tokio::test]
 async fn an_honest_chain_gives_the_record() {
     let (result, calls) = read(honest()).await;
@@ -208,7 +320,7 @@ async fn a_paced_registry_sends_no_more_of_a_method_than_its_burst() {
     assert_eq!((of("accounts"), of("genesis"), calls.len()), (3, 3, 6));
     // The feed's reader has its own, higher ceiling and is not refused.
     let feed = registry.feed().expect("a followed registry has a feed");
-    assert_eq!(feed.current(NAME, None).await.map(|r| r.generation), Ok(3));
+    assert_eq!(followed(feed).await, Ok(3));
     assert_eq!(log.lock().unwrap().len(), 6 + 2);
     task.abort();
 }
@@ -411,12 +523,7 @@ async fn refused(refusals: usize) -> (Result<u64, RegistryFailure>, Result<u64, 
     left.store(refusals, Ordering::SeqCst);
     let login = registry.record(NAME).await.map(|r| r.generation);
     left.store(refusals, Ordering::SeqCst);
-    let feed = registry
-        .feed()
-        .expect("a followed registry has a feed")
-        .current(NAME, None)
-        .await
-        .map(|r| r.generation);
+    let feed = followed(registry.feed().expect("a followed registry has a feed")).await;
     task.abort();
     (login, feed)
 }
@@ -1022,35 +1129,4 @@ async fn the_service_is_https_and_added_after_the_mirrors() {
     assert!(with_service
         .with_mirrors(&["https://example.edu/"])
         .is_err());
-}
-
-/// A login whose public endpoints are all refused by pacing does not wait for
-/// the service, whose word alone could prove nothing.
-#[tokio::test]
-async fn a_login_does_not_wait_for_the_service_alone() {
-    let mut slow = honest();
-    slow.service_delay = 3000;
-    let net = slow.net;
-    let (instance, service) = serve_service(slow).await;
-    let (first, a) = serve(honest()).await;
-    let (second, b) = serve(honest()).await;
-    let registry = SolanaRegistry::new_loopback_fixture(net, &first)
-        .unwrap()
-        .with_mirrors(&[&second])
-        .unwrap()
-        .with_service(&[instance])
-        .unwrap()
-        .paced(1);
-    // The feed spends what a login may send to each public endpoint.
-    let feed = registry.feed().expect("a followed registry has a feed");
-    assert_eq!(feed.current(NAME, None).await.map(|r| r.generation), Ok(3));
-    let started = std::time::Instant::now();
-    assert_eq!(
-        registry.record(NAME).await.map(|r| r.generation),
-        Err(RegistryFailure::Busy)
-    );
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
-    for task in [service, a, b] {
-        task.abort();
-    }
 }

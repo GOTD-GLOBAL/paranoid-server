@@ -5,7 +5,8 @@ mod common;
 use paranoid_key_protocol::identity_v3::base58_encode;
 use paranoid_server::identity_v3::RegistryFailure;
 use paranoid_server::registry_feed::{
-    pass, pass_through, pass_with, Current, Entry, Incomplete, Reading, RegistryFeed, PAGE,
+    pass, pass_with, Current, Entry, Incomplete, Reading, RegistryFeed, ABREAST, BATCH, FEW, LONG,
+    PAGE,
 };
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -41,6 +42,10 @@ struct Chain {
     made: u64,
     pages: usize,
     reads: Vec<(String, Option<u64>)>,
+    /// How many names each request for records had.
+    batches: Vec<usize>,
+    /// Transactions whose accounts were asked for.
+    opened: usize,
 }
 
 /// Stops the pass at its first record read until the test lets it go on.
@@ -123,7 +128,8 @@ impl RegistryFeed for Fake {
     }
     fn accounts<'a>(&'a self, signature: &'a str) -> Reading<'a, Vec<String>> {
         Box::pin(async move {
-            let chain = self.chain();
+            let mut chain = self.chain();
+            chain.opened += 1;
             if chain.fail_accounts.as_deref() == Some(signature) {
                 return Err(RegistryFailure::Unavailable);
             }
@@ -135,7 +141,11 @@ impl RegistryFeed for Fake {
                 .ok_or(RegistryFailure::Unavailable)
         })
     }
-    fn current<'a>(&'a self, name: &'a str, min_slot: Option<u64>) -> Reading<'a, Current> {
+    fn current<'a>(
+        &'a self,
+        names: &'a [&'a str],
+        min_slot: Option<u64>,
+    ) -> Reading<'a, Vec<Result<Current, RegistryFailure>>> {
         Box::pin(async move {
             let gate = self.1.lock().unwrap().take();
             if let Some(gate) = gate {
@@ -146,21 +156,21 @@ impl RegistryFeed for Fake {
             if let Some(hook) = chain.on_first_read.take() {
                 hook(&mut chain);
             }
-            chain.reads.push((name.to_owned(), min_slot));
-            if countdown(&mut chain.fail_current) {
+            chain.batches.push(names.len());
+            if chain.lagging.is_some() && min_slot.is_some() {
+                let asked = names.iter().map(|name| (name.to_string(), min_slot));
+                chain.reads.extend(asked);
                 return Err(RegistryFailure::Unavailable);
             }
-            if let Some(old) = &chain.lagging {
-                return match min_slot {
-                    Some(_) => Err(RegistryFailure::Unavailable),
-                    None => old.get(name).cloned().ok_or(RegistryFailure::Invalid),
-                };
-            }
-            chain
-                .records
-                .get(name)
-                .cloned()
-                .ok_or(RegistryFailure::Invalid)
+            let records = names.iter().map(|name| {
+                chain.reads.push((name.to_string(), min_slot));
+                if countdown(&mut chain.fail_current) {
+                    return Err(RegistryFailure::Unavailable);
+                }
+                let shown = chain.lagging.as_ref().unwrap_or(&chain.records);
+                shown.get(*name).cloned().ok_or(RegistryFailure::Invalid)
+            });
+            Ok(records.collect())
         })
     }
 }
@@ -206,6 +216,35 @@ async fn member(db: &PgPool, chain: &Fake, name: &str, seed: u8) -> String {
         },
     );
     identity
+}
+
+/// `n` more active members with matching records, `crowd0000` and on.
+async fn crowd(db: &PgPool, chain: &Fake, n: usize) {
+    let names: Vec<String> = (0..n).map(|i| format!("crowd{i:04}")).collect();
+    let mut owners = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let mut device = key(250);
+        device[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        owners.push(base58_encode(&device));
+        let record = Current {
+            device,
+            generation: 1,
+        };
+        chain.chain().records.insert(name.clone(), record);
+    }
+    sqlx::query(
+        "INSERT INTO ss_accounts SELECT name,'root-'||name,'active' FROM unnest($1::text[]) name",
+    )
+    .bind(&names)
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO id_memberships(membership,identity,owner,name,state,generation,account,operation,intent,result,proof,card,record_generation,bound_seq) SELECT name,'record-'||name,owner,name,'active',1,name,'op-'||name,'i','{}','{}','{}',1,nextval('id_bound_seq') FROM unnest($1::text[],$2::text[]) m(name,owner)")
+        .bind(&names)
+        .bind(&owners)
+        .execute(db)
+        .await
+        .unwrap();
 }
 
 /// The words move `name` to another device: generation 2 of its record.
@@ -591,14 +630,500 @@ async fn a_first_enrollment_during_a_pass_keeps_the_cursor_until_it_is_read() {
     let enrolls = async {
         member(&db, &chain, "carol", 3).await;
     };
-    assert!(matches!(
-        pass_while(&db, &chain, enrolls).await,
-        Err(Incomplete::Raced)
-    ));
-    assert_eq!(cursor(&db).await.0, Some(recovery));
-    let done = pass(&db, &chain).await.unwrap();
+    chain.chain().reads.clear();
+    let done = pass_while(&db, &chain, enrolls).await.unwrap();
     assert!(done.rebuilt);
+    let read: Vec<String> = chain.chain().reads.iter().map(|(n, _)| n.clone()).collect();
+    assert_eq!(read, ["alice", "bobby", "carol"], "carol is read last");
     assert_eq!(cursor(&db).await.0, Some(newest));
+}
+
+/// While a pass reads every member, the old device of one that was read
+/// already logs in again with a proof from before the recovery: the pass
+/// reads that member again before the cursor moves.
+#[tokio::test]
+async fn a_pass_over_every_member_takes_in_what_is_bound_meanwhile() {
+    let (db, chain) = (database().await, Fake::default());
+    member(&db, &chain, "alice", 1).await;
+    member(&db, &chain, "bobby", 2).await;
+    let newest = chain.push(&["a-stranger"]);
+    let relogin = async {
+        sqlx::query(
+            "UPDATE id_memberships SET bound_seq=nextval('id_bound_seq') WHERE membership='alice'",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        // What the first reading of alice did not show yet.
+        chain.chain().on_first_read = Some(Box::new(|c: &mut Chain| {
+            c.on_first_read = Some(Box::new(|c: &mut Chain| recover(c, "alice")));
+        }));
+    };
+    let done = pass_while(&db, &chain, relogin).await.unwrap();
+    assert_eq!((done.reread, done.revoked), (3, vec!["alice".to_string()]));
+    assert_eq!(chain.chain().batches, [2, 1]);
+    assert_eq!(cursor(&db).await.0, Some(newest));
+    assert_eq!(mode(&db, "alice").await, ("revoked".into(), true));
+}
+
+/// A registry during whose every reading a member logs in again.
+struct Restless<'a>(&'a PgPool, &'a Fake);
+impl RegistryFeed for Restless<'static> {
+    fn page<'a>(&'a self, before: Option<&'a str>) -> Reading<'a, Vec<Entry>> {
+        self.1.page(before)
+    }
+    fn accounts<'a>(&'a self, signature: &'a str) -> Reading<'a, Vec<String>> {
+        self.1.accounts(signature)
+    }
+    fn current<'a>(
+        &'a self,
+        names: &'a [&'a str],
+        min_slot: Option<u64>,
+    ) -> Reading<'a, Vec<Result<Current, RegistryFailure>>> {
+        Box::pin(async move {
+            sqlx::query("UPDATE id_memberships SET bound_seq=nextval('id_bound_seq')")
+                .execute(self.0)
+                .await
+                .unwrap();
+            self.1.current(names, min_slot).await
+        })
+    }
+}
+
+/// Logins that never pause do not keep a pass going for ever: without a
+/// cursor it ends incomplete, and with one the transactions are read.
+#[tokio::test]
+async fn a_pass_that_logins_outrun_ends() {
+    let db: &'static PgPool = Box::leak(Box::new(database().await));
+    let chain: &'static Fake = Box::leak(Box::default());
+    member(db, chain, "alice", 1).await;
+    let newest = chain.push(&["a-stranger"]);
+    let restless = Restless(db, chain);
+    assert!(matches!(pass(db, &restless).await, Err(Incomplete::Raced)));
+    assert_eq!(chain.chain().batches.len(), 9, "the members and eight more");
+    assert_eq!(cursor(db).await.0, None);
+    pass(db, chain).await.unwrap();
+    assert_eq!(cursor(db).await.0, Some(newest));
+    // With a cursor to go on from, the transactions are read instead, and
+    // they touch none of those that log in.
+    let mut last = String::new();
+    for _ in 0..=FEW {
+        last = chain.push(&["a-stranger"]);
+    }
+    let done = pass(db, &restless).await.unwrap();
+    assert_eq!((done.many, done.transactions), (false, FEW + 1));
+    assert_eq!(cursor(db).await.0, Some(last));
+}
+
+/// A registry that takes its time, and the most it was asked at once.
+struct Slow(Fake, std::sync::atomic::AtomicUsize, Mutex<usize>);
+impl Slow {
+    async fn wait(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = self.1.fetch_add(1, SeqCst) + 1;
+        {
+            let mut most = self.2.lock().unwrap();
+            *most = now.max(*most);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        self.1.fetch_sub(1, SeqCst);
+    }
+}
+impl RegistryFeed for Slow {
+    fn page<'a>(&'a self, before: Option<&'a str>) -> Reading<'a, Vec<Entry>> {
+        self.0.page(before)
+    }
+    fn accounts<'a>(&'a self, signature: &'a str) -> Reading<'a, Vec<String>> {
+        Box::pin(async move {
+            self.wait().await;
+            self.0.accounts(signature).await
+        })
+    }
+    fn current<'a>(
+        &'a self,
+        names: &'a [&'a str],
+        min_slot: Option<u64>,
+    ) -> Reading<'a, Vec<Result<Current, RegistryFailure>>> {
+        Box::pin(async move {
+            self.wait().await;
+            self.0.current(names, min_slot).await
+        })
+    }
+}
+
+/// Transactions and batches are read several at once, so that the pace of
+/// the requests and not the time of an answer says how long a pass takes.
+#[tokio::test]
+async fn several_readings_go_on_at_once() {
+    let db = database().await;
+    let slow = Slow(Fake::default(), Default::default(), Mutex::new(0));
+    let chain = &slow.0;
+    crowd(&db, chain, BATCH * (ABREAST + 1)).await;
+    chain.push(&["genesis"]);
+    let done = pass(&db, &slow).await.unwrap();
+    assert_eq!(done.reread, BATCH * (ABREAST + 1));
+    assert_eq!(chain.chain().batches, [BATCH; ABREAST + 1]);
+    assert_eq!(std::mem::take(&mut *slow.2.lock().unwrap()), ABREAST);
+    recover(&mut chain.chain(), "crowd0003");
+    chain.push(&["record-crowd0003"]);
+    for _ in 0..ABREAST {
+        chain.push(&["a-stranger"]);
+    }
+    assert_eq!(pass(&db, &slow).await.unwrap().revoked, ["crowd0003"]);
+    assert_eq!(chain.chain().opened, ABREAST + 1);
+    assert_eq!(*slow.2.lock().unwrap(), ABREAST);
+}
+
+/// Answers for the batch of `first` at once, and for the others only when the
+/// device to revoke there has been revoked.
+struct Held(Fake, &'static str, tokio::sync::Notify);
+impl RegistryFeed for Held {
+    fn page<'a>(&'a self, before: Option<&'a str>) -> Reading<'a, Vec<Entry>> {
+        self.0.page(before)
+    }
+    fn accounts<'a>(&'a self, signature: &'a str) -> Reading<'a, Vec<String>> {
+        self.0.accounts(signature)
+    }
+    fn current<'a>(
+        &'a self,
+        names: &'a [&'a str],
+        min_slot: Option<u64>,
+    ) -> Reading<'a, Vec<Result<Current, RegistryFailure>>> {
+        Box::pin(async move {
+            if !names.contains(&self.1) {
+                self.2.notified().await;
+                return Err(RegistryFailure::Unavailable);
+            }
+            self.0.current(names, min_slot).await
+        })
+    }
+}
+
+/// A device that a batch shows replaced is revoked when that batch is read,
+/// not when the slowest one beside it has answered or failed.
+#[tokio::test]
+async fn a_revocation_does_not_wait_for_the_other_batches() {
+    let db = database().await;
+    // In the second batch, so that the first is one that waits.
+    let held = Held(Fake::default(), "crowd0100", Default::default());
+    crowd(&db, &held.0, 2 * BATCH).await;
+    held.0.push(&["genesis"]);
+    recover(&mut held.0.chain(), "crowd0100");
+    let told = |account: &str| {
+        assert_eq!(account, "crowd0100");
+        held.2.notify_one();
+    };
+    let done = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        pass_with(&db, &held, &told),
+    )
+    .await
+    .expect("the revocation waited for the other batch");
+    assert!(done.is_err());
+    let mode: String = sqlx::query_scalar("SELECT mode FROM ss_accounts WHERE account='crowd0100'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(mode, "revoked");
+    assert_eq!(cursor(&db).await.0, None);
+}
+
+/// Of a long run, the transactions next to the cursor are read first: one
+/// that cannot be read does not cost the reading of all that came later.
+#[tokio::test]
+async fn a_transaction_that_cannot_be_read_is_met_first() {
+    let (db, chain) = (database().await, Fake::default());
+    member(&db, &chain, "alice", 1).await;
+    chain.push(&["genesis"]);
+    pass(&db, &chain).await.unwrap();
+    let gap = chain.push(&["a-stranger"]);
+    chain.chain().fail_accounts = Some(gap);
+    for _ in 1..FEW {
+        chain.push(&["a-stranger"]);
+    }
+    chain.chain().opened = 0;
+    assert!(pass(&db, &chain).await.unwrap().unread);
+    let opened = chain.chain().opened;
+    assert!(opened <= ABREAST, "{opened}");
+}
+
+/// Reading every member costs a request for each batch of them. A pass with
+/// more transactions than that, and than a few, reads the members and moves
+/// its cursor to the newest transaction; one with fewer reads those.
+#[tokio::test]
+async fn many_transactions_are_answered_by_the_members() {
+    let (db, chain) = (database().await, Fake::default());
+    let alice = member(&db, &chain, "alice", 1).await;
+    crowd(&db, &chain, BATCH + 1).await;
+    chain.push(&["genesis"]);
+    let done = pass(&db, &chain).await.unwrap();
+    assert_eq!((done.reread, done.rebuilt), (BATCH + 2, true));
+    assert_eq!(chain.chain().batches, [BATCH, 2], "batches, not members");
+
+    // A few: each is read, and the one member they touch. A failed
+    // transaction is not read and does not count.
+    let clear = || {
+        let mut chain = chain.chain();
+        chain.batches.clear();
+        chain.reads.clear();
+        (chain.opened, chain.pages) = (0, 0);
+    };
+    clear();
+    chain.push(&[&alice]);
+    for _ in 1..FEW {
+        chain.push(&["a-stranger"]);
+    }
+    chain.chain().push(&["a-stranger"], true);
+    let done = pass(&db, &chain).await.unwrap();
+    assert_eq!(
+        (done.many, done.reread, done.transactions),
+        (false, 1, FEW + 1)
+    );
+    assert_eq!(chain.chain().opened, FEW);
+
+    // One more than a few: no transaction is read, and the recovery among
+    // them is found all the same, at the slot of the newest.
+    clear();
+    recover(&mut chain.chain(), "alice");
+    chain.push(&[&alice]);
+    let mut newest = String::new();
+    for _ in 0..FEW {
+        newest = chain.push(&["a-stranger"]);
+    }
+    let slot = chain.chain().history.last().unwrap().slot;
+    let done = pass(&db, &chain).await.unwrap();
+    assert!(done.many && !done.rebuilt && !done.unread);
+    assert_eq!((done.reread, done.transactions), (BATCH + 2, FEW + 1));
+    assert_eq!(done.revoked, ["alice"]);
+    assert_eq!(chain.chain().opened, 0);
+    assert_eq!(chain.chain().pages, 1);
+    assert_eq!(chain.chain().batches, [BATCH, 2]);
+    assert!(chain.chain().reads.iter().all(|(_, s)| *s == Some(slot)));
+    assert_eq!(cursor(&db).await.0, Some(newest.clone()));
+
+    // Where one member cannot be read, the transactions are read at once,
+    // and what the first way has revoked is named with the rest.
+    clear();
+    recover(&mut chain.chain(), "crowd0003");
+    for _ in 0..=FEW {
+        newest = chain.push(&["a-stranger"]);
+    }
+    chain.chain().fail_current = Some(BATCH);
+    let done = pass(&db, &chain).await.unwrap();
+    assert_eq!(done.revoked, ["crowd0003"]);
+    assert_eq!((done.many, done.transactions), (false, FEW + 1));
+    assert_eq!(chain.chain().opened, FEW + 1);
+    assert_eq!(cursor(&db).await.0, Some(newest));
+}
+
+/// A feed with a smaller share of the methods that read records.
+struct Halved(Fake);
+impl RegistryFeed for Halved {
+    fn page<'a>(&'a self, before: Option<&'a str>) -> Reading<'a, Vec<Entry>> {
+        self.0.page(before)
+    }
+    fn accounts<'a>(&'a self, signature: &'a str) -> Reading<'a, Vec<String>> {
+        self.0.accounts(signature)
+    }
+    fn current<'a>(
+        &'a self,
+        names: &'a [&'a str],
+        min_slot: Option<u64>,
+    ) -> Reading<'a, Vec<Result<Current, RegistryFailure>>> {
+        self.0.current(names, min_slot)
+    }
+    fn records(&self) -> usize {
+        10
+    }
+}
+
+/// Where batches go at half the pace, as beside a registrar, twice as many
+/// transactions are worth reading before every member is.
+#[tokio::test]
+async fn the_choice_goes_by_the_feeds_own_pace() {
+    let (db, feed) = (database().await, Halved(Fake::default()));
+    let chain = &feed.0;
+    // 21 batches: 63 transactions at this pace, 31 at the usual one.
+    crowd(&db, chain, 20 * BATCH + 1).await;
+    chain.push(&["genesis"]);
+    pass(&db, &feed).await.unwrap();
+    for (transactions, many) in [(63, false), (64, true)] {
+        for _ in 0..transactions {
+            chain.push(&["a-stranger"]);
+        }
+        assert_eq!(pass(&db, &feed).await.unwrap().many, many);
+    }
+}
+
+/// Shows the whole history once, and then, as a node that lags behind, only
+/// what was there before the newest `1` transactions. No record can be read.
+struct Lagging(Fake, usize, std::sync::atomic::AtomicBool);
+impl RegistryFeed for Lagging {
+    fn page<'a>(&'a self, before: Option<&'a str>) -> Reading<'a, Vec<Entry>> {
+        Box::pin(async move {
+            let page = self.0.page(before).await?;
+            let lags = self.2.swap(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(page
+                .into_iter()
+                .skip(if lags { self.1 } else { 0 })
+                .collect())
+        })
+    }
+    fn accounts<'a>(&'a self, signature: &'a str) -> Reading<'a, Vec<String>> {
+        self.0.accounts(signature)
+    }
+    fn current<'a>(
+        &'a self,
+        _: &'a [&'a str],
+        _: Option<u64>,
+    ) -> Reading<'a, Vec<Result<Current, RegistryFailure>>> {
+        Box::pin(async { Err(RegistryFailure::Unavailable) })
+    }
+}
+
+/// The second way of a pass goes by the history the first has seen: a node
+/// that has fallen behind meanwhile is not asked for it again, and the member
+/// touched there still has to be proved.
+#[tokio::test]
+async fn both_ways_of_a_pass_go_by_one_look_at_the_history() {
+    for lag in [1, FEW + 1] {
+        let db = database().await;
+        let node = Lagging(Fake::default(), lag, Default::default());
+        let chain = &node.0;
+        let alice = member(&db, chain, "alice", 1).await;
+        chain.push(&["genesis"]);
+        pass(&db, chain).await.unwrap();
+        let before = cursor(&db).await;
+        for _ in 0..FEW {
+            chain.push(&["a-stranger"]);
+        }
+        recover(&mut chain.chain(), "alice");
+        chain.push(&[&alice]);
+        assert!(pass(&db, &node).await.is_err());
+        assert_eq!(cursor(&db).await, before);
+        assert_eq!(chain.chain().opened, FEW + 1);
+        assert_eq!(pass(&db, chain).await.unwrap().revoked, ["alice"]);
+    }
+}
+
+/// The members' records need two endpoints that agree. When they cannot be
+/// read, the pass reads the transactions one by one after all, up to a
+/// minute of them, and moves on if they touch nobody here.
+#[tokio::test]
+async fn transactions_are_read_when_the_members_cannot_be() {
+    let (db, chain) = (database().await, Fake::default());
+    let alice = member(&db, &chain, "alice", 1).await;
+    chain.push(&["genesis"]);
+    pass(&db, &chain).await.unwrap();
+    // Nothing is shown at a slot as new as the history's.
+    let records = chain.chain().records.clone();
+    chain.chain().lagging = Some(records);
+    for _ in 0..LONG - 1 {
+        chain.push(&["a-stranger"]);
+    }
+    let newest = chain.push(&["a-stranger"]);
+    let done = pass(&db, &chain).await.unwrap();
+    assert_eq!((done.many, done.reread), (false, 0));
+    assert_eq!(chain.chain().opened, LONG);
+    assert_eq!(cursor(&db).await.0, Some(newest.clone()));
+
+    // As soon as the members can be read again, they are enough: a page of
+    // the history that cannot be read holds nothing up.
+    let records = chain.chain().lagging.take();
+    for _ in 0..PAGE {
+        chain.chain().push(&["a-stranger"], true);
+    }
+    let newest = chain.push(&["a-stranger"]);
+    chain.chain().fail_page = Some(1);
+    let done = pass(&db, &chain).await.unwrap();
+    assert_eq!((done.unread, done.reread), (true, 1));
+    assert_eq!(cursor(&db).await.0, Some(newest.clone()));
+    // The newest page is what names the cursor: without it there is none.
+    chain.chain().fail_page = Some(0);
+    assert!(pass(&db, &chain).await.is_err());
+    chain.chain().lagging = records;
+
+    // A member's record still has to be proved: when it cannot be, the
+    // others are not asked for in its place. And more than a minute of
+    // transactions is not tried.
+    chain.push(&[&alice]);
+    chain.chain().batches.clear();
+    assert!(pass(&db, &chain).await.is_err());
+    assert_eq!(chain.chain().batches, [1]);
+    for _ in 0..LONG {
+        chain.push(&["a-stranger"]);
+    }
+    chain.chain().opened = 0;
+    assert!(pass(&db, &chain).await.is_err());
+    assert_eq!(chain.chain().opened, 0);
+    assert_eq!(cursor(&db).await.0, Some(newest));
+}
+
+/// A nickname that moved keeps its old binding until the new phone logs in.
+/// A pass that finds it revoked already writes nothing about it again.
+#[tokio::test]
+async fn what_is_applied_already_is_not_written_again() {
+    let (db, chain) = (database().await, Fake::default());
+    member(&db, &chain, "alice", 1).await;
+    chain.push(&["genesis"]);
+    recover(&mut chain.chain(), "alice");
+    assert_eq!(pass(&db, &chain).await.unwrap().revoked, ["alice"]);
+    let version = || async {
+        sqlx::query_scalar::<_, String>("SELECT ctid::text||xmin::text FROM id_memberships")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let before = version().await;
+    for _ in 0..=FEW {
+        chain.push(&["a-stranger"]);
+    }
+    let done = pass(&db, &chain).await.unwrap();
+    assert_eq!((done.many, done.reread), (true, 1));
+    assert_eq!(version().await, before);
+}
+
+/// On a larger server the members cost more than a few requests, and that
+/// cost is what the transactions are measured against: the feed's pace lets
+/// three of them go in the time of two batches.
+#[tokio::test]
+async fn a_larger_server_reads_more_transactions_one_by_one() {
+    let (db, chain) = (database().await, Fake::default());
+    crowd(&db, &chain, BATCH * FEW + 1).await;
+    chain.push(&["genesis"]);
+    pass(&db, &chain).await.unwrap();
+    assert_eq!(chain.chain().batches.len(), FEW + 1);
+    // 31 batches take as long as 46.5 transactions.
+    for (transactions, many) in [(46, false), (47, true)] {
+        for _ in 0..transactions {
+            chain.push(&["a-stranger"]);
+        }
+        assert_eq!(pass(&db, &chain).await.unwrap().many, many);
+    }
+}
+
+/// A record that proves nothing fails the pass and not the others that were
+/// read with it.
+#[tokio::test]
+async fn a_batch_applies_what_it_proves_before_the_pass_fails() {
+    let (db, chain) = (database().await, Fake::default());
+    let alice = member(&db, &chain, "alice", 1).await;
+    let bobby = member(&db, &chain, "bobby", 2).await;
+    let carol = member(&db, &chain, "carol", 3).await;
+    let start = chain.push(&["genesis"]);
+    pass(&db, &chain).await.unwrap();
+    chain.chain().records.remove("alice");
+    recover(&mut chain.chain(), "bobby");
+    recover(&mut chain.chain(), "carol");
+    chain.push(&[&alice, &bobby, &carol]);
+    assert!(matches!(
+        pass(&db, &chain).await,
+        Err(Incomplete::Registry(RegistryFailure::Invalid))
+    ));
+    assert_eq!(mode(&db, "alice").await.0, "active");
+    assert_eq!(mode(&db, "bobby").await.0, "revoked");
+    assert_eq!(mode(&db, "carol").await.0, "revoked");
+    assert_eq!(cursor(&db).await.0, Some(start));
 }
 
 /// A reading of a record that is older than what a binding was proved for
@@ -638,13 +1163,51 @@ async fn a_burst_longer_than_a_page_does_not_hide_a_recovery_in_an_older_page() 
     recover(&mut chain.chain(), "alice");
     chain.push(&[&alice]);
     for _ in 0..(2 * PAGE + 10) {
-        chain.chain().push(&["a-stranger"], false);
+        chain.chain().push(&["a-stranger"], true);
     }
     chain.chain().pages = 0;
     let done = pass(&db, &chain).await.unwrap();
-    assert_eq!(done.transactions, 2 * PAGE + 11);
+    assert_eq!((done.transactions, done.many), (2 * PAGE + 11, false));
     assert_eq!(chain.chain().pages, 3);
     assert_eq!(done.revoked, vec!["alice".to_string()]);
+
+    // Successful ones are too many after a page: the pass looks no further
+    // back, and finds the recovery in the member's record.
+    let bobby = member(&db, &chain, "bobby", 2).await;
+    recover(&mut chain.chain(), "bobby");
+    chain.push(&[&bobby]);
+    let mut newest = String::new();
+    for _ in 0..(2 * PAGE + 10) {
+        newest = chain.chain().push(&["a-stranger"], false);
+    }
+    chain.chain().pages = 0;
+    let done = pass(&db, &chain).await.unwrap();
+    assert!(done.many && !done.rebuilt);
+    assert_eq!((done.transactions, chain.chain().pages), (PAGE, 1));
+    assert_eq!(done.revoked, vec!["bobby".to_string()]);
+    assert_eq!(cursor(&db).await.0, Some(newest));
+
+    // A page of failed ones that does not reach the cursor counts as one
+    // successful transaction, also when the next page reaches it.
+    for (successful, many) in [(FEW - 1, false), (FEW, true)] {
+        for _ in 0..successful {
+            chain.push(&["a-stranger"]);
+        }
+        for _ in 0..PAGE {
+            chain.chain().push(&["a-stranger"], true);
+        }
+        chain.chain().pages = 0;
+        assert_eq!(pass(&db, &chain).await.unwrap().many, many);
+        assert_eq!(chain.chain().pages, 2);
+    }
+
+    // Pages of failed ones cost a request each and count as such.
+    for _ in 0..((FEW + 1) * PAGE) {
+        chain.chain().push(&["a-stranger"], true);
+    }
+    chain.chain().pages = 0;
+    assert!(pass(&db, &chain).await.unwrap().many);
+    assert_eq!(chain.chain().pages, FEW + 1);
 }
 
 #[tokio::test]
@@ -660,11 +1223,14 @@ async fn an_incomplete_pass_keeps_the_cursor_and_the_next_one_misses_nothing() {
     recover(&mut chain.chain(), "bobby");
     let first = chain.push(&[&alice]);
     for _ in 0..PAGE {
-        chain.chain().push(&["a-stranger"], false);
+        chain.chain().push(&["a-stranger"], true);
     }
     chain.push(&[&bobby]);
 
-    // The second page of the history cannot be fetched.
+    // The second page of the history cannot be fetched, and no member can
+    // be read in its place.
+    let records = chain.chain().records.clone();
+    chain.chain().lagging = Some(records);
     chain.chain().fail_page = Some(1);
     assert!(matches!(
         pass(&db, &chain).await,
@@ -678,6 +1244,7 @@ async fn an_incomplete_pass_keeps_the_cursor_and_the_next_one_misses_nothing() {
     assert!(pass(&db, &chain).await.is_err());
     assert_eq!(cursor(&db).await.0, Some(start.clone()));
     chain.chain().fail_accounts = None;
+    chain.chain().lagging = None;
 
     // The pass stops in the middle of applying, as at a restart: one member
     // is already revoked, the cursor has not moved. Whoever ends the live
@@ -878,12 +1445,12 @@ async fn new_words_for_the_same_device_revoke_nobody() {
 }
 
 #[tokio::test]
-async fn a_transaction_that_cannot_be_read_stops_a_pass_until_the_feed_has_waited() {
+async fn every_member_answers_for_a_transaction_that_cannot_be_read() {
     let (db, chain) = (database().await, Fake::default());
     let alice = member(&db, &chain, "alice", 1).await;
     member(&db, &chain, "bobby", 2).await;
     member(&db, &chain, "clara", 3).await;
-    let start = chain.push(&["genesis"]);
+    chain.push(&["genesis"]);
     pass(&db, &chain).await.unwrap();
 
     // The words moved alice's nickname in a transaction the node cannot
@@ -893,20 +1460,10 @@ async fn a_transaction_that_cannot_be_read_stops_a_pass_until_the_feed_has_waite
     let newest = chain.push(&["a-stranger"]);
     chain.chain().fail_accounts = Some(gap);
 
-    // A gap: the pass is incomplete, as often as it is tried.
-    for _ in 0..2 {
-        assert!(matches!(
-            pass(&db, &chain).await,
-            Err(Incomplete::Registry(RegistryFailure::Unavailable))
-        ));
-    }
-    assert_eq!(cursor(&db).await.0, Some(start));
-    assert_eq!(mode(&db, "alice").await.0, "active");
-
-    // A feed that has waited reads every member instead, not older than the
-    // newest transaction: that answers for the one it could not read.
+    // Every member is read instead, not older than the newest transaction:
+    // that answers for the one that could not be read.
     chain.chain().reads.clear();
-    let done = pass_through(&db, &chain, &|_| {}).await.unwrap();
+    let done = pass(&db, &chain).await.unwrap();
     assert!(done.unread && !done.rebuilt);
     assert_eq!((done.transactions, done.reread), (2, 3));
     assert_eq!(done.revoked, vec!["alice".to_string()]);
@@ -927,11 +1484,8 @@ async fn a_transaction_that_cannot_be_read_stops_a_pass_until_the_feed_has_waite
     recover(&mut chain.chain(), "bobby");
     let later = chain.push(&["record-bobby"]);
     chain.chain().fail_accounts = Some(later);
-    chain.chain().fail_current = Some(0);
-    assert!(pass_through(&db, &chain, &|_| {}).await.is_err());
+    chain.chain().fail_current = Some(1);
+    assert!(pass(&db, &chain).await.is_err());
     assert_eq!(mode(&db, "bobby").await.0, "active");
-    assert_eq!(
-        pass_through(&db, &chain, &|_| {}).await.unwrap().revoked,
-        ["bobby"]
-    );
+    assert_eq!(pass(&db, &chain).await.unwrap().revoked, ["bobby"]);
 }

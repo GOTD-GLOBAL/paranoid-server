@@ -577,14 +577,14 @@ for typing and online, [signals](signals.md#the-engine)):
   `GET /v2/messages` at once on another connection, and only that request
   failing is a failure. Up to three waits in a row are repeated this way
   until one of them is answered (a `429 waiter_busy` answer counts).
-- A failure pauses the lane for 1 second, doubling up to 16 seconds, plus
-  up to 255 ms; the request after the pause does not wait, so its answer
+- A failure pauses the lane for 1 second, doubling up to 16 seconds (64
+  while the phone's storage takes no writes), plus up to 255 ms; the request after the pause does not wait, so its answer
   shows at once that the server is back. A failed wait doubles its own
   pause until a wait is answered, even when the short request after each
   failure succeeds. A network change abandons every request in flight, drops
   pooled connections and reconnects at once; a push wake ends a pause.
 - A `401` is followed by a login `status` round; a retired binding stops
-  the loop for good, as does a failed local save.
+  the loop for good, as does a stored state the build cannot read. A failed local save does not: the operation has not happened, and before a lane asks the server for anything, or signs a request, the phone writes its last saved state back. What the operation was to take back (the wake of a knock whose call is over, a group call's start or keys) goes then too, before anything is signed. A key or message of a group is sent only once this process has read the group's members and saved them, and after a group change that could not be saved only once they are read again; only a frame that may have reached the server goes again without that ([groups](groups.md)), and what follows a waiting key for the same phone goes at most 32 positions ahead of it.
 - The session is dropped on `401`, `session_exhausted` and a `404` without an error code (a server
   without the route), except on `POST /v3/routes` ([routes](routes.md#on-the-phone)). `404 push_disabled`
   and `404 turn_disabled` keep it; only these two codes mean that the server has no push service or

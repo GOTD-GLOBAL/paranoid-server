@@ -221,7 +221,7 @@ Each owner holds at most one consent, in the one place the owner keeps it.
   this very link and ticket (an answer to an earlier question of the same
   link does not count), or when the nickname, its record generation or the
   keys (kept only as a digest) differ from those of the question; with
-  `Storage` while a failed save keeps the owner's state frozen; with
+  `Storage` while the phone's storage takes no save of the owner's state; with
   `sign_in_consent_expired` once the 60 seconds are over; with the
   refusals of the request when the link, the nickname or a server no
   longer passes. Under the consent's lock it checks consent, link,

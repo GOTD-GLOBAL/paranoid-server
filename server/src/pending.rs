@@ -286,39 +286,92 @@ mod tests {
                     <= ceiling
             })
         };
+        use crate::identity_v3::{feed_share, FEED_RECORDS, FEED_REQUESTS, LOGIN_REQUESTS};
+        const ACCOUNTS: &str = "getMultipleAccounts";
+        const GENESIS: &str = "getGenesisHash";
         // Logins ask for both of their methods every 50 ms for three
-        // minutes under their ceilings (8 or 20 of a method, 60 in all); the
-        // feed asks for three methods every 100 ms under its own (30, 80).
+        // minutes under their ceilings (8 or 20 of a method); the feed asks
+        // for its four every 100 ms under its own, each counted apart.
         for burst in [8usize, 20] {
             let mut dispatches = Dispatches::new(interval);
             let mut sent: HashMap<&str, Vec<Duration>> = HashMap::new();
+            let mut logins: Vec<Duration> = Vec::new();
             let mut all = Vec::new();
             for n in 0..3600u64 {
                 let at = Duration::from_millis(50 * n);
-                let mut ask = |method: &'static str, of_method, of_all| {
-                    if dispatches.take(method, of_method, of_all, t + at).is_ok() {
+                let mut ask = |share: &str, method: &'static str, of_method, of_all| {
+                    let counted = format!("{share} {method}");
+                    let went = dispatches.take(&counted, of_method, of_all, t + at).is_ok();
+                    if went {
                         sent.entry(method).or_default().push(at);
                         all.push(at);
                     }
+                    went
                 };
-                ask("accounts", burst, 60);
-                ask("genesis", burst, 60);
+                ask("login", ACCOUNTS, burst, LOGIN_REQUESTS);
+                if ask("login", GENESIS, burst, LOGIN_REQUESTS) {
+                    logins.push(at);
+                }
                 if n % 2 == 0 {
-                    ask("accounts", 30, 80);
-                    ask("signatures", 30, 80);
-                    ask("transaction", 30, 80);
+                    for method in [
+                        ACCOUNTS,
+                        GENESIS,
+                        "getSignaturesForAddress",
+                        "getTransaction",
+                    ] {
+                        ask(
+                            "feed",
+                            method,
+                            feed_share(method, FEED_RECORDS),
+                            FEED_REQUESTS.1,
+                        );
+                    }
                 }
             }
             // What a public endpoint gives one address: 40 of a method and
-            // 100 in all; the server stays at 30 and 80.
+            // 100 in all.
             for (method, sent) in &sent {
-                assert!(holds(sent, 30), "{method} with {burst}");
+                assert!(holds(sent, 40), "{method} with {burst}");
             }
-            assert!(holds(&all, 80), "all with {burst}");
-            // Logins alone never pass their own ceiling of a method.
-            assert!(holds(&sent["genesis"], burst));
+            assert!(holds(&all, LOGIN_REQUESTS), "all with {burst}");
+            // Logins alone never pass their own ceiling of a method, and
+            // the feed at its most leaves them some of it.
+            assert!(holds(&logins, burst));
+            assert!(logins.len() >= 5 * 17, "{}", logins.len());
             // And the ceilings are used, not just kept.
             assert!(all.len() >= 80 * 17, "{}", all.len());
+        }
+        // One method at a time, so that the ceiling of all does not hide its
+        // own: the feed alone keeps to its share of the method and uses it,
+        // and with logins at their most the two stay within the 40.
+        for (method, share) in [
+            (ACCOUNTS, 20),
+            (GENESIS, 20),
+            ("getSignaturesForAddress", 30),
+            ("getTransaction", 30),
+        ] {
+            let mut dispatches = Dispatches::new(interval);
+            let (mut feed, mut both) = (Vec::new(), Vec::new());
+            for n in 0..3600u64 {
+                let at = Duration::from_millis(50 * n);
+                let counted = format!("feed {method}");
+                let (of_method, of_all) = (feed_share(method, FEED_RECORDS), FEED_REQUESTS.1);
+                if dispatches.take(&counted, of_method, of_all, t + at).is_ok() {
+                    feed.push(at);
+                    both.push(at);
+                }
+                let counted = format!("login {method}");
+                if share == 20
+                    && dispatches
+                        .take(&counted, 20, LOGIN_REQUESTS, t + at)
+                        .is_ok()
+                {
+                    both.push(at);
+                }
+            }
+            assert!(holds(&feed, share), "{method}");
+            assert!(feed.len() >= share * 17, "{method}: {}", feed.len());
+            assert!(holds(&both, 40), "{method}");
         }
     }
 
