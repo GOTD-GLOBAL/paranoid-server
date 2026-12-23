@@ -37,8 +37,19 @@ struct Chain {
     /// that serves accounts answers from.
     slot: u64,
     accounts_slot: u64,
+    /// The slot `getBalance` and `getAccountInfo` answer from; `getBalance`
+    /// names none when `nameless` is set.
+    balance_slot: u64,
+    record_slot: u64,
+    nameless: bool,
     /// Blockhashes the newest bank no longer takes.
     dead: Vec<String>,
+    /// What `sendTransaction` was given, base64, and whether the node
+    /// refuses to send.
+    sent: Vec<String>,
+    refuses: bool,
+    /// Times `sendTransaction` was called, refused ones too.
+    sends: usize,
 }
 
 fn honest() -> Chain {
@@ -50,7 +61,13 @@ fn honest() -> Chain {
         height: 10,
         slot: 500,
         accounts_slot: 500,
+        balance_slot: 500,
+        record_slot: 500,
+        nameless: false,
         dead: Vec::new(),
+        sent: Vec::new(),
+        refuses: false,
+        sends: 0,
     }
 }
 
@@ -158,16 +175,35 @@ fn deployed(binary: &[u8]) -> std::collections::HashMap<String, Value> {
 }
 
 async fn rpc(State(chain): State<Arc<Mutex<Chain>>>, Json(call): Json<Value>) -> Json<Value> {
+    if call["method"] == "sendTransaction" {
+        let mut chain = chain.lock().unwrap();
+        assert_eq!(call["params"][1]["encoding"], "base64");
+        assert_eq!(call["params"][1]["skipPreflight"], false);
+        assert_eq!(call["params"][1]["preflightCommitment"], "confirmed");
+        chain.sends += 1;
+        if chain.refuses {
+            return Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32002,"message":"no"}}));
+        }
+        chain
+            .sent
+            .push(call["params"][0].as_str().unwrap().to_owned());
+        return Json(json!({"jsonrpc":"2.0","id":1,"result":"signature"}));
+    }
     let chain = chain.lock().unwrap().clone();
     let result = match call["method"].as_str().unwrap() {
         "getGenesisHash" => json!(chain.genesis),
         "getLatestBlockhash" => json!({"value": chain.latest}),
-        "getBalance" => json!({"value": chain.balance}),
-        "getEpochInfo" => json!({"blockHeight": chain.height, "absoluteSlot": chain.slot}),
+        "getBalance" if chain.nameless => json!({"value": chain.balance}),
+        "getBalance" => json!({"context": {"slot": chain.balance_slot}, "value": chain.balance}),
+        "getEpochInfo" => {
+            // A node that keeps `minContextSlot` refuses to answer from an
+            // older bank; this one answers and names its slot.
+            json!({"blockHeight": chain.height, "absoluteSlot": chain.slot})
+        }
         "isBlockhashValid" => json!({"value": !chain
             .dead
             .contains(&call["params"][0].as_str().unwrap().to_owned())}),
-        "getAccountInfo" => json!({"value": chain
+        "getAccountInfo" => json!({"context": {"slot": chain.record_slot}, "value": chain
             .accounts
             .get(call["params"][0].as_str().unwrap())
             .cloned()
@@ -190,6 +226,7 @@ async fn rpc(State(chain): State<Arc<Mutex<Chain>>>, Json(call): Json<Value>) ->
 
 struct Service {
     url: String,
+    registrar: Arc<Registrar>,
     chain: Arc<Mutex<Chain>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -225,6 +262,8 @@ async fn start(db: &PgPool, chain: Chain, limits: Limits) -> Service {
     .unwrap()
     // The networks that have the profile program give the registrar this
     // (ADR-0034).
+    // A completion is sent at once here, not after the time a phone gets.
+    .finishing_after(std::time::Duration::from_millis(20))
     .with_profile(
         profile_pins(),
         registry_pins(),
@@ -238,15 +277,29 @@ async fn start(db: &PgPool, chain: Chain, limits: Limits) -> Service {
     .unwrap();
     let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", front.local_addr().unwrap());
-    let app = router(Arc::new(registrar));
+    let registrar = Arc::new(registrar);
+    let app = router(registrar.clone());
     Service {
         url,
+        registrar,
         chain,
         tasks: vec![
             tokio::spawn(async move { axum::serve(node, node_app).await.unwrap() }),
             tokio::spawn(async move { axum::serve(front, app).await.unwrap() }),
         ],
     }
+}
+
+/// Waits until the registrar has nothing in progress: no request, and no
+/// completion left to send.
+async fn settled(s: &Service) {
+    for _ in 0..1000 {
+        if s.registrar.in_flight() == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("the registrar did not settle");
 }
 
 async fn call(s: &Service, path: &str, body: Value) -> (u16, Value) {
@@ -970,6 +1023,51 @@ async fn a_completion_is_paid_only_for_a_request_that_is_due_and_costs_no_master
         )
         .await,
     );
+    // Nor is a completion paid for a blockhash too near its end for the
+    // registrar's own send: the chain is at height 10, and 40 blocks of
+    // life are asked for.
+    let short = prepared_until(&s, 12, 49).await;
+    let (status, v) = call(
+        &s,
+        "/v4/registrar/pay",
+        finish("alice", short, master, new_master),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (400, Some("blockhash_expired"))
+    );
+    // Nor by a height from a bank older than one this request has read
+    // (a node that lags shows the blockhash more life than it has), nor
+    // when the node names no slot to hold the height against.
+    let good = prepared_until(&s, 13, 200).await;
+    for (balance_slot, record_slot, nameless) in
+        [(501, 500, false), (500, 501, false), (500, 500, true)]
+    {
+        {
+            let mut chain = s.chain.lock().unwrap();
+            chain.balance_slot = balance_slot;
+            chain.record_slot = record_slot;
+            chain.nameless = nameless;
+        }
+        let (status, v) = call(
+            &s,
+            "/v4/registrar/pay",
+            finish("alice", good, master, new_master),
+        )
+        .await;
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (503, Some("registrar_unavailable")),
+            "{balance_slot} {record_slot} {nameless}"
+        );
+    }
+    {
+        let mut chain = s.chain.lock().unwrap();
+        chain.balance_slot = 500;
+        chain.record_slot = 500;
+        chain.nameless = false;
+    }
     // Nothing of that was charged.
     let charged: i64 = sqlx::query_scalar("SELECT count(*) FROM registrar_signed")
         .fetch_one(&db)
@@ -978,10 +1076,15 @@ async fn a_completion_is_paid_only_for_a_request_that_is_due_and_costs_no_master
     assert_eq!(charged, 0);
 
     // The request that is due is paid for, also seven times over with new
-    // blockhashes up to the record's own allowance of six.
+    // blockhashes up to the record's own allowance of six. Each completion
+    // is whole with the registrar's signature, and the registrar sends it
+    // itself after a while: whoever asked need not. The asker has the
+    // signature also when the node then refuses to send.
     let program = base58_decode32(PROGRAM).unwrap();
     let registrar = pair(9).1;
+    assert!(s.chain.lock().unwrap().sent.is_empty());
     for byte in 5..11u8 {
+        s.chain.lock().unwrap().refuses = byte == 10;
         let hash = prepared(&s, byte).await;
         let (status, v) = call(
             &s,
@@ -993,15 +1096,38 @@ async fn a_completion_is_paid_only_for_a_request_that_is_due_and_costs_no_master
         let message =
             registry_tx::finish_master(&program, &registrar, &master, &new_master, "alice", &hash)
                 .unwrap();
-        signature::UnparsedPublicKey::new(&signature::ED25519, registrar)
-            .verify(
-                &message,
-                &STANDARD
-                    .decode(v["registrar_signature"].as_str().unwrap())
-                    .unwrap(),
-            )
+        let signed = STANDARD
+            .decode(v["registrar_signature"].as_str().unwrap())
             .unwrap();
+        signature::UnparsedPublicKey::new(&signature::ED25519, registrar)
+            .verify(&message, &signed)
+            .unwrap();
+        // Sent after the answer, each once; the tenth the node refuses.
+        let attempts = usize::from(byte - 4);
+        settled(&s).await;
+        assert_eq!(s.chain.lock().unwrap().sends, attempts);
+        let sent = s.chain.lock().unwrap().sent.clone();
+        assert_eq!(sent.len(), attempts.min(5));
+        if byte < 10 {
+            let whole = registry_tx::transaction(&message, &[signed.try_into().unwrap()]).unwrap();
+            assert_eq!(sent.last(), Some(&STANDARD.encode(whole)));
+        }
+        // The same message asked for again is the same signature, and is
+        // not sent a second time.
+        if byte == 5 {
+            let (status, again) = call(
+                &s,
+                "/v4/registrar/pay",
+                finish("alice", hash, master, new_master),
+            )
+            .await;
+            assert_eq!(status, 200, "{again}");
+            assert_eq!(again["registrar_signature"], v["registrar_signature"]);
+            settled(&s).await;
+            assert_eq!(s.chain.lock().unwrap().sends, 1);
+        }
     }
+    s.chain.lock().unwrap().refuses = false;
     let hash = prepared(&s, 11).await;
     let (status, v) = call(
         &s,
@@ -1024,4 +1150,8 @@ async fn a_completion_is_paid_only_for_a_request_that_is_due_and_costs_no_master
     )
     .await;
     assert_eq!(status, 200, "{v}");
+    // A change that somebody else must sign too is the asker's to send.
+    settled(&s).await;
+    assert_eq!(s.chain.lock().unwrap().sent.len(), 5);
+    assert_eq!(s.chain.lock().unwrap().sends, 6);
 }

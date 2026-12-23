@@ -116,7 +116,7 @@ of the matching builder with the registrar as payer:
 | `recover` | `master`, `device`, `pending` (the requested master key, only when a request is pending), `master_signature` | master |
 | `request` | `device`, `new_master`, `device_signature`, `new_master_signature` | device and new master |
 | `cancel` | `master`, `new_master`, `master_signature` | master |
-| `finish` | `old_master`, `new_master` | none: anyone may finish a request whose delay has passed. The registrar first reads the finalized record and pays only when it holds `old_master` and a request for `new_master` that is due (`409 request_not_due` otherwise); what it pays is charged to the record, not to a master key |
+| `finish` | `old_master`, `new_master` | none: anyone may finish a request whose delay has passed. The registrar first reads the finalized record and pays only when it holds `old_master` and a request for `new_master` that is due (`409 request_not_due` otherwise); what it pays is charged to the record, not to a master key. Its own signature is all a completion needs, so the registrar also sends the transaction itself, one attempt for a message, five seconds after its answer, whatever the asker did with the signature: a node that already sees the request carried out does not send it. For that it signs a completion only for a blockhash that has 40 blocks of life left (`400 blockhash_expired` otherwise, nothing charged). That a completion landed is known only from the finalized record |
 
 The registrar refuses (`error`): a name that is not canonical
 (`invalid_name`) or, for a registration, is protected (`name_protected`,

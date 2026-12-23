@@ -61,7 +61,7 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 | `PUT /v3/admin/server/update/<digest>/<index>`, `POST /v3/admin/server/update` | session, administrator; the order also by the administration key | Upload the server payload the app carries, then order the root helper to install it ([below](#updating-the-server-from-the-app)) |
 | `POST /v4/registrar/prepare` | none | Registrar address, registry program and a blockhash; only with a registrar key ([identity](../protocol/identity.md#registrar)) |
 | `POST /v4/registrar/register` | master key signature | The registrar's signature for one nickname registration; only with a registrar key |
-| `POST /v4/registrar/pay` | the signatures of the nickname's keys | The registrar's signature as fee payer of one change of a nickname (move to a new phone, request for new words, its cancelling or finishing); only with a registrar key |
+| `POST /v4/registrar/pay` | the signatures of the nickname's keys | The registrar's signature as fee payer of one change of a nickname (move to a new phone, request for new words, its cancelling or finishing); a finishing, which needs no other signature, the registrar also sends to the network itself ([identity](../protocol/identity.md)); only with a registrar key |
 | `POST /v4/registrar/profile` | the signature of the nickname's device key | The registrar's signature as fee payer of one `SetProfile`: the digest of a photo's manifest, or its removal ([profile](../protocol/profile.md#paid-by-the-registrar)); only with a registrar key and on a network whose profile program is turned on in the code (Mainnet and Devnet) |
 | `GET /v2/updates/android`, `GET /v2/updates/android/apk/{sha256}` | none | APK feed; only with `PARANOID_ANDROID_UPDATE_ROOT`. Production clients use the static feed on `paranoid.global` instead. |
 
@@ -442,7 +442,7 @@ its own user, database, unit and certificate, is
 | `PARANOID_REGISTRAR_KEYPAIR_FILE` | yes | Solana keypair JSON that must be the registrar key of the network's registry program |
 | `PARANOID_REGISTRAR_PER_HOUR`, `PARANOID_REGISTRAR_PER_DAY` | no | As for the server |
 | `PARANOID_NETWORK` | no | `mainnet` by default, `devnet` for tests |
-| `PARANOID_REGISTRY_RPC` | no | The Solana RPC the registrar reads and asks for blockhashes; the network's public endpoint when unset. A URL that holds an access key is a secret, set in the host's environment file |
+| `PARANOID_REGISTRY_RPC` | no | The Solana RPC the registrar reads, asks for blockhashes and sends the finishing of a request for new words to (`sendTransaction`); the network's public endpoint when unset. A URL that holds an access key is a secret, set in the host's environment file |
 
 `SIGUSR1` drains the registrar, in it and in a server with a registrar
 key: from then on it hands out no blockhash (`503 registrar_draining`),
@@ -456,7 +456,7 @@ request is in progress, its answer included; from then on every request is
 refused at once with the same answer. A drained process stays drained
 until it is restarted. `paranoid-registrar` stops on `SIGTERM` (as
 `systemctl stop` sends it) gracefully: it takes no new connection and lets
-the answers in progress finish, for up to 15 seconds. `SIGHUP` (`systemctl reload`) makes
+the answers in progress finish, for up to 15 seconds, and then gives a transaction it is about to send itself (the finishing of a request for new words) up to 15 seconds more. `SIGHUP` (`systemctl reload`) makes
 `paranoid-registrar` load its certificate and key again from the same files,
 without a restart, so that renewing the certificate loses no blockhash it
 handed out: the journal says `registrar certificate reloaded`, or `registrar

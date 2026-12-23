@@ -182,6 +182,22 @@ fn decide_profile(
     Ok(())
 }
 
+/// How long after its answer the registrar sends a completion it signed:
+/// a transaction the asker sent at once is in a confirmed bank by then, so
+/// the node that checks the registrar's copy sees the request carried out.
+const FINISH_AFTER: Duration = Duration::from_secs(5);
+/// A completion is signed only while its blockhash has this many blocks of
+/// life left, by the height of the confirmed bank: the registrar's own send
+/// comes `FINISH_AFTER` later (13 blocks at their fastest) and the node
+/// must still pass it on.
+const FINISH_BLOCKS: u64 = 40;
+
+/// Whether a blockhash that is valid up to block height `last_valid` leaves
+/// a completion signed at block height `height` the time to be sent.
+fn lasting(last_valid: u64, height: u64) -> bool {
+    last_valid.saturating_sub(height) >= FINISH_BLOCKS
+}
+
 pub type Charging<'a> = Pin<Box<dyn Future<Output = Result<Charge, Refused>> + Send + 'a>>;
 
 /// What the registrar has signed in the last day: every distinct message is a
@@ -467,6 +483,9 @@ struct State_ {
     /// The last block height at which each of them is valid, as the RPC
     /// said when it was handed out.
     last_valid: HashMap<[u8; 32], u64>,
+    /// The completions that are sent or about to be, by their signature,
+    /// and when that was noted (`Registrar::plan`).
+    planned: HashMap<[u8; 64], Instant>,
     /// When the RPC's cluster was last seen to be the pinned one.
     genesis_checked: Option<Instant>,
     /// When the chain was read for a `SetProfile`, within the last ten
@@ -492,6 +511,9 @@ pub struct Registrar {
     /// network has one (ADR-0034), and the budget for it.
     profile: Option<ProfilePins>,
     profile_limits: ProfileLimits,
+    /// How long after its answer the registrar sends a completion it signed
+    /// (`complete`): `FINISH_AFTER`, unless a test sets it.
+    finish_after: Duration,
     /// Requests that may sign, in progress (`signing`): a draining
     /// registrar is drained only once none is left.
     signing: Arc<AtomicUsize>,
@@ -673,6 +695,7 @@ impl Registrar {
             state: Mutex::new(State_::default()),
             profile: None,
             profile_limits: ProfileLimits::default(),
+            finish_after: FINISH_AFTER,
             signing: Arc::new(AtomicUsize::new(0)),
         })
     }
@@ -751,6 +774,77 @@ impl Registrar {
             return Err(draining());
         }
         Ok(signing)
+    }
+
+    /// Sends a completion it signed this long after the answer, in place
+    /// of `FINISH_AFTER`.
+    pub fn finishing_after(mut self, wait: Duration) -> Self {
+        self.finish_after = wait;
+        self
+    }
+
+    /// Notes that the completion with `signature` is to be sent, and tells
+    /// whether it was not noted before: the same message asked for again is
+    /// the same signature and is sent once. Kept for as long as a blockhash
+    /// may be signed for, and not across a restart, after which a message
+    /// asked for again is sent once more.
+    fn plan(&self, signature: &[u8; 64], now: Instant) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        state.planned.retain(|_, planned| in_window(*planned, now));
+        state.planned.insert(*signature, now).is_none()
+    }
+
+    /// Fails with `blockhash_expired` unless `blockhash` leaves a
+    /// completion the time to be sent (`lasting`), by the height of the
+    /// confirmed bank: the registrar sends a completion itself (`complete`),
+    /// and one whose blockhash is near its end would be charged and never
+    /// sent. `min_slot` is the newest slot this request has read a bank of.
+    /// A blockhash handed out without a height never counts as expired.
+    async fn lasts(&self, blockhash: &[u8; 32], at: Instant, min_slot: u64) -> Result<(), Failure> {
+        let last_valid = {
+            let state = self.state.lock().map_err(|_| unavailable())?;
+            // Only for a blockhash the registrar handed out, as `signed`
+            // checks again before it charges.
+            if !state
+                .issued
+                .get(blockhash)
+                .is_some_and(|issued| in_window(*issued, at))
+            {
+                return Err(bad("unknown_blockhash"));
+            }
+            state.last_valid.get(blockhash).copied()
+        };
+        let Some(last_valid) = last_valid else {
+            return Ok(());
+        };
+        // Not from a bank older than the one this request has already
+        // read: a node that lags behind would show the blockhash more life
+        // than it has.
+        let epoch = self
+            .rpc(
+                "getEpochInfo",
+                json!([{"commitment":"confirmed","minContextSlot":min_slot}]),
+            )
+            .await?;
+        if epoch["absoluteSlot"]
+            .as_u64()
+            .is_none_or(|slot| slot < min_slot)
+        {
+            return Err(unavailable());
+        }
+        let height = epoch["blockHeight"].as_u64().ok_or_else(unavailable)?;
+        match lasting(last_valid, height) {
+            true => Ok(()),
+            false => Err(bad("blockhash_expired")),
+        }
+    }
+
+    /// Counts what a request that was let in still does after its answer.
+    fn continued(&self) -> Signing {
+        self.signing.fetch_add(1, Ordering::SeqCst);
+        Signing(self.signing.clone())
     }
 
     /// Requests in progress, their answers included.
@@ -1171,20 +1265,20 @@ impl Registrar {
             .expect("Ed25519 signature"))
     }
 
-    /// The registrar's signature as fee payer of a change to an existing
-    /// nickname: a recovery, a request for new words, its cancellation or its
+    /// The message of a change to an existing nickname and the registrar's
+    /// signature over it as fee payer: a recovery, a request for new words, its cancellation or its
     /// completion (ADR-0027). The registrar approves nothing here, the program
     /// decides by the nickname's own keys; it only pays, so that a person does
     /// not need SOL to keep a nickname. As for a registration it rebuilds the
     /// message itself with itself as fee payer, requires every other signer's
     /// signature over exactly that message, signs only for a blockhash it
     /// handed out, and charges the transaction to the key that asks.
-    pub(crate) async fn pay(
+    async fn signed(
         &self,
         change: &Change<'_>,
         at: Instant,
         now: i64,
-    ) -> Result<[u8; 64], Failure> {
+    ) -> Result<(Vec<u8>, [u8; 64]), Failure> {
         canonical_name(change.name).map_err(|_| bad("invalid_name"))?;
         let payer = &self.registrar;
         let (message, signed, charged) = match &change.kind {
@@ -1298,12 +1392,50 @@ impl Registrar {
         self.ledger
             .charge(&charged, &digest, self.limits, now)
             .await?;
-        Ok(self
+        let signature = self
             .key
             .sign(&message)
             .as_ref()
             .try_into()
-            .expect("Ed25519 signature"))
+            .expect("Ed25519 signature");
+        Ok((message, signature))
+    }
+
+    /// The signature alone.
+    #[cfg(test)]
+    pub(crate) async fn pay(
+        &self,
+        change: &Change<'_>,
+        at: Instant,
+        now: i64,
+    ) -> Result<[u8; 64], Failure> {
+        Ok(self.signed(change, at, now).await?.1)
+    }
+
+    /// Sends a completion the registrar signed. Its own signature is the
+    /// only one a `FinishMaster` needs, so the transaction is whole here,
+    /// and a completion the registrar paid for does not depend on the asker
+    /// sending it. The asker goes first: the registrar waits
+    /// `finish_after`. The node checks the transaction against the newest
+    /// bank most of the cluster has voted for, which shows a completion
+    /// that has landed meanwhile, the asker's copy of this one or another:
+    /// the registrar's is then not sent and costs nothing. It is one
+    /// attempt for a message, however often the message is asked for
+    /// (`plan`): the node sends it on until its blockhash ends, which
+    /// `lasts` keeps ahead, and a node that refuses it is not asked again. Only the finalized record says that a completion landed.
+    async fn complete(&self, message: &[u8], signature: &[u8; 64]) {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        tokio::time::sleep(self.finish_after).await;
+        let Ok(transaction) = registry_tx::transaction(message, &[*signature]) else {
+            return;
+        };
+        let _ = self
+            .rpc(
+                "sendTransaction",
+                json!([STANDARD.encode(transaction), {"encoding":"base64",
+                    "skipPreflight":false,"preflightCommitment":"confirmed"}]),
+            )
+            .await;
     }
 
     /// Fails unless the finalized record of `name` holds `old_master` and a
@@ -1311,13 +1443,14 @@ impl Registrar {
     /// only then can `FinishMaster` succeed, and only then does the
     /// registrar pay for it. Nobody signs a completion, so without this
     /// anybody could spend the registrar's budget on transactions that fail.
+    /// Gives the slot of the bank the record was read from.
     async fn due(
         &self,
         name: &str,
         old_master: &[u8; 32],
         new_master: &[u8; 32],
         now: i64,
-    ) -> Result<(), Failure> {
+    ) -> Result<u64, Failure> {
         use base64::{engine::general_purpose::STANDARD, Engine};
         use paranoid_key_protocol::registry_v2::{name_address, NameRecord};
         let not_due = || Failure(StatusCode::CONFLICT, "request_not_due");
@@ -1328,6 +1461,7 @@ impl Registrar {
                 json!([base58_encode(&address), {"commitment":"finalized","encoding":"base64"}]),
             )
             .await?;
+        let slot = reply["context"]["slot"].as_u64().ok_or_else(unavailable)?;
         let account = &reply["value"];
         if account.is_null() {
             return Err(not_due());
@@ -1346,7 +1480,7 @@ impl Registrar {
                     && pending.master == *new_master
                     && pending.effective() <= now =>
             {
-                Ok(())
+                Ok(slot)
             }
             _ => Err(not_due()),
         }
@@ -1603,9 +1737,30 @@ async fn pay(
         new_master,
     } = &change.kind
     {
-        r.due(change.name, old_master, new_master, unix()).await?;
+        let record = r.due(change.name, old_master, new_master, unix()).await?;
+        // Before anything is charged: asked for again with a new blockhash.
+        // The height is asked of a bank no older than the newest this
+        // request has read, and a node that names no slot is not trusted
+        // with it.
+        let seen = balance["context"]["slot"]
+            .as_u64()
+            .ok_or_else(unavailable)?
+            .max(record);
+        r.lasts(&change.blockhash, Instant::now(), seen).await?;
     }
-    let signature = r.pay(&change, Instant::now(), unix()).await?;
+    let (message, signature) = r.signed(&change, Instant::now(), unix()).await?;
+    if matches!(change.kind, Kind::Finish { .. }) && r.plan(&signature, Instant::now()) {
+        // After the answer, not before it: the asker has the signature
+        // however long the node takes. It is the rest of this request, which
+        // was let in already, and is counted as in progress until it ends,
+        // so that a draining registrar waits for it.
+        let signing = r.continued();
+        let r = r.clone();
+        tokio::spawn(async move {
+            r.complete(&message, &signature).await;
+            drop(signing);
+        });
+    }
     Ok(Json(json!({
         "registrar": r.address(),
         "registrar_signature": STANDARD.encode(signature),
@@ -2974,5 +3129,24 @@ mod tests {
             device: pair(50).1,
         };
         assert!(own.ask(&r, "alice", [5; 32], NOW).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_completion_needs_a_blockhash_with_life_left_and_is_planned_once() {
+        use super::{lasting, BLOCKHASH_SECONDS, FINISH_BLOCKS};
+        assert!(lasting(100 + FINISH_BLOCKS, 100));
+        assert!(!lasting(99 + FINISH_BLOCKS, 100));
+        assert!(!lasting(100, 101));
+        let r = registrar(Limits {
+            per_hour: 10,
+            per_day: 10,
+            reserve: 0,
+        });
+        // The same message is planned for sending once, until no blockhash
+        // of that time can be signed for any more.
+        let signature = [7u8; 64];
+        assert!(r.plan(&signature, mono(NOW)));
+        assert!(!r.plan(&signature, mono(NOW + 1)));
+        assert!(r.plan(&signature, mono(NOW + BLOCKHASH_SECONDS as i64 + 1)));
     }
 }

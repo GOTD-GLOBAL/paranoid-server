@@ -121,6 +121,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .await?,
     );
     crate::registrar::drain_on_signal(registrar.clone())?;
+    let working = registrar.clone();
     let app = entrance::admitted(
         crate::registrar::router(registrar),
         crate::ingress::Ingress::new(REQUESTS_PER_SECOND, REQUESTS_PER_SECOND),
@@ -143,7 +144,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let first = std::net::TcpListener::bind(address)?;
-    entrance::serve(app, accept, first, standard, Some(handle)).await
+    let served = entrance::serve(app, accept, first, standard, Some(handle)).await;
+    // What a request still does after its answer (a completion the
+    // registrar sends itself) is given the same time to end.
+    let until = std::time::Instant::now() + Duration::from_secs(STOP_SECONDS);
+    while working.in_flight() > 0 && std::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    served
 }
 
 /// What a registrar's database holds.
