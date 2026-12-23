@@ -258,5 +258,24 @@
         "После сбоя чтения реестра сервер может надолго перестать подключать телефоны."
       ]
     }
+  },
+  {
+    "release": 43,
+    "new": {
+      "en": [
+        "The server's database keeps its version of PostgreSQL when a newer one appears on the host."
+      ],
+      "ru": [
+        "База сервера остаётся на своей версии PostgreSQL, когда на машине появляется более новая."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "Without this update the server may not start after a reboot once a newer PostgreSQL is on the host."
+      ],
+      "ru": [
+        "Без этого обновления сервер может не запуститься после перезагрузки, если на машине появится новый PostgreSQL."
+      ]
+    }
   }
 ]

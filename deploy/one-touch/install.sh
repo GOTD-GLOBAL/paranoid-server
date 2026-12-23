@@ -146,6 +146,7 @@ done
 # <<< addresses
 OPT=/opt/paranoid
 PGETC=/etc/postgresql
+PGLIB=/usr/lib/postgresql
 # A trial (#439), named now or kept in the configuration from an earlier run, needs a
 # server that knows it (release 21 or later): an older one would go on admitting new
 # members after the end. A kept end that is not Unix seconds stops the run here, before
@@ -220,6 +221,14 @@ if [ ! -f "$ETC/identity.env" ] && [ ! -s "$DONE" ] && [ ! -s "$PENDING" ]; then
     fi
   done
 fi
+# The version that made the server's database, empty when there is none yet. Read before any
+# record of packages below: a run that stops here leaves none.
+DB_MAJOR=""
+if [ -e "$BASE/pgdata/PG_VERSION" ]; then
+  DB_MAJOR=$(cat "$BASE/pgdata/PG_VERSION")
+  [[ "$DB_MAJOR" =~ ^[1-9][0-9]*$ ]] \
+    || { log "$BASE/pgdata/PG_VERSION does not name a PostgreSQL version; the server was not changed"; exit 1; }
+fi
 install -d -m 0755 "$OPT"
 DPKG=$(dpkg-query -W -f='${Package} ${db:Status-Status}\n') \
   || { log "cannot list the installed packages; nothing was changed"; exit 1; }
@@ -237,15 +246,35 @@ fi
 if ! pending coturn && ! grep -q '^coturn installed$' <<<"$DPKG"; then
   echo coturn >> "$PENDING"
 fi
-# A fresh VPS often runs unattended upgrades right after boot; wait for its dpkg lock.
-APT=(apt-get -o DPkg::Lock::Timeout=900)
-# `update` takes the lists lock, which the timeout above may not cover: retry.
-for attempt in $(seq 1 60); do
-  "${APT[@]}" update -qq && break
-  [ "$attempt" = 60 ] && { log "apt-get update keeps failing"; exit 1; }
-  sleep 10
+# A database is opened only by the major version of PostgreSQL that made it. An installed
+# server needs that version's own package; `postgresql`, which stands for the newest
+# version, would bring a second one beside it. Only a new database takes the newest.
+TOOLS=(coturn ufw openssl curl iproute2 unattended-upgrades bind9-dnsutils)
+if [ -n "$DB_MAJOR" ]; then
+  # The client's programs are a package of their own, and this script needs them too.
+  DATABASE=("postgresql-$DB_MAJOR" "postgresql-client-$DB_MAJOR")
+else
+  DATABASE=(postgresql)
+fi
+MISSING=()
+for package in "${DATABASE[@]}" "${TOOLS[@]}"; do
+  grep -qxF "$package installed" <<<"$DPKG" || MISSING+=("$package")
 done
-"${APT[@]}" install -y -qq postgresql coturn ufw openssl curl iproute2 unattended-upgrades bind9-dnsutils >/dev/null
+# With everything installed the package manager is not asked: an update of the server does
+# not depend on it or on a mirror. Newer builds of these packages are the host's own
+# updates' to bring.
+if [ "${#MISSING[@]}" -gt 0 ]; then
+  # A fresh VPS often runs unattended upgrades right after boot; wait for its dpkg lock.
+  APT=(apt-get -o DPkg::Lock::Timeout=900)
+  # `update` takes the lists lock, which the timeout above may not cover: retry.
+  for attempt in $(seq 1 60); do
+    "${APT[@]}" update -qq && break
+    [ "$attempt" = 60 ] && { log "apt-get update keeps failing; not installed: ${MISSING[*]}"; exit 1; }
+    sleep 10
+  done
+  "${APT[@]}" install -y -qq "${MISSING[@]}" >/dev/null \
+    || { log "cannot install: ${MISSING[*]}; the server was not changed"; exit 1; }
+fi
 STUCK=""
 for package in postgresql coturn; do
   pending "$package" || continue
@@ -292,7 +321,26 @@ if [ -n "$KEPT_REALM" ]; then
     || { log "$ETC/tls/server.crt does not name the realm's address $KEPT_IP"; exit 2; }
 fi
 # <<< kept key
-PGBINS=$(ls -d /usr/lib/postgresql/*/bin); PGBIN=$(sort -V <<<"$PGBINS" | tail -n 1)
+# >>> database version (crates/engine/tests/install.rs runs this block with stand-in tools)
+# The programs of the database's own version, or of the newest server on the host for a
+# new database (a directory with only the client's programs is no server). Without them the
+# run stops here, before the server changes: another version's would not start on this data.
+if [ -z "$DB_MAJOR" ]; then
+  SERVERS=$(compgen -G "$PGLIB/*/bin/postgres" || true)
+  DB_MAJOR=$(sed -E 's|.*/([^/]+)/bin/postgres$|\1|' <<<"$SERVERS" | sort -V | tail -n 1)
+fi
+PGBIN="$PGLIB/$DB_MAJOR/bin"
+for program in postgres initdb createdb psql pg_isready; do
+  [ -n "$DB_MAJOR" ] && [ -x "$PGBIN/$program" ] \
+    || { log "PostgreSQL ${DB_MAJOR:-server} ($program) is not in $PGLIB: the database needs that version; the server was not changed"; exit 1; }
+done
+# The package manager does not know that a database of ours needs this version, and takes
+# it for unused once the distribution moves to a newer one: `apt-get autoremove` would
+# delete it. The same goes for a tool that was here before as another package's dependency.
+# A host where the mark cannot be made is still updated.
+apt-mark manual "postgresql-$DB_MAJOR" "${TOOLS[@]}" >/dev/null 2>&1 \
+  || log "cannot mark as needed, keep installed: postgresql-$DB_MAJOR ${TOOLS[*]}"
+# <<< database version
 
 log "users and directories"
 id paranoid >/dev/null 2>&1 || useradd --system --home-dir "$BASE" --shell /usr/sbin/nologin paranoid
@@ -410,6 +458,10 @@ ReadWritePaths=$BASE
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
+# A database that would not start under the earlier unit (another version's programs) took
+# the server down with it, over and over. systemd counts those starts and refuses the next
+# ones for a while; what this run starts is not to pay for them.
+systemctl reset-failed paranoid-postgres.service paranoid-server.service 2>/dev/null || true
 systemctl enable --now paranoid-postgres.service >/dev/null
 for _ in $(seq 1 100); do runuser -u paranoid -- "$PGBIN/pg_isready" -h "$SOCK" -q && break; sleep 0.1; done
 runuser -u paranoid -- "$PGBIN/pg_isready" -h "$SOCK" -q || { log "PostgreSQL did not start"; exit 1; }
