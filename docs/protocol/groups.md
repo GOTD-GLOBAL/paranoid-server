@@ -559,8 +559,8 @@ messages (ADR-0032,
   also gives the messages it has their place in the chain.
 - An `edit` or `delete` frame asks the server for no push wake
   (`wake: none` in `send`).
-- A frame that makes the snapshot no larger is taken also into a full one,
-  within the hard limit; a deletion being queued, sealed, sent and settled
+- A frame that makes the snapshot no larger is taken also into a full one, within the hard limit; any other
+  [waits on the server](messaging.md#client-state-rules), or is refused if its key has not come. A deletion being queued, sealed, sent and settled
   may use the reserve kept for refusals.
 
 The sender's core takes `group_edit_v1 {group, target_id, text, now_ms}` and

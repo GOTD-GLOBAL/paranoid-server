@@ -580,14 +580,14 @@ one, and `finish_album` changes nothing.
   client engine's version 4 wrapper). Older formats are refused, not
   migrated.
 - The sealed snapshot, the version 4 wrapper with the core state inside,
-  holds at most 8 MiB. The core keeps the state 1 KiB below that, room for
-  the wrapper (realm, pin, token). Anything that grows the state (texts,
-  contacts, keys, receipts, queued envelopes) must also leave 80 KiB free ([device lists](devices.md#in-the-client-core) 64);
-  an operation that would not is refused with `local_state_full`, and an
-  incoming message that would not is refused the same way. The last 64 KiB are
-  kept for recording refused incoming messages: the refusal and the cursor
-  are always stored, so a full snapshot never stops receiving. The refusal
-  log keeps the last 64 notices. If a snapshot written before this rule
+  holds at most 8 MiB. The core keeps the state 1 KiB below that, room for the wrapper (realm, pin, token).
+  Anything that grows the state (texts, contacts, keys, receipts, queued envelopes) must also leave 80 KiB free ([device lists](devices.md#in-the-client-core) 64);
+  an operation that would not is refused with `local_state_full`. An incoming message that would not is not refused:
+  `receive_v2` fails with that code and stores nothing, and the message and all behind it wait on the server
+  (ADR-0074, "Moving" 2). One that makes the state no larger is taken; a group's frame whose
+  key has not come is refused (`group_key_missing`), since the key may stand behind it. The engine says that messages wait
+  (`Engine::chats_full`), stays online, and asks again when the state got smaller, at a start or a catch-up, and after pauses from a second (off the screen from a minute, whatever got smaller, so that a push wake does not read on by itself) to ten minutes. The last 64 KiB are kept for refusals for another reason, always stored with their cursor.
+  The refusal log keeps the last 64 notices. If a snapshot written before this rule
   has no room left, room for the count and the cursor, with 16 bytes to
   spare for their next digit, is taken first from the oldest notices (the
   new one included) and then from the oldest entries of the replay ledger, except those of attachments whose receipt waits for the download.
