@@ -171,8 +171,7 @@ a reaction to a message that is not in the conversation as
 change nothing (`reaction_unchanged`). The sender's own reaction shows at
 once, before the envelope is sent. Like a call control, an accepted
 reaction keeps no row in the replay ledger (the cursor alone refuses it
-again), so reactions never use up the 1000 rows a contact has for texts and
-receipts. The envelope asks for no push wake
+again). The envelope asks for no push wake
 (`wake: none`): the other phone learns of the reaction when it next reads
 its inbox. An app version without reactions refuses the message as
 `invalid_plaintext` and shows nothing.
@@ -591,10 +590,10 @@ one, and `finish_album` changes nothing.
   has no room left, room for the count and the cursor, with 16 bytes to
   spare for their next digit, is taken first from the oldest notices (the
   new one included) and then from the oldest entries of the replay ledger, except those of attachments whose receipt waits for the download.
-  A ledger entry only tells an exact re-delivery of an old message from a
-  conflicting one; every sequence at or below the cursor is refused either
-  way. History, keys, contacts and queued envelopes are never given up, so
+  History, keys, contacts and queued envelopes are never given up, so
   a snapshot at the limit that has never received a message cannot record
   the refusal.
+- A conversation has no limit of messages. Whenever the core reads a state it drops the entries of the replay ledger but those of attachments whose receipt waits for the download and the newest 64 others of all contacts. An entry only tells an exact re-delivery from a conflicting one: every sequence at or below the cursor is refused either way, and so is a text or attachment the history has under a new sequence (`conflicting_replay`).
+  It drops what a receipt is checked against once the message is delivered or deleted for good, but never below two in all, from which `wrote` is read. A receipt of such a message is taken and changes nothing; one of a message the phone does not know as its own is refused (`unknown_receipt`). Of each kind a contact has at most 1000: further attachments of theirs are then refused (`invalid_or_full_inbox`), and an own text or attachment (`local_history_full`).
 - The sizes above are those of the core's own encoding, which the client
   engine stores unchanged on every platform.
