@@ -522,9 +522,9 @@ request cut short (`open`) counts as not sent, a silent server is left until the
 round, leaving or adding a server forgets its answers, and `avatar_unknown` for a file
 ends what the server allowed and has it asked again, as another photo in that read does.
 
-`faces_seen()` counts the changes of the photos' state since the start; when a
-noted look, the daily read or a photo of the round moved it, the screens are told
-(`conversations_changed`) and the apps read `person_photos` again at once.
+`faces_seen()` counts the changes of the photos' state since the start, all photos going
+off or on included; when a noted look, the daily read or a photo of the round moved it, the
+screens are told (`conversations_changed`) and the apps read `person_photos` again at once.
 
 `person_photos(wants)` gives, for each nickname and server asked for, the manifest
 digest and `small`, without the file for a photo the caller names as held
@@ -533,7 +533,7 @@ screens, where an answer of any of its current servers counts. It reads only wha
 the phone keeps, however long ago the profile was read or the server answered. It
 shows the photo the profile names when its files are kept. Until they arrive it
 shows the photo kept before, but only when the profile's serial is the next after
-that photo's. A removal (no digest) shows the letter at once. The files are kept
+that photo's. A removal (no digest) shows the letter at once. `caller_photos()` names, for a copy outside the app (iOS client), the photos each person may show now and the conversations whose server allows them; it opens no file and fails when a joined server cannot be read, so neither is taken for a photo that is gone. The files are kept
 in owner-level slots `face_<digits>` (the manifest and `small`) and
 `facel_<digits>` (`large`), with the first 24 hex digits of the manifest digest. A
 file is used only when the whole digest and the manifest's checks match. Members
