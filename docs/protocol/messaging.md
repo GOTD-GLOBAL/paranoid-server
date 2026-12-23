@@ -210,7 +210,7 @@ go, so it is smaller than the message, and the engine never shows it. A late edi
 deletion came first, changes nothing; such a message is taken without a
 receipt. A deletion that names a message the phone does not have leaves a
 tombstone too (`absent`, until the message comes); a conversation keeps at
-most 1024 of those, the oldest going first. A deletion alone does not make
+most 1024 of those in schema 3, the oldest going first (schema 5 has no such number; the 16 KiB of an unanswered sender hold in both). A deletion alone does not make
 a conversation of a contact that wrote nothing else. A reply that quotes a deleted message loses the quoted
 words (`quote_deleted`, `ReplyQuote::deleted`), also when it arrives later; of a chat deleted whole, the phone knows that of the last 32 messages, and shows the quote of an older one as not verified (ADR-0079).
 A deleted message is not unread, cannot be reacted to, replied to or
@@ -577,8 +577,8 @@ one, and `finish_album` changes nothing.
   contact as if it were not blocked, so the one byte the flag needs to go
   back is kept, also in a snapshot at its limit.
 - The local state is a versioned sealed snapshot (core schema 3 inside the
-  client engine's version 4 wrapper). Older formats are refused, not
-  migrated.
+  client engine's version 4 wrapper). Older formats are refused, not migrated.
+  The core can also work on schema 5, the same state with its messages in rows its caller keeps (ADR-0080); no phone stores it.
 - The sealed snapshot, the version 4 wrapper with the core state inside,
   holds at most 8 MiB. The core keeps the state 1 KiB below that, room for the wrapper (realm, pin, token).
   Anything that grows the state (texts, contacts, keys, receipts, queued envelopes) must also leave 80 KiB free ([device lists](devices.md#in-the-client-core) 64);
