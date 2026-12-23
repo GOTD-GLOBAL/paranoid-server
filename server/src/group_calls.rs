@@ -404,7 +404,7 @@ pub(crate) async fn start(
         Some(_) => return Err(conflict("idempotency_conflict")),
     }
     // Also a call whose row is no longer kept: the message that started
-    // it still names it.
+    // it still names it, as long as its record is kept.
     let named: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM gr_messages WHERE group_id=$1 AND call_start IS NOT NULL AND split_part(call_start,' ',1)=$2)",
     )

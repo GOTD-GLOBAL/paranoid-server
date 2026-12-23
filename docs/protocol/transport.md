@@ -125,15 +125,15 @@ retired or banned binding gets `401`.
 Sequences are global and commit-ordered, so a cursor never skips a message.
 They grow with every message the server ever accepted, 1:1 and group, and
 clients accept any sequence up to 2^53 - 1.
-`(sender, id)` is idempotent: an exact retry returns the original sequence; a
-retry with different bytes or recipient is `409`. Clients retry with the same
+`(sender, id)` is idempotent: an exact retry returns the original sequence, and
+different bytes or recipient are `409` (both in a group only while the record is kept, below). Clients retry with the same
 ID and ciphertext and never re-encrypt for a transport retry.
 
 A message waits on the server until its recipient acknowledges it. A
 request with `after` (on `GET /v2/messages` and `GET /v2/events`) says that
 the phone has stored everything up to that sequence: the server deletes the
 ciphertext of the caller's messages up to there, and they are never served
-again. The record of each message stays, with the SHA-256 digest and size
+again. The record of each 1:1 message stays, with the SHA-256 digest and size
 of its ciphertext, so an exact retry still gets its sequence and a
 different one still gets `409`, whenever it comes. Records are not
 deleted: nothing the server sees proves that a sender has the answer to a
@@ -285,18 +285,18 @@ is `404 group_unknown`.
 head and every member's current transport account. The phone learns from
 `list` that a head or a roster moved.
 
-`send` first looks the upload up by group, sender identity and `id`: an
-exact retry of an accepted message returns the original `{id, sequence}`
-and reaches nobody a second time, also after the message itself was
-deleted or its sender left the group; other bytes under that ID are `409 idempotency_conflict`. A first
-upload must be a frame of this group, with this `id`, by the caller's
-identity, signed by the caller's device-auth key (`400` otherwise), from a
-phone that acknowledged its welcome (`409 group_unwelcomed`). If the frame
-names another head than the latest or another roster than the current one
-(a member's new phone, a membership the server ended), the upload is
-`409 group_stale` and not stored, however recently the phone read the
-group: it shares its key with the phones of the new roster and encrypts
-anew.
+`send` first looks the upload up by group, sender identity and `id`: an exact
+retry of an accepted message returns the original `{id, sequence}` and reaches
+nobody a second time while its record is kept (below), also after the message
+itself was deleted or its sender left the group; other bytes under that ID are
+`409 idempotency_conflict` as long. Later either is a first upload. A first upload must be
+a frame of this group, with this `id`, by the caller's identity, signed by the
+caller's device-auth key (`400` otherwise), from a phone that acknowledged its
+welcome (`409 group_unwelcomed`). If the frame names another head than the
+latest or another roster than the current one (a member's new phone, a
+membership the server ended), the upload is `409 group_stale` and not stored,
+however recently the phone read the group: it shares its key with the phones of
+the new roster and encrypts anew.
 
 A group message appears in `GET /v2/messages` and `GET /v2/events` as
 `{id, sender, sequence, ciphertext, group}`, in the same sequence as 1:1
@@ -317,14 +317,18 @@ welcome. A request with
 drops the caller's references up to there. In a group that hides its
 history a message's ciphertext is deleted once no reference to it is left;
 in one that shows it, it stays for `history` until the group's setting
-changes. The record that the message was accepted stays in both cases.
+changes. The record that the message was accepted goes 30 days after its
+ciphertext (ADR-0077);
+the server looks every hour. The newest sixteen of a phone in a group stay while the
+phone serves: it starts an upload to a group only once the last was answered
+([groups](groups.md)), so no message before them can come again.
 
 Group messages have their own storage limits, the same numbers as 1:1
 messages: 100000 stored and 256 MiB per server, 10000 and 16 MiB per sender
 (`507 quota_exceeded`). Only messages whose ciphertext is still kept count,
 so a delivered message of a group that hides its history frees its place.
 The acceptance records have a bound of their own: 200000 per sender and
-5000000 per server. References of a phone that can never fetch (a
+5000000 per server; a record that goes frees its place. References of a phone that can never fetch (a
 replaced phone, a banned member) are removed at start and every hour.
 Account deletion removes, in its own transaction, what waited for the
 member, the content of what the member sent and, in a group that hides its
@@ -358,8 +362,8 @@ together with storing the message, or neither happens:
   5 s in the past or more than 50 s ahead by the server's clock (a ring of
   45 s and the tolerance of a [1:1 call](calls.md)) is `409 call_expired`.
 - A group has one open call at a time (`409 call_open`). An ID the group
-  had a call under is `409 idempotency_conflict`, and one its starter
-  cancelled is `409 call_cancelled`.
+  had a call under is `409 idempotency_conflict` while the record of its
+  start is kept, and one its starter cancelled is `409 call_cancelled`.
 - A member starts or cancels at most 20 calls in an hour, in all its
   groups (`429 call_rate`).
 - The message goes only to the phones whose app sent `call_capable`, in

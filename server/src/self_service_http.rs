@@ -450,6 +450,14 @@ pub(crate) async fn service(
             let _ = crate::attachments::sweep(&expiring).await;
             if grouped {
                 let _ = crate::groups::sweep(&expiring).await;
+                // Its indexes and the times of older records are made here
+                // and not at start, so a failure must not go unseen.
+                if let Err(error) = crate::groups::sweep_records(&expiring).await {
+                    eprintln!(
+                        "group records are not swept, next try in an hour: {}",
+                        crate::groups::failure(&error)
+                    );
+                }
                 let _ = crate::avatars::sweep(&expiring).await;
                 if !started {
                     let _ = crate::signals::sweep_portions(&expiring).await;

@@ -52,6 +52,12 @@ pub const SCHEMA_LOCK: i64 = 0x7061_7261_6e73_6368;
 pub async fn sweep_signal_notes(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
     signals::sweep_portions(pool).await
 }
+/// The hourly sweep of the acceptance records of group messages; public for
+/// the tests only.
+#[doc(hidden)]
+pub async fn sweep_group_records(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
+    groups::sweep_records(pool).await
+}
 mod voice_turn;
 mod waiters;
 

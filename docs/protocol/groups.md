@@ -279,19 +279,19 @@ history. The caller reads the server and feeds it in whole operations:
    group; a welcome or history taken out so is given again if the phone
    is a member's after all.
 
-A text is queued as plaintext. It is encrypted only when nothing is in the
-way: the phone has acknowledged its welcome, a session exists, every
-member's phone in the server's roster was checked and given the key, and
-every 1:1 envelope with keys for the group has left the outbox (a request
-for a key and a key given again are none). Before the
-frame is sent it is recorded as submitted. A submitted frame keeps its
-bytes until the server answers, whatever changes meanwhile, because the
-server may have accepted it: the exact retry then gets the original
-acceptance; after `group_stale` it is dropped and the text is encrypted
-again once the group was read. A frame that was never submitted is dropped
-as soon as the head moves, a member's phone is replaced (learned in any
-group) or the roster changes, and only a submitted frame is signed for
-sending.
+A text is queued as plaintext. It is encrypted only when nothing is in the way:
+the phone has acknowledged its welcome, a session exists, every member's phone
+in the server's roster was checked and given the key, and every 1:1 envelope
+with keys for the group has left the outbox (a request for a key and a key given
+again are none). Before the frame is sent it is recorded as submitted. A
+submitted frame keeps its bytes until the server answers, whatever changes
+meanwhile, because the server may have accepted it: the exact retry then gets
+the original acceptance; after `group_stale` it is dropped and the text is
+encrypted again once the group was read. No other frame of the group is
+submitted before that answer: the server relies on it when it deletes acceptance
+records. A frame that was never submitted is dropped as soon as the head moves,
+a member's phone is replaced (learned in any group) or the roster changes, and
+only a submitted frame is signed for sending.
 
 A frame from the inbox whose key has not arrived waits and is opened when
 the key comes; so does a profile that names a head the phone has not read

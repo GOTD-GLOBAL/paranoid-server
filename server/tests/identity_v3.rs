@@ -6762,6 +6762,175 @@ async fn a_group_keeps_its_history_only_while_it_shows_it() {
     assert_eq!((status, v["error"].as_str()), (507, Some("quota_exceeded")));
 }
 
+/// Issue #1256: a server at the bound of records whose messages were all
+/// delivered takes messages again.
+#[tokio::test]
+async fn the_record_of_a_group_message_goes_30_days_after_its_ciphertext() {
+    let s = server().await;
+    let anna = member(&s, "anna_records").await;
+    let boris = member(&s, "boris_records").await;
+    capable(&s, &[&anna, &boris]).await;
+    let create = group_create(&anna, group_state(&[&anna, &boris], &anna, History::Hidden));
+    let id = create.hash().unwrap();
+    let (status, v) = groups(&s, &anna, json!({"op":"create","change":create})).await;
+    assert_eq!(status, 200, "{v}");
+    groups(&s, &boris, json!({"op":"ack","group":id})).await;
+    let roster = roster_now(&s, &anna, &id).await;
+    let (message, ciphertext) = group_frame(&id, &id, &roster, &anna, b"delivered");
+    let send = json!({"op":"send","group":id,"id":message,"ciphertext":ciphertext});
+    let (status, v) = groups(&s, &anna, send.clone()).await;
+    assert_eq!(status, 200, "{v}");
+    let delivered = v["sequence"].as_i64().unwrap();
+    inbox(&s, &boris, delivered).await;
+    let (status, v) = group_send(&s, &id, &id, &anna, b"waits").await;
+    assert_eq!(status, 200, "{v}");
+    let waiting = v["sequence"].as_i64().unwrap();
+    // The sweep must not depend on statistics: without them its lookups once
+    // took minutes.
+    sqlx::query("ALTER TABLE gr_messages SET (autovacuum_enabled=off)")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    // More delivered messages than one portion of the sweep, and the server
+    // at its bound.
+    sqlx::query("INSERT INTO gr_messages SELECT 1000000+n,$1,$2,$3,'m'||n,'d',1,NULL FROM generate_series(1,10001) n")
+        .bind(&id)
+        .bind(identity_of(&anna))
+        .bind(&anna.device.credential.account)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let given = |sequence: i64| {
+        sqlx::query("UPDATE ss_meta SET sequence=$1")
+            .bind(sequence)
+            .execute(&s.db)
+    };
+    given(1_010_001).await.unwrap();
+    sqlx::query("UPDATE gr_meta SET records=5000000")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let sweep = || paranoid_server::sweep_group_records(&s.db);
+
+    // The 30 days start now: nothing goes yet, a retry gets its acceptance.
+    assert_eq!(sweep().await.unwrap(), 0);
+    let (status, v) = groups(&s, &anna, send.clone()).await;
+    assert_eq!((status, v["sequence"].as_i64()), (200, Some(delivered)));
+    let (status, v) = group_send(&s, &id, &id, &anna, b"full").await;
+    assert_eq!((status, v["error"].as_str()), (507, Some("quota_exceeded")));
+    let age = |seconds: i64| {
+        sqlx::query("UPDATE gr_messages SET freed=extract(epoch FROM now())::bigint-$1 WHERE freed IS NOT NULL")
+            .bind(seconds)
+            .execute(&s.db)
+    };
+    // What was accepted before the sweep last looked is long ago now.
+    let settle = || sqlx::query("UPDATE gr_meta SET marked=marked-3600").execute(&s.db);
+    let records = || sqlx::query_scalar::<_, i64>("SELECT records FROM gr_meta").fetch_one(&s.db);
+    age(30 * 86400 - 600).await.unwrap();
+    settle().await.unwrap();
+    assert_eq!(sweep().await.unwrap(), 0);
+    assert_eq!(records().await.unwrap(), 5_000_000);
+
+    // Past them they still stay while a request sent before the phone's next
+    // messages may be on its way.
+    age(30 * 86400 + 60).await.unwrap();
+    assert_eq!(sweep().await.unwrap(), 0);
+    let (status, v) = groups(&s, &anna, send.clone()).await;
+    assert_eq!((status, v["sequence"].as_i64()), (200, Some(delivered)));
+
+    // Then all go but the phone's newest sixteen and what waits, and the
+    // server takes messages again.
+    settle().await.unwrap();
+    assert_eq!(sweep().await.unwrap(), 10_002 - 16);
+    let left: Vec<i64> = sqlx::query_scalar("SELECT sequence FROM gr_messages ORDER BY sequence")
+        .fetch_all(&s.db)
+        .await
+        .unwrap();
+    let newest: Vec<i64> = std::iter::once(waiting)
+        .chain(1_009_986..=1_010_001)
+        .collect();
+    assert_eq!(left, newest);
+    assert_eq!(records().await.unwrap(), 5_000_000 - 9_986);
+    let (status, v) = group_send(&s, &id, &id, &anna, b"room again").await;
+    assert_eq!(status, 200, "{v}");
+
+    // Boris wrote once and lost the answer: his record stays however old it
+    // is, also when the group has changed since.
+    let roster = roster_now(&s, &boris, &id).await;
+    let (message, ciphertext) = group_frame(&id, &id, &roster, &boris, b"answer lost");
+    let lost = json!({"op":"send","group":id,"id":message,"ciphertext":ciphertext});
+    let (status, v) = groups(&s, &boris, lost.clone()).await;
+    assert_eq!(status, 200, "{v}");
+    let latest = v["sequence"].as_i64().unwrap();
+    inbox(&s, &anna, latest).await;
+    let show = group_next(
+        &create,
+        Op::History,
+        group_state(&[&anna, &boris], &anna, History::Shown),
+        &anna,
+    );
+    let (status, v) = groups(&s, &anna, json!({"op":"change","change":show})).await;
+    assert_eq!(status, 200, "{v}");
+    // The time was noted with the ciphertext, not by a later sweep.
+    age(300 * 86400).await.unwrap();
+    settle().await.unwrap();
+    sweep().await.unwrap();
+    let (status, v) = groups(&s, &boris, lost.clone()).await;
+    assert_eq!((status, v["sequence"].as_i64()), (200, Some(latest)), "{v}");
+
+    // A sender at the bound, whose latest message keeps its content.
+    let head = show.hash().unwrap();
+    sqlx::query("INSERT INTO gr_messages(sequence,group_id,sender,account,message_id,digest,size,freed) SELECT 2000000+n,$1,$2,$3,'b'||n,'d',1,1 FROM generate_series(1,199998) n")
+        .bind(&id)
+        .bind(identity_of(&boris))
+        .bind(&boris.device.credential.account)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    given(2_199_998).await.unwrap();
+    let (status, v) = group_send(&s, &id, &head, &boris, b"shown").await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = group_send(&s, &id, &head, &boris, b"over").await;
+    assert_eq!((status, v["error"].as_str()), (507, Some("quota_exceeded")));
+    // The first look sets the mark, the next one takes what is past it.
+    settle().await.unwrap();
+    sweep().await.unwrap();
+    settle().await.unwrap();
+    assert_eq!(sweep().await.unwrap(), 200_000 - 16);
+    let (status, v) = group_send(&s, &id, &head, &boris, b"goes on").await;
+    assert_eq!(status, 200, "{v}");
+
+    // An index whose build was broken off is built anew.
+    sqlx::query("DROP INDEX gr_messages_freed")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    // All rows have one group, so this build fails and leaves its index.
+    sqlx::query("CREATE UNIQUE INDEX CONCURRENTLY gr_messages_freed ON gr_messages(group_id)")
+        .execute(&s.db)
+        .await
+        .unwrap_err();
+    let valid: bool = sqlx::query_scalar(
+        "SELECT indisvalid FROM pg_index WHERE indexrelid=to_regclass('public.gr_messages_freed')",
+    )
+    .fetch_one(&s.db)
+    .await
+    .unwrap();
+    assert!(!valid);
+    // A phone that serves no more repeats nothing: its last records go.
+    sqlx::query("UPDATE ss_accounts SET mode='revoked' WHERE account=$1")
+        .bind(&boris.device.credential.account)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(sweep().await.unwrap(), 15);
+    let indexes: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_index WHERE indisvalid AND indexrelid IN(to_regclass('public.gr_messages_freed'),to_regclass('public.gr_messages_account'))")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(indexes, 2);
+}
+
 #[tokio::test]
 async fn a_group_follows_a_members_new_phone_and_a_deleted_account() {
     let s = server().await;
@@ -6949,6 +7118,11 @@ async fn a_deleted_account_releases_what_waited_only_for_it() {
         .unwrap()
     };
     assert_eq!(kept().await, (1, 1));
+    // A deletion may run on the tables of an older build.
+    sqlx::query("ALTER TABLE gr_messages DROP COLUMN freed")
+        .execute(&s.db)
+        .await
+        .unwrap();
     let (status, _) = session_json(
         &s,
         &boris.device,
@@ -6960,6 +7134,11 @@ async fn a_deleted_account_releases_what_waited_only_for_it() {
     assert_eq!(status, 200);
     // Gone in the deletion itself; the acceptance record stays.
     assert_eq!(kept().await, (0, 1));
+    let noted: bool = sqlx::query_scalar("SELECT freed IS NOT NULL FROM gr_messages")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert!(noted);
     // Showing the history afterwards cannot bring it back.
     let show = group_next(
         &create,

@@ -277,5 +277,24 @@
         "Без этого обновления сервер может не запуститься после перезагрузки, если на машине появится новый PostgreSQL."
       ]
     }
+  },
+  {
+    "release": 44,
+    "new": {
+      "en": [
+        "In groups that hide history, message records go 30 days after the content; each phone's last 16 stay."
+      ],
+      "ru": [
+        "В группах со скрытой историей записи удаляются через 30 дней после содержимого, кроме 16 последних у телефона."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "Groups that hide history also stop taking messages for good after very many of them."
+      ],
+      "ru": [
+        "После очень большого числа сообщений и группы со скрытой историей навсегда перестают принимать новые."
+      ]
+    }
   }
 ]
