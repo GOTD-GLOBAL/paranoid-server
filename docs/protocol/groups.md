@@ -108,7 +108,7 @@ Every member's device has one outbound Megolm session per group (vodozemac
 0.10, session config version 1). It starts a new one before its next message
 after a member left or was removed, after it accepted a member's new phone
 or after it took an entry of a later generation of its own (new recovery
-words), and otherwise after 100 messages or seven days.
+words), and otherwise after 100 messages or seven days, but only when a message is about to be sealed: every member stores each session, so a silent group makes none.
 
 Inside the 1:1 Olm channel:
 
@@ -259,8 +259,8 @@ history. The caller reads the server and feeds it in whole operations:
    between two reads) is applied without its signature.
 3. Settling: the head must be the one the members were reported for. A new
    phone joins if its welcome is there, or asks the person. A member starts
-   a new session if a member's phone is gone or replaced, sends its current
-   key to every phone that lacks it, and to a phone that has acknowledged
+   a new session if a member's phone is gone or replaced, sends the key
+   of its current session to every phone that lacks it (once that session has served its 100 messages or seven days, the phone gets only the key of the session made for the next message), and to a phone that has acknowledged
    its welcome since, once more every key it was sent before that, each
    exported from the position it was first shared from (`exported` in the
    key share): the messages the server held for the phone start there, the welcome to phones that have not
