@@ -137,8 +137,8 @@ again. The record of each 1:1 message stays, with the SHA-256 digest and size
 of its ciphertext, so an exact retry still gets its sequence and a
 different one still gets `409`, whenever it comes. Records are not
 deleted: nothing the server sees proves that a sender has the answer to a
-submission, and a message must never get a second sequence (the
-recipient's phone refuses the second copy and stops there). A record goes
+submission, and a message must never get a second sequence (older apps stop
+receiving at the second copy; the core now [passes it over](messaging.md)). A record goes
 only with the account of its sender or recipient; records have a limit of
 their own. A message that is never acknowledged waits until
 the account of its sender or its recipient is deleted. A phone that returns with an older

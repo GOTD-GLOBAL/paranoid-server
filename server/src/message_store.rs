@@ -10,8 +10,8 @@
 //!
 //! Records are not deleted. Nothing the server sees proves that a sender has
 //! the answer to a submission, and a retry stored as a new message would give
-//! the message a second sequence: the recipient's phone refuses that and
-//! nothing after it. A record goes only with the account of its sender or
+//! the message a second sequence: a recipient's app that does not pass such a
+//! repeat over (#1256) receives nothing after it. A record goes only with the account of its sender or
 //! recipient. Records have a bound of their own instead (`SENDER_RECORDS`,
 //! `SERVER_RECORDS`), as the acceptance records of group messages have.
 //!
