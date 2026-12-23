@@ -589,9 +589,9 @@ leaves room to seal a frame and read the group, and reading the group
 (its members, changes, held messages and history) while one is queued
 may use the reserve too; a page of held messages or history that no longer
 fits never fails the group's sending (the engine reads it again later), and
-while a deletion is queued a page may not take the room its frame needs. A deleted entry keeps only its ID, author, order and the
-session of an edit still on its way; a mark that cannot reach the message that came goes then. An
-edit queued while the text was on its way becomes the text itself when the
+while a deletion is queued a page may not take the room its frame needs. Nothing else is promised: where the state has no room to read the group or to seal its next frame, the engine gives up the deletions it knew of (`group_delete_drop_v1 {group, ids}`) and the messages show again, but only if there is none again after the 1:1 outbox was flushed, which may free it; such a group goes first then. The deletion of a text that may have reached the server stays; a frame that may have goes again, alone, until the server answers.
+With a deletion queued, the key goes to as many phones at once as the state has room for outside the reserve, one at least, and nothing is sealed before all have it. Keys owed again always keep to that room; the rest go at a later settling. A deleted entry keeps only its ID, author, order and the
+session of an edit still on its way; a mark that cannot reach the message that came goes then. An edit queued while the text was on its way becomes the text itself when the
 server answers `stale`. The rest goes as one `delete` per 50. Deleting on this
 phone only sends nothing. Pending edits and deletions show at once
 (`editing`, `deleting`); accepted, they apply; refused for good, the message
