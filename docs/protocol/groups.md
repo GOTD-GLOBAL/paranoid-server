@@ -207,8 +207,8 @@ at most 40 skipped messages of a chain, and five chains. So a control goes
 ahead only while that cannot cost what waits: everything held before it is
 in the control's own chain, at most 32 positions back. Otherwise the
 control waits with it until the block is lifted. The texts this phone
-writes to the group wait for a key shared for the first time, a welcome
-and the history; they do not wait for a request for a key or for a key
+writes to the group wait for a key shared for the first time, the first
+welcome and the history, not for a request for a key or for a key or welcome
 given again, so the blocked member cannot bring that wait about by asking.
 
 A control is applied only if its sender is the current phone of a member
@@ -264,7 +264,7 @@ history. The caller reads the server and feeds it in whole operations:
    its welcome since, once more every key it was sent before that, each
    exported from the position it was first shared from (`exported` in the
    key share): the messages the server held for the phone start there, the welcome to phones that have not
-   acknowledged one (the administrator only), and, with a shown history,
+   acknowledged one (the administrator only; again after 20 days without an acknowledgement, if the server drops what nobody fetches (`drops_unfetched`), the outbox to that phone holds nothing but controls, the last welcome not among them, and the group is not a call's), and, with a shown history,
    its sessions to phones that just acknowledged theirs. It then records
    the roster. An envelope the server refuses for good counts as not
    delivered: its phone is given the key, welcome or history again. A key
@@ -282,8 +282,8 @@ history. The caller reads the server and feeds it in whole operations:
 A text is queued as plaintext. It is encrypted only when nothing is in the way:
 the phone has acknowledged its welcome, a session exists, every member's phone
 in the server's roster was checked and given the key, and every 1:1 envelope
-with keys for the group has left the outbox (a request for a key and a key given
-again are none). Before the frame is sent it is recorded as submitted. A
+with keys for the group has left the outbox (a request for a key, and a key or a
+welcome given again, are none). Before the frame is sent it is recorded as submitted. A
 submitted frame keeps its bytes until the server answers, whatever changes
 meanwhile, because the server may have accepted it: the exact retry then gets
 the original acceptance; after `group_stale` it is dropped and the text is
