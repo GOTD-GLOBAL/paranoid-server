@@ -11955,6 +11955,34 @@ async fn a_listed_device_enrols_with_its_link_key_and_peers_can_check_it() {
     let ask = json!({"account": tablet.account(), "attested": true});
     let (_, nobody) = as_member(&s, &boris, "/v3/directory/member", ask).await;
     assert_eq!(nobody["member"], Value::Null);
+    // She hides from search: only by the account of one of her devices is she
+    // still found, or a message of a new one could not be checked.
+    let hide = |hidden: bool| json!({"visible": !hidden});
+    let as_anna = |body: Value| as_member(&s, &anna, "/v3/directory/visibility", body);
+    assert_eq!(as_anna(hide(true)).await.0, 200);
+    for account in [tablet.account(), anna.device.credential.account.clone()] {
+        let ask = json!({"account": account, "attested": true, "devices": true});
+        let hidden = as_member(&s, &boris, "/v3/directory/member", ask).await;
+        assert_eq!(hidden, (200, by_device.clone()));
+        for ask in [
+            json!({"account": account, "attested": true}),
+            json!({"account": account}),
+        ] {
+            let nobody = as_member(&s, &boris, "/v3/directory/member", ask).await;
+            assert_eq!(nobody, (200, json!({"member": null})));
+        }
+    }
+    let nobody = as_member(&s, &boris, "/v3/directory/member", entry("anna_dev")).await;
+    assert_eq!(nobody, (200, json!({"member": null})));
+    // One without a list is hidden as before.
+    let clara = member(&s, "clara_dev").await;
+    let (status, _) = as_member(&s, &clara, "/v3/directory/visibility", hide(true)).await;
+    assert_eq!(status, 200);
+    let ask =
+        json!({"account": clara.device.credential.account, "attested": true, "devices": true});
+    let nobody = as_member(&s, &boris, "/v3/directory/member", ask).await;
+    assert_eq!(nobody, (200, json!({"member": null})));
+    assert_eq!(as_anna(hide(false)).await.0, 200);
     // An application that does not ask sees the entry it always saw.
     let ask = json!({"name": "anna_dev", "attested": true});
     let (_, v) = as_member(&s, &boris, "/v3/directory/member", ask).await;

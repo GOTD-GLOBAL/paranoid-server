@@ -9,7 +9,7 @@ session operations for active members, like the rest of the directory.
 
 | Request | Body | Answer |
 | --- | --- | --- |
-| `POST /v3/directory/member` | `{account, attested: true}` or `{name, attested: true}` | `{member}` as for `{account}`, by account or by nickname; the entry inside `member` also has `device_signature`, `null` for a binding not attested yet. `member` is `null` for a hidden member, one without a card, or nobody |
+| `POST /v3/directory/member` | `{account, attested: true}` or `{name, attested: true}` | `{member}` as for `{account}`, by account or by nickname; the entry inside `member` also has `device_signature`, `null` for a binding not attested yet. `member` is `null` for a hidden member (but for [their devices](devices.md#another-members-devices)), one without a card, or nobody |
 | `POST /v3/directory/listing` | `{after}`; `after` absent, a `cursor` or a `next` from an earlier page | up to 50 changes, oldest first: `{entries, next, cursor, reset}` |
 | `POST /v3/directory/own` | `{}` | the caller's own `{name, identity, owner, proof, attested}`, also when hidden |
 | `POST /v3/directory/attest` | `{device_signature}` | `{name, attested: true}`, or `409 attestation_invalid` |

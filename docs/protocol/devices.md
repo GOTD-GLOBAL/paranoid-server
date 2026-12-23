@@ -237,6 +237,13 @@ phone itself: no list in force speaks of them. `devices` is `null` for a
 member whose main phone has handed in no list, else `{list, active}` as
 above. An allowed device that has not enrolled is not active.
 
+A member who hides from search and has a card and a list is shown this way
+too, by `account` only (ADR-0081):
+whoever gets a message of a new device could not check it otherwise. So
+whoever knows the account of one of their devices learns the nickname. By
+`name`, without `devices: true` or without a list the answer for a hidden
+member stays `null`.
+
 ### Messages
 
 `POST /v3/devices/message` stores one 1:1 message with a copy for each device

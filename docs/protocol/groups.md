@@ -193,7 +193,7 @@ body is one of `{welcome: {...}}`, `{key: {...}}` (a key share),
 `{history: {...}}` (a history share of at most 24 sessions; a phone sends
 several), `{need: {group, session}}` (a request for a key share), or a `call_key` or `call_need` of a group call, which is never kept for later ([calls](calls.md#group-calls-on-the-phone)). They wake nobody, but a welcome that rings for a [call group](call-groups.md#on-the-phones)'s call, and leave no entry in a conversation. A channel
 that has carried nothing else is hidden: it is no conversation and does not
-count toward the 64 a server account may have, until one of the two writes
+take one of the [places](messaging.md#client-state-rules) of a server account. It becomes one when one of the two writes
 to the other. Blocking a contact ends the conversation with it, not a
 shared group: controls are still taken from a blocked member's phone,
 under the checks below, and still go to it, as far as the next paragraph

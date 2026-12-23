@@ -296,5 +296,24 @@
         "После очень большого числа сообщений и группы со скрытой историей навсегда перестают принимать новые."
       ]
     }
+  },
+  {
+    "release": 45,
+    "new": {
+      "en": [
+        "Groundwork for several devices: a hidden person's new device can write first; the apps do not use it yet."
+      ],
+      "ru": [
+        "Основа для нескольких устройств: новое устройство скрытого человека может написать первым; в приложениях пока нет."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "Once the apps use several devices, messages from a hidden person's new device may be lost."
+      ],
+      "ru": [
+        "Когда приложения научатся работать на нескольких устройствах, сообщения с новых у скрытых людей могут теряться."
+      ]
+    }
   }
 ]

@@ -27,7 +27,7 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 | `POST /v3/identity/status` | device | Status of the proving device binding; for an active one also `record_generation`, the generation of the registry record its proof is of; always `renews` ([identity](../protocol/identity.md#new-recovery-words)) |
 | `POST /v3/identity/commit` | owner + device | Enroll or replace a phone |
 | `POST /v3/directory/search` | session | Search members by nickname prefix |
-| `POST /v3/directory/member` | session | The directory entry of one contact's account |
+| `POST /v3/directory/member` | session | The directory entry of one contact's account; with `attested: true` and `devices: true` also that of a hidden member who has a [device list](../protocol/devices.md#another-members-devices) |
 | `POST /v3/directory/visibility` | session | Show or hide self in search |
 | `POST /v3/directory/card` | session | Publish own contact card |
 | `POST /v3/directory/listing` | session | Changes of the listed members after a cursor (ADR-0033) |

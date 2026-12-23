@@ -126,7 +126,8 @@ They are the sender's own words; the receiver shows such a quote as unverified u
 attachment itself is on the phone, and then from the attachment. `send_v2` also takes an
 `id`, a canonical UUID (else `invalid_message_id`) the engine stored before asking: a text
 of this phone's account that has it already, a deleted one included, is refused with
-`duplicate_message`, so a text asked for again after a crash goes once.
+`duplicate_message`, so a text asked for again after a crash goes once. With `hidden` (the
+line of a file the person deleted here while it waited) it goes to the contact and leaves only a tombstone here.
 
 `forwarded.from` is the name of the original author as the forwarding phone
 showed it (a nickname), at most 64 bytes without control characters, or
@@ -211,7 +212,7 @@ receipt. A deletion that names a message the phone does not have leaves a
 tombstone too (`absent`, until the message comes); a conversation keeps at
 most 1024 of those, the oldest going first. A deletion alone does not make
 a conversation of a contact that wrote nothing else. A reply that quotes a deleted message loses the quoted
-words (`quote_deleted`, `ReplyQuote::deleted`), also when it arrives later.
+words (`quote_deleted`, `ReplyQuote::deleted`), also when it arrives later; of a chat deleted whole, the phone knows that of the last 32 messages, and shows the quote of an older one as not verified (ADR-0079).
 A deleted message is not unread, cannot be reacted to, replied to or
 reported, and a received attachment deleted before its download is never
 downloaded and gets no receipt; the engine tells the server `received`
@@ -319,7 +320,7 @@ With `notify`, a mark that moves forward owes the contact a `read`, except
 while the contact is blocked. It is queued at once, or, while the
 contact's outbox is full, kept owed (`owed` in the mark) and queued when
 an envelope to that contact leaves the outbox; the local mark is stored
-either way, also when the snapshot has no room left for the envelope. The engine sends reads only when `SEND_READ_RECEIPTS` is on
+either way, also when the snapshot has no room left for the envelope. When the message goes with a deleted chat meanwhile, the owed `read` still names it (`owes`). The engine sends reads only when `SEND_READ_RECEIPTS` is on
 (`crates/engine/src/lib.rs`), as it is. An app version without read
 receipts refuses a `read` as `invalid_plaintext`, counts it as a refused
 incoming message and says so, and the phone cannot tell which version its
@@ -556,9 +557,9 @@ one, and `finish_album` changes nothing.
   (ADR-0025). The
   first keys seen for an account are pinned; contacts found by nickname are
   also bound to the owner key by the directory proof (see
-  [identity](identity.md#directory)). The only limit on contacts is 64
-  conversations per server account (`contact_limit`); a sender who writes
-  first counts towards it like any other contact.
+  [identity](identity.md#directory)). A phone has
+  places for 500 conversations per server account (`contact_limit`); a deleted chat, a blocked contact and a sender not answered yet take none. Of senders not answered it keeps 64, up to 16 KiB from each (`unanswered_limit`), and the oldest
+  leaves for a new one; the «ParanoID Team» bot gives every sender a place at once. A deleted chat keeps its keys and no history (ADR-0079).
 - Blocking a contact suppresses its messages and receipts and keeps its keys.
   What was already queued for it is not sent while the block stands and
   leaves if the block is lifted. The block is read from the

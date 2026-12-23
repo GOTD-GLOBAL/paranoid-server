@@ -316,7 +316,7 @@ enum Cursor {
 }
 
 type Entry = (String, String, String, String, String);
-type AttestedEntry = (String, String, String, String, String, Option<String>);
+type AttestedEntry = (String, String, String, String, String, Option<String>, bool);
 type ListingRow = (
     i64,
     String,
@@ -340,10 +340,17 @@ fn entry_json(
     Ok(json!({"name":name,"owner":owner,"identity":identity,"contact":contact,"proof":proof}))
 }
 
-/// The members others may see, as search has them; `$1` is the caller's membership.
+/// The members with an entry, also those who hide from search; `$1` is the
+/// caller's membership.
+macro_rules! entered {
+    () => {
+        "FROM id_memberships m JOIN ss_accounts a ON a.account=m.account JOIN id_bindings b ON b.account=m.account AND b.membership=m.membership WHERE m.state='active' AND a.mode='active' AND NOT b.retired AND m.card IS NOT NULL AND m.membership<>$1"
+    };
+}
+/// Those of them whom others may see, as search has them.
 macro_rules! listed {
     () => {
-        "FROM id_memberships m JOIN ss_accounts a ON a.account=m.account JOIN id_bindings b ON b.account=m.account AND b.membership=m.membership WHERE m.state='active' AND a.mode='active' AND NOT b.retired AND m.visible AND m.card IS NOT NULL AND m.membership<>$1"
+        concat!(entered!(), " AND m.visible")
     };
 }
 
@@ -538,7 +545,8 @@ pub(crate) async fn handle(
             Ok(json!({ "member": member }))
         }
         // ADR-0033: the entry with the device signature beside the proof, under the
-        // rules of search: a hidden member is not named.
+        // rules of search: a hidden member is not named, but for the devices of the
+        // account given.
         Request::Attested(mut m) => {
             // Whoever gets a message of a linked device knows only the
             // device's account (ADR-0069). A device of an earlier main phone
@@ -549,19 +557,23 @@ pub(crate) async fn handle(
                     *account = crate::devices::main_of(conn, account).await?;
                 }
             }
+            // With a device list a hidden member too is shown to whoever knows
+            // the account: a message of a new device could not be checked
+            // otherwise, and would be lost. A nickname alone finds nobody hidden.
             let row: Option<AttestedEntry> = sqlx::query_as(concat!(
-                "SELECT m.name,m.owner,m.identity,m.card,m.proof,m.device_signature ",
-                listed!(),
-                " AND (m.account=$2 OR m.name=$3)"
+                "SELECT m.name,m.owner,m.identity,m.card,m.proof,m.device_signature,m.visible ",
+                entered!(),
+                " AND ((m.visible AND m.name=$3) OR (m.account=$2 AND (m.visible OR $4)))"
             ))
             .bind(&membership)
             .bind(m.account.as_deref().unwrap_or(""))
             .bind(m.name.as_deref().unwrap_or(""))
+            .bind(m.devices)
             .fetch_optional(&mut *conn)
             .await?;
             let member = match row {
                 None => Value::Null,
-                Some((name, owner, identity, card, proof, signature)) => {
+                Some((name, owner, identity, card, proof, signature, visible)) => {
                     let mut entry = entry_json(name, owner, identity, &card, &proof)?;
                     entry["device_signature"] = json!(signature);
                     if m.devices {
@@ -571,7 +583,11 @@ pub(crate) async fn handle(
                             .to_owned();
                         entry["devices"] = crate::devices::shown(conn, &account).await?;
                     }
-                    entry
+                    if visible || !entry["devices"].is_null() {
+                        entry
+                    } else {
+                        Value::Null
+                    }
                 }
             };
             Ok(json!({ "member": member }))
