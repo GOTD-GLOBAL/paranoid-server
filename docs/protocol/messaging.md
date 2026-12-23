@@ -582,9 +582,9 @@ one, and `finish_album` changes nothing.
 - The sealed snapshot, the version 4 wrapper with the core state inside,
   holds at most 8 MiB. The core keeps the state 1 KiB below that, room for
   the wrapper (realm, pin, token). Anything that grows the state (texts,
-  contacts, keys, receipts, queued envelopes) must also leave 64 KiB free;
+  contacts, keys, receipts, queued envelopes) must also leave 80 KiB free ([device lists](devices.md#in-the-client-core) 64);
   an operation that would not is refused with `local_state_full`, and an
-  incoming message that would not is refused the same way. The 64 KiB are
+  incoming message that would not is refused the same way. The last 64 KiB are
   kept for recording refused incoming messages: the refusal and the cursor
   are always stored, so a full snapshot never stops receiving. The refusal
   log keeps the last 64 notices. If a snapshot written before this rule

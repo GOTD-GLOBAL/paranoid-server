@@ -243,6 +243,22 @@ impl DeviceList {
         generation: u64,
     ) -> Result<()> {
         self.shape()?;
+        self.verify_kept(net, realm, pin, identity, owner, generation)
+    }
+
+    /// The same for a list that passed [`DeviceList::verify`] before and was
+    /// kept since: everything but [`DeviceList::shape`], which takes the time
+    /// of a check of every key named and gives one answer for one signed
+    /// list.
+    pub fn verify_kept(
+        &self,
+        net: &Network,
+        realm: &str,
+        pin: &str,
+        identity: &str,
+        owner: &str,
+        generation: u64,
+    ) -> Result<()> {
         if self.realm != realm || self.pin != pin {
             return Err("devices_other_server");
         }

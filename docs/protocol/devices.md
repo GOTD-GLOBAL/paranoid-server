@@ -3,14 +3,16 @@
 How one nickname has several devices on a server
 (ADR-0069). Code:
 `crates/key-protocol/src/devices_v1.rs` (the signed list),
-`device_link_v1.rs` (what a linked device signs), `server/src/devices.rs` and
-`server/src/device_messages.rs`.
+`device_link_v1.rs` (what a linked device signs), `server/src/devices.rs`,
+`server/src/device_messages.rs` and `crates/core/src/clean_service/devices.rs`
+(the client core).
 Test vectors: `device-list-v1-vectors.json`; the transcripts of a linked
 device are fixed in `crates/key-protocol/tests/device_link.rs`.
 
 The server's part exists and is announced in `GET /health` by
 `"devices":"devices-v1"` and, for [messages](#messages) to several devices,
-`"device_messages":"device-messages-v1"`. No app signs a list, links a device or reads the devices of
+`"device_messages":"device-messages-v1"`. The client core checks and keeps
+lists ([below](#in-the-client-core)), but no app asks it to: none signs a list, links a device or reads the devices of
 another member, so in practice a nickname has one device on a server
 ([identity](identity.md#membership-on-a-server)).
 
@@ -304,3 +306,81 @@ account that reserved them ([limits](transport.md#limits)).
 
 The challenge, the registry request and the binding count against the limits
 of logins (`challenge_capacity`, `verification_budget`, `mutation_budget`).
+
+## In the client core
+
+The core keeps the devices of the phone's own person (`devices` in its state)
+and of each contact (`devices` of the conversation with the contact's main
+phone): the newest list it accepted and the linked devices whose proof it
+checked, each with its contact card and the pairwise
+[channel](messaging.md#channel). Both are absent until the first of them is
+taken; a build from before them refuses a state that has them (`invalid_state`).
+
+| Operation | Effect |
+| --- | --- |
+| `contact_devices_v1 {account, entry?, device_signature?, generation, devices}` | takes the devices of the contact with the main phone `account`; `devices` is the `{list, active}` or `null` of the server's answer, `entry` the contact's directory entry (`name`, `owner`, `identity`, `contact`, `proof`) and `device_signature` the attestation beside it |
+| `own_devices_v1 {main, generation, devices}` | the same for the phone's own person, from the answer of `own`: its `main`, and `list` with `active` |
+| `link_device_proof_v1 {intent, challenge, now}` | the `device_signature` over the challenge of a phone that enrols, only for its own credential on its own server; the link key signs outside the core |
+| `prepare_contact_v2 {linking: true}` | the contact card that `enrol` takes, on a phone that is not registered yet |
+
+The core does not see the registry. Its caller first confirms on the finalized
+registry that the record `identity` of the nickname names `owner` as its
+device key, and passes the record's `generation`. Without `entry` that key is
+the one that signed the list held, and with none held the one an earlier
+`entry` proved; where there was none either, or `devices` is `null`, the answer
+is `devices_unproved`.
+
+What the core checks:
+
+- the entry's proof binds the nickname's key to the main phone, which is the
+  one the conversation pinned (`peer_already_pinned`), at the registry's
+  `generation`, and that phone signed the binding too (`devices_unproved`,
+  `invalid_device_signature`): a server and the holder of some nickname cannot
+  attach their devices to somebody else's phone. A phone that is linked asks the
+  same of its main phone the first time;
+- a main phone stays the nickname's it was first shown as, and once a list was
+  accepted under that key (`devices_other_person`);
+- the list by itself ([above](#checking-a-list)), and that it names that main
+  phone's account (`devices_other_person`);
+- it is the list held or a newer one by the [order](#order), also against a
+  list of the same nickname in another conversation: an older one, or `null`
+  where one is held, is `devices_stale`;
+- each active device by its [proof](#enrolling) and its card; a link key keeps
+  its first credential and card, also this phone's own and in a removal
+  (`peer_already_pinned`), no device is named twice (`link_mismatch`), and one
+  account is a device of one person only, also after its removal or once the
+  main phone left the server, and never a contact of its own
+  (`device_account_taken`). The core keeps link key, account and card
+  fingerprint of each device apart from the lists, for 128 of a main phone, as
+  many as it can link.
+
+Nothing is taken when a check fails. The devices of the list held that the new
+one allows stay, marked as not serving while the server does not name them; a
+removed one stays only while the phone has not read as far as its `through`.
+The devices of an earlier main phone serve no more once a list of the next one
+was taken, or its entry with `null` at a later generation of the record than
+that of the list held; that list does not bring them back, only a newer one. At
+the same generation `null` does not tell which phone is the later one and
+changes nothing. A list of an earlier generation than the one at which the next
+phone was learned of, or a phone was shown without a list, is `devices_stale`,
+whichever account it names and also where no list was held then; so for the
+phone's own person. What the server says of devices is taken also when the
+state is [full](messaging.md#client-state-rules): 16 KiB are kept for it there.
+Where that is not enough the list held stays (`local_state_full`) until something was deleted.
+
+`own_devices_v1` also settles whether the phone is the main one (`main` is its
+own account) or a linked device. A linked device is named by its first list and
+as active (`link_not_listed`); a later list may be the one that removes it.
+Another main phone, nickname or key than the first is `own_main_changed`: a
+phone keeps what it held. A list of an earlier main phone counts as none.
+
+The view gives each dialog `devices`: `null` or `{version, digest, signed,
+leaves, linked: [{account, key, serves}]}`, and at the top the phone's own
+`devices`: `null` or `{main, linked, listed, identity, owner, devices}`, where
+`linked` says that this phone is a linked device, `listed` that the newest list
+allows it, and the inner `devices` are the person's others in the form above.
+
+`sign_session_v2` signs `devices_own`, `devices_list` (a signed list of this
+phone, the one it accepted last or one that [follows](#order) it),
+`devices_stop` (a link key), the last two on a main phone only (`not_main_phone`),
+and `devices_of` (the entry of a contact with its devices).
