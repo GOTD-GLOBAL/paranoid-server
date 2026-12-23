@@ -431,113 +431,113 @@ phone included.
 
 ## Other people's photos on the phone
 
-Code: `crates/engine/src/faces.rs`, exported on the list of servers
-(`Servers`).
+Code: `crates/engine/src/faces.rs`, exported on the list of servers (`Servers`).
 
 The phone follows the photos of the linked people
-(ADR-0033) it
-has not blocked: their nicknames are confirmed in the registry. A person
-merely found in a search is not followed.
+(ADR-0033) it has not
+blocked: their nicknames are confirmed in the registry. A person merely found in a
+search is not followed.
 
-`look_at_person(nickname, server)` is called when the person's chat on
-`server` opens (only that server is asked) or its profile (`None`: each
-server of its current conversations). A profile not read for a day is read
-first, since a server's answer proves nothing about the chain; a read that
-fails is not tried again within the hour, by any opening and also not for
-a server's new manifest; one withdrawn before its addresses went out does
-not count as failed. A server that did not answer counts as not asked; a
-profile not read after its answer leaves it asked, unless a note called
-for the look (below). What any read shows of the
-program counts even when the person was blocked meanwhile. "Nothing" takes
-back that server's allowance for the account asked about at once. Each server,
-at most once in 12 hours, gets the photo request for the person's account
-there, naming the manifest digest whose files the phone keeps. An answer
-with a photo (`same` or a manifest) allows the photo on that server's
-screens for 24 hours from the answer, for that account; "nothing" ends that
-at once, and without an answer the allowance runs out. An answer about an
-account that is no longer the person's current one there, or from a server
-left, allows nothing, and neither does one whose time lies after the
-phone's clock. A manifest whose digest is not the one the phone accepted
-for the nickname has the profile read first, alone, finalized, with the
-profile program's accounts as for the person's own profile. Only when the
-profile then names that digest is `small` fetched (`avatar_get`), and kept
-when it matches the manifest (`Manifest::check`), while the profile kept
-still names it. Before each request and before anything is kept, the phone
-checks that it still follows the person through that conversation, also
-where a server request is signed, before it is sent again after the
-server's ingress limit, and right before a profile read's addresses go to
-the RPC provider, so a block stops what has not gone out yet. `person_photo_large(nickname)`
-fetches `large` the same way when the photo is opened, from a server that
-allows it, and gives it only if it is still the photo that server allows once it has
-come.
+`look_at_person(nickname, server)` is called when the person's chat on `server`
+opens (only that server is asked) or its profile (`None`: each server of its
+current conversations). A profile not read for a day is read first, since a
+server's answer proves nothing about the chain; a read that fails is not tried
+again within the hour, by any opening and also not for a server's new manifest;
+one withdrawn before its addresses went out does not count as failed. A server
+that did not answer counts as not asked; a profile not read after its answer
+leaves it asked, unless a note called for the look (below). What any read shows of
+the program counts even when the person was blocked meanwhile. "Nothing" takes
+back that server's allowance for the account asked about at once. Each server, at
+most once in 12 hours, gets the photo request for the person's account there,
+naming the manifest digest whose files the phone keeps. An answer with a photo
+(`same` or a manifest) allows the photo on that server's screens for that account
+until the server's next answer
+(ADR-0076);
+"nothing" ends that at once. An answer about an account that is no longer the
+person's current one there, or from a server left, allows nothing. A manifest
+whose digest is not the one the phone accepted for the nickname has the profile
+read first, alone, finalized, with the profile program's accounts as for the
+person's own profile. Only when the profile then names that digest is `small`
+fetched (`avatar_get`), and kept when it matches the manifest (`Manifest::check`),
+while the profile kept still names it. Before each request and before anything is
+kept, the phone checks that it still follows the person through that conversation,
+also where a server request is signed, before it is sent again after the server's
+ingress limit, and right before a profile read's addresses go to the RPC provider,
+so a block stops what has not gone out yet. `person_photo_large(nickname)` fetches
+`large` the same way when the photo is opened, from a server that allows it, and
+gives it only if it is still the photo that server allows once it has come.
 
-A new photo does not wait for that: a last seen note of the person that
-names the serial of a profile whose photo the server it came through keeps
-now ([signals](signals.md#sealing), from a conversation the phone follows
-the person through) has that server asked in the background, by one worker
-for all such notes, and the screens told when what the photos stand on
-changed. Nothing is done for a
-server never asked about the person (its first look asks anyway), a
-serial below the one accepted, the one accepted while its `small` is kept
-and that server allows it, or one not above the last acted on there. At
-most once every five minutes a person and server, whatever serial a note
-names: a note within them is kept and acted on once they are over. It
-counts that server as not asked and a failed read as not tried
-(`Faces::nudge`, `nudged`, `nudged_at` and `pending` in the server's
-entry; the five minutes count from when the look starts, and a note
-kept, or a look owed (`queued`), is queued again after a look and at a
-start or connection; a look that failed before it was over stays owed,
-and so do one a server did not answer or whose profile could not be read
-(that server then counts as not asked) and one an open chat's request
-still waits on, until any look's request after the note is answered or the
-next start or connection, unless the server is left; one a
-stop cut short asks again, while one an open chat asked for meanwhile
-does not), what the server allowed an earlier account of the person
-counts for nothing, no server where the phone's account is being
-deleted is asked, and an answer is recorded only for the request that is
-the last one sent there (`request`), so an earlier one answered late cannot undo it. "Nothing"
-after a note that named a serial above the one accepted has the profile
-read (unless a read failed within the hour), so a removal ends the photo
-on all the person's servers at once.
+A new photo does not wait for that: a last seen note of the person that names the
+serial of a profile whose photo the server it came through keeps now
+([signals](signals.md#sealing), from a conversation the phone follows the person
+through) has that server asked in the background, by one worker for all such
+notes, and the screens told when what the photos stand on changed. Nothing is done
+for a server never asked about the person (its first look asks anyway), a serial
+below the one accepted, the one accepted while its `small` is kept and that server
+allows it, or one not above the last acted on there. At most once every five
+minutes a person and server, whatever serial a note names: a note within them is
+kept and acted on once they are over. It counts that server as not asked and a
+failed read as not tried (`Faces::nudge`, `nudged`, `nudged_at` and `pending` in
+the server's entry; the five minutes count from when the look starts, and a note
+kept, or a look owed (`queued`), is queued again after a look and at a start or
+connection; a look that failed before it was over stays owed, and so do one a
+server did not answer or whose profile could not be read (that server then counts
+as not asked) and one an open chat's request still waits on, until any look's
+request after the note is answered or the next start or connection, unless the
+server is left; one a stop cut short asks again, while one an open chat asked for
+meanwhile does not), what the server allowed an earlier account of the person
+counts for nothing, no server where the phone's account is being deleted is asked,
+and an answer is recorded only for the request that is the last one sent there
+(`request`), so an earlier one answered late cannot undo it. "Nothing" after a
+note that named a serial above the one accepted has the profile read (unless a
+read failed within the hour), so a removal ends the photo on all the person's
+servers at once.
 
-The phone keeps, for each person, the highest `serial` it accepted, and a
-read that shows a lower one changes nothing. Reads come from a bank not
-older than the newest one read for these photos, and an answer from an
-older bank that arrives after a newer one changes nothing. A bank that
-shows another profile program turns all photos off, the person's own
-included, until a bank not older shows the pinned one, whichever profile
-that read was for. At a start and when a network returns, the profiles of
-all the people followed are read at most once a day, one such read at a
-time, 62 to a request with the program's two accounts (the registry
-service answers 64 accounts at most), apart from any reading of the registry; a request left out because a newer bank was taken
-meanwhile is read once more from that bank, or the day's read stays due,
-as it does when the list of people cannot be read after a request. Each
-person's day counts from the request of theirs that was taken (`took` in
-the state, written in the same change that keeps the profiles): a read asks
-only about the people taken a day ago or never, so one that stopped after
-some requests is continued by the next, and the next read is due a day
-after the oldest request taken. A
-person no longer followed when the answer comes keeps nothing of it and is forgotten, with its files, also when a second
-such read was asked while one ran. A step of the person's own photo stops
-before the device's signature goes to the registrar once any read turned
-the photos off (the registrar may already have been asked for a
-blockhash).
+The phone keeps, for each person, the highest `serial` it accepted, and a read
+that shows a lower one changes nothing. Reads come from a bank not older than the
+newest one read for these photos, and an answer from an older bank that arrives
+after a newer one changes nothing. A bank that shows another profile program turns
+all photos off, the person's own included, until a bank not older shows the pinned
+one, whichever profile that read was for. At a start and when a network returns,
+the profiles of all the people followed are read at most once a day, one such read
+at a time, 62 to a request with the program's two accounts (the registry service
+answers 64 accounts at most), apart from any reading of the registry; a request
+left out because a newer bank was taken meanwhile is read once more from that
+bank, or the day's read stays due, as it does when the list of people cannot be
+read after a request. Each person's day counts from the request of theirs that was
+taken (`took` in the state, written in the same change that keeps the profiles): a
+read asks only about the people taken a day ago or never, so one that stopped
+after some requests is continued by the next, and the next read is due a day after
+the oldest request taken. A person no longer followed when the answer comes keeps
+nothing of it and is forgotten, with its files, also when a second such read was
+asked while one ran. A step of the person's own photo stops before the device's
+signature goes to the registrar once any read turned the photos off (the registrar
+may already have been asked for a blockhash).
 
-`faces_seen()` counts the changes of the photos' state since the start;
-when a noted look or the daily read moved it, the screens are told
-(`conversations_changed`) and the apps read `person_photo` again at once.
+After that read, which an hourly clock also starts while the list runs
+(`faces_clock`), one background round (`faces_renew`) asks each joined server, at
+most once a day, about each followed person there whose profile names a photo
+(`Faces::round`), those asked about longest ago first and at most 400 reads an hour. A
+request cut short (`open`) counts as not sent, a silent server is left until the next
+round, leaving or adding a server forgets its answers, and `avatar_unknown` for a file
+ends what the server allowed and has it asked again, as another photo in that read does.
 
-`person_photo(nickname, server)` gives `small` for the screens of `server`,
-or with no server for the person's own screens, where an answer of any of
-its current servers counts, and only while the person's profile was read
-in the last two days. It shows the photo the profile names when its files
-are kept. Until they arrive it shows the photo kept before, but only when
-the profile's serial is the next after that photo's. A removal (no digest)
-shows the letter at once. The files are kept in owner-level slots
-`face_<digits>` (the manifest and `small`) and `facel_<digits>` (`large`),
-with the first 24 hex digits of the manifest digest. A file is used only
-when the whole digest and the manifest's checks match. Members of a group
-who are not linked people and the checks before a decoder runs that are
+`faces_seen()` counts the changes of the photos' state since the start; when a
+noted look, the daily read or a photo of the round moved it, the screens are told
+(`conversations_changed`) and the apps read `person_photos` again at once.
+
+`person_photos(wants)` gives, for each nickname and server asked for, the manifest
+digest and `small`, without the file for a photo the caller names as held
+(`have`), for the screens of `server`, or with no server for the person's own
+screens, where an answer of any of its current servers counts. It reads only what
+the phone keeps, however long ago the profile was read or the server answered. It
+shows the photo the profile names when its files are kept. Until they arrive it
+shows the photo kept before, but only when the profile's serial is the next after
+that photo's. A removal (no digest) shows the letter at once. The files are kept
+in owner-level slots `face_<digits>` (the manifest and `small`) and
+`facel_<digits>` (`large`), with the first 24 hex digits of the manifest digest. A
+file is used only when the whole digest and the manifest's checks match. Members
+of a group who are not linked people and the checks before a decoder runs that are
 stricter than `Manifest::check` are not part of the engine yet.
 
 ## The project's copy
