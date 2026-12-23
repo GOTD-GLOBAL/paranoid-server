@@ -390,7 +390,7 @@ connection to Solana.
 A server without a cursor does not walk through the history: it notes the
 newest transaction, reads every member at a slot not older than it, and
 takes it as the cursor. The same happens when the cursor is no longer in
-the history. The position never goes back: a history whose newest
+the history. One transaction that the node cannot show must not hold the cursor for good: once the registry has left three passes in a row incomplete, the next pass reads every member that way in place of a transaction it cannot read, and the cursor moves. A page of the history is read up to 16 MiB and a transaction up to 8 MiB: an entry of the history carries its transaction's memo, and a transaction's answer the inner instructions and the log of whatever other program it called. The position never goes back: a history whose newest
 transaction is older than the one already applied comes from a node that
 lags behind, and the pass is incomplete.
 

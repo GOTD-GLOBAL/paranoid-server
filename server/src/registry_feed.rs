@@ -23,6 +23,13 @@
 //! history is rebuilt: the newest transaction is noted first, every member is
 //! re-read at a slot not older than it, and only then it becomes the cursor,
 //! so a change made meanwhile lies after the cursor and is seen next time.
+//!
+//! One transaction that the node cannot show must not hold the cursor for
+//! good. Reading every member answers for any transaction, so once the
+//! registry has left `PATIENCE` passes in a row incomplete, the next pass
+//! does that in place of a transaction it cannot read, as a rebuild does,
+//! and the cursor moves as after any complete pass. It costs what a rebuild
+//! costs, which is why it is the last resort and not the usual way.
 use crate::identity_v3::RegistryFailure;
 use sqlx::{PgConnection, PgPool};
 use std::collections::HashSet;
@@ -44,8 +51,11 @@ pub const PAGE: usize = 1000;
 /// Pages one pass reads at most; more means the history cannot be trusted to
 /// end, and the pass fails.
 const PAGES: usize = 500;
-/// Members re-read in one batch when the cursor is rebuilt.
+/// Members re-read in one batch when every member is read.
 const MEMBERS: i64 = 500;
+/// After this many passes in a row that the registry left incomplete, the
+/// next one steps over a transaction it cannot read by reading every member.
+const PATIENCE: u32 = 3;
 
 pub type Reading<'a, T> = Pin<Box<dyn Future<Output = Result<T, RegistryFailure>> + Send + 'a>>;
 
@@ -113,6 +123,8 @@ pub struct Pass {
     pub revoked: Vec<String>,
     /// The cursor was not found and was rebuilt from all members.
     pub rebuilt: bool,
+    /// A transaction could not be read: every member was read in its place.
+    pub unread: bool,
 }
 
 /// When the last complete pass ended, Unix seconds; zero before the first.
@@ -292,6 +304,27 @@ pub async fn pass_with(
     feed: &dyn RegistryFeed,
     revoked: &(dyn Fn(&str) + Sync),
 ) -> Result<Pass, Incomplete> {
+    pass_as(pool, feed, revoked, false).await
+}
+
+/// `pass_with` for a feed that has waited long enough: a transaction that
+/// cannot be read does not end the pass. Every member is read instead, at a
+/// slot not older than the newest transaction, which answers for whatever
+/// that transaction changed.
+pub async fn pass_through(
+    pool: &PgPool,
+    feed: &dyn RegistryFeed,
+    revoked: &(dyn Fn(&str) + Sync),
+) -> Result<Pass, Incomplete> {
+    pass_as(pool, feed, revoked, true).await
+}
+
+async fn pass_as(
+    pool: &PgPool,
+    feed: &dyn RegistryFeed,
+    revoked: &(dyn Fn(&str) + Sync),
+    through: bool,
+) -> Result<Pass, Incomplete> {
     // The reading is as old as its first look at the history: whatever the
     // registry does after that is the next pass's, however long this one
     // takes. That moment, not the end of the pass, is stored as its time.
@@ -359,12 +392,29 @@ pub async fn pass_with(
     // The records this pass answers for: those the new transactions touch, or
     // all of them when the cursor is rebuilt.
     let mut answered: Option<Vec<String>> = None;
+    // The accounts the new transactions name, or `None` where every member
+    // is read instead.
+    let mut touched: Option<HashSet<String>> = None;
     if found {
         // Oldest first, so that a failure leaves the earlier state untouched.
-        let mut touched: HashSet<String> = HashSet::new();
+        let mut named = HashSet::new();
         for entry in newer.iter().rev().filter(|e| !e.failed) {
-            touched.extend(feed.accounts(&entry.signature).await?);
+            match feed.accounts(&entry.signature).await {
+                Ok(accounts) => named.extend(accounts),
+                // Every member is read in place of this transaction and of
+                // those after it.
+                Err(_) if through => {
+                    done.unread = true;
+                    break;
+                }
+                Err(failure) => return Err(failure.into()),
+            }
         }
+        touched = (!done.unread).then_some(named);
+    } else {
+        done.rebuilt = true;
+    }
+    if let Some(touched) = touched {
         let addresses: Vec<String> = touched.into_iter().collect();
         answered = Some(addresses.clone());
         if !addresses.is_empty() {
@@ -385,10 +435,11 @@ pub async fn pass_with(
             }
         }
     } else {
-        // No cursor yet, or it is not in the history any more: every member is
-        // compared, at a slot not older than the transaction that becomes the
-        // cursor.
-        done.rebuilt = true;
+        // No cursor yet, or it is not in the history any more, or a
+        // transaction cannot be read: every member is compared, at a slot
+        // not older than the transaction that becomes the cursor. A login
+        // that bound any membership meanwhile keeps the cursor, since what
+        // it was proved from may be older than what was not read.
         let min_slot = newest
             .as_ref()
             .map(|e| e.slot)
@@ -464,9 +515,10 @@ async fn dated(
     pool: &PgPool,
     source: &dyn RegistryFeed,
     revoked: &(dyn Fn(&str) + Sync),
+    through: bool,
 ) -> Result<(Pass, i64), Incomplete> {
     let sampled = source.now();
-    Ok((pass_with(pool, source, revoked).await?, sampled))
+    Ok((pass_as(pool, source, revoked, through).await?, sampled))
 }
 
 /// Runs passes for the life of the server, `period` apart. `revoked` is
@@ -480,27 +532,35 @@ pub(crate) async fn run<F>(
 ) where
     F: Fn(&str) + Send + Sync + 'static,
 {
+    let mut waited = 0u32;
     loop {
         // Passes begin `period` apart, however long one takes: the age of a
         // reading counts from its beginning, so a slow pass followed by a
         // full pause would leave the server stale between two good passes.
         let began = std::time::Instant::now();
         let wait = match feed.feed() {
-            Some(source) => match dated(&pool, source, &revoked).await {
+            Some(source) => match dated(&pool, source, &revoked, waited >= PATIENCE).await {
                 Ok((done, sampled)) => {
+                    waited = patience(waited, None);
                     freshness.set(sampled);
-                    if done.rebuilt || !done.revoked.is_empty() {
+                    if done.rebuilt || done.unread || !done.revoked.is_empty() {
                         println!(
-                            "registry feed: {} transactions, {} records read, {} devices revoked{}",
+                            "registry feed: {} transactions, {} records read, {} devices revoked{}{}",
                             done.transactions,
                             done.reread,
                             done.revoked.len(),
-                            if done.rebuilt { ", cursor rebuilt" } else { "" }
+                            if done.rebuilt { ", cursor rebuilt" } else { "" },
+                            if done.unread {
+                                ", a transaction could not be read: every member read instead"
+                            } else {
+                                ""
+                            }
                         );
                     }
                     pause(period, began.elapsed())
                 }
                 Err(reason) => {
+                    waited = patience(waited, Some(&reason));
                     eprintln!("registry feed: pass incomplete: {reason:?}");
                     period.min(RETRY)
                 }
@@ -508,6 +568,17 @@ pub(crate) async fn run<F>(
             None => return,
         };
         tokio::time::sleep(wait).await;
+    }
+}
+
+/// Passes in a row that the registry left incomplete, after one more pass:
+/// a complete one (`None`), or one that was incomplete for `reason`. Only a
+/// run of the registry's own failures counts; the database's, or a login
+/// that raced the pass, begin it anew.
+fn patience(waited: u32, reason: Option<&Incomplete>) -> u32 {
+    match reason {
+        Some(Incomplete::Registry(_)) => waited.saturating_add(1),
+        _ => 0,
     }
 }
 
@@ -530,8 +601,29 @@ pub(crate) fn now() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{pause, BREATH, PERIOD, STALE};
+    use super::{patience, pause, Incomplete, BREATH, PATIENCE, PERIOD, STALE};
+    use crate::identity_v3::RegistryFailure;
     use std::time::Duration;
+
+    #[test]
+    fn only_a_run_of_the_registrys_own_failures_uses_up_the_patience() {
+        let registry = Incomplete::Registry(RegistryFailure::Unavailable);
+        let mut waited = 0;
+        for _ in 0..PATIENCE {
+            assert!(waited < PATIENCE);
+            waited = patience(waited, Some(&registry));
+        }
+        assert_eq!(waited, PATIENCE);
+        // It stays used up while the registry keeps failing.
+        assert_eq!(patience(u32::MAX, Some(&registry)), u32::MAX);
+        // A complete pass, the database or a login that raced begin anew.
+        assert_eq!(patience(waited, None), 0);
+        assert_eq!(patience(waited, Some(&Incomplete::Storage)), 0);
+        assert_eq!(patience(waited, Some(&Incomplete::Raced)), 0);
+        let two = patience(patience(0, Some(&registry)), Some(&registry));
+        let broken = patience(two, Some(&Incomplete::Storage));
+        assert_eq!(patience(broken, Some(&registry)), 1);
+    }
 
     #[test]
     fn passes_begin_a_period_apart_and_a_long_one_is_followed_by_a_breath() {

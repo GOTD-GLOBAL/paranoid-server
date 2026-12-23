@@ -5,7 +5,7 @@ mod common;
 use paranoid_key_protocol::identity_v3::base58_encode;
 use paranoid_server::identity_v3::RegistryFailure;
 use paranoid_server::registry_feed::{
-    pass, pass_with, Current, Entry, Incomplete, Reading, RegistryFeed, PAGE,
+    pass, pass_through, pass_with, Current, Entry, Incomplete, Reading, RegistryFeed, PAGE,
 };
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -875,4 +875,63 @@ async fn new_words_for_the_same_device_revoke_nobody() {
         vec!["alice".to_string()]
     );
     assert_eq!(mode(&db, "alice").await, ("revoked".into(), true));
+}
+
+#[tokio::test]
+async fn a_transaction_that_cannot_be_read_stops_a_pass_until_the_feed_has_waited() {
+    let (db, chain) = (database().await, Fake::default());
+    let alice = member(&db, &chain, "alice", 1).await;
+    member(&db, &chain, "bobby", 2).await;
+    member(&db, &chain, "clara", 3).await;
+    let start = chain.push(&["genesis"]);
+    pass(&db, &chain).await.unwrap();
+
+    // The words moved alice's nickname in a transaction the node cannot
+    // show; another one after it names nobody of this server.
+    recover(&mut chain.chain(), "alice");
+    let gap = chain.push(&[&alice]);
+    let newest = chain.push(&["a-stranger"]);
+    chain.chain().fail_accounts = Some(gap);
+
+    // A gap: the pass is incomplete, as often as it is tried.
+    for _ in 0..2 {
+        assert!(matches!(
+            pass(&db, &chain).await,
+            Err(Incomplete::Registry(RegistryFailure::Unavailable))
+        ));
+    }
+    assert_eq!(cursor(&db).await.0, Some(start));
+    assert_eq!(mode(&db, "alice").await.0, "active");
+
+    // A feed that has waited reads every member instead, not older than the
+    // newest transaction: that answers for the one it could not read.
+    chain.chain().reads.clear();
+    let done = pass_through(&db, &chain, &|_| {}).await.unwrap();
+    assert!(done.unread && !done.rebuilt);
+    assert_eq!((done.transactions, done.reread), (2, 3));
+    assert_eq!(done.revoked, vec!["alice".to_string()]);
+    assert!(chain
+        .chain()
+        .reads
+        .iter()
+        .all(|(_, slot)| *slot == Some(1003)));
+    assert_eq!(cursor(&db).await.0, Some(newest.clone()));
+    assert_eq!(mode(&db, "alice").await.0, "revoked");
+
+    // The transaction stays unreadable and is behind the cursor now.
+    let done = pass(&db, &chain).await.unwrap();
+    assert_eq!((done.transactions, done.unread), (0, false));
+    assert_eq!(cursor(&db).await.0, Some(newest));
+
+    // Where the records cannot be read either, nothing is stepped over.
+    recover(&mut chain.chain(), "bobby");
+    let later = chain.push(&["record-bobby"]);
+    chain.chain().fail_accounts = Some(later);
+    chain.chain().fail_current = Some(0);
+    assert!(pass_through(&db, &chain, &|_| {}).await.is_err());
+    assert_eq!(mode(&db, "bobby").await.0, "active");
+    assert_eq!(
+        pass_through(&db, &chain, &|_| {}).await.unwrap().revoked,
+        ["bobby"]
+    );
 }

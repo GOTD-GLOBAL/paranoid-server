@@ -2426,10 +2426,13 @@ impl RegistryVerifier for SolanaRegistry {
     }
 }
 
-/// One page of signatures: about 250 bytes each, plus the envelope.
-const HISTORY_CAP: usize = 512 * 1024;
-/// One transaction of the registry program with its metadata.
-const TRANSACTION_CAP: usize = 64 * 1024;
+/// One page of signatures. An entry is about 250 bytes, and it carries the
+/// memo of its transaction, as long as a transaction can make it: the bound
+/// is for a page of the longest.
+const HISTORY_CAP: usize = 16 * 1024 * 1024;
+/// One transaction that names the registry program, with its metadata: the
+/// inner instructions and the log of any other program it called are in it.
+const TRANSACTION_CAP: usize = 8 * 1024 * 1024;
 
 impl crate::registry_feed::RegistryFeed for SolanaRegistry {
     fn page<'a>(

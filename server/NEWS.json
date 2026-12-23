@@ -239,5 +239,24 @@
         "Когда приложения научатся работать на нескольких устройствах, сообщения не дойдут до добавленных."
       ]
     }
+  },
+  {
+    "release": 42,
+    "new": {
+      "en": [
+        "The server keeps checking nicknames in the registry when a reading of it fails."
+      ],
+      "ru": [
+        "Сервер продолжает сверять никнеймы с реестром, когда чтение реестра даёт сбой."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "A failed reading of the registry may leave the server refusing to connect phones for a long time."
+      ],
+      "ru": [
+        "После сбоя чтения реестра сервер может надолго перестать подключать телефоны."
+      ]
+    }
   }
 ]
