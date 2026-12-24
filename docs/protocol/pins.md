@@ -33,7 +33,7 @@ key, so both phones come to the same pins whatever order the operations
 arrive in. A `clear` is kept as a floor: every record under a smaller key
 counts as unpinned, and an operation under a smaller key changes nothing. A
 pin of a message the phone does not have is kept and shows once the message
-is there; such records are at most 1024, an unpinned one dropped first, the
+is there; such records are at most 1024 in schema 3, an unpinned one dropped first, the
 smallest key first, and an operation on a message the phone does not have
 under a key at or below the greatest dropped one changes nothing. A
 deletion, for both phones or on this one, does not change the records: the

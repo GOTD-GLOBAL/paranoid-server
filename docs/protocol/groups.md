@@ -324,7 +324,7 @@ history is read again from the start, and a page that was asked for from
 the earlier position is not taken. It is read again as well once the chain
 has moved on, if a frame it passed over named a head not read yet. The frame must name its envelope's group and message ID
 before anything of it is kept. A reaction whose message is not there yet
-waits for it (at most 64). Each member's latest reaction on a message is
+waits for it (at most 64 in schema 3). Each member's latest reaction on a message is
 kept with its order, the server's sequence, so that an older one read
 later does not undo it. A phone's own choice that the server has not
 taken yet is kept apart from what is confirmed and shown in its place;
@@ -547,11 +547,11 @@ messages (ADR-0032,
   A deleted message becomes a tombstone (`deleted`) without text or
   reactions, never shown, that a late edit or reaction does not change.
 - A deletion whose message is not here leaves a tombstone of its own
-  (`tombstones`, at most 1024 per group, the oldest going first; the same
+  (`tombstones`, at most 1024 per group in schema 3, the oldest going first; the same
   deletion read again keeps one) that, if it reaches the message when it
   comes, keeps the message as a deleted entry with what waited for it
   dropped; an edit whose message is not here waits (`early_edits`, the
-  latest per message and proof, at most 64 per group), applied when the
+  latest per message and proof, at most 64 per group in schema 3), applied when the
   message comes from its author's session or with a confirmed author. Both
   stay with the history when a member who left joins again.
 - The first start of a version that knows these kinds reads the stored
