@@ -69,7 +69,7 @@ LP("paranoid-sender-intro-v2", sender_contact_fingerprint,
 ```
 
 The receiver checks that the server-reported sender equals the signed sender
-and that every recipient field is its own before decrypting.
+and that every recipient field is its own before decrypting. Olm opens a message at most 2000 places after the last one opened of its chain. One further on, where those between never came, is refused (`message_gap`), and the next message to that device begins a new Olm session, once for a chain and for at most three chains of one device, so that neither side comes to the 8 sessions with which it takes no new one. From then on the contact's messages go over it too; if the contact has the phone's [signal key](#signal-key), it gets the key again at once for this. What the contact sent before that stays lost. An app from before this does not begin one, but takes it.
 
 ## Plaintext (PlainV1)
 
