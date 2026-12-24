@@ -423,7 +423,7 @@ transport account of the main phone:
 | `nickname` | `{identity, owner, generation}` of the sender's own nickname from a main phone with a list, or beside `contact` of that person's as far as it is known; left out otherwise |
 | `sequence` | only beside `message`: the server's `sequence` of the message itself, which orders it; always there in what the main phone passes on |
 | `through` | only in a `read`: the server's `sequence` of the message `read_through` names; left out where the device does not know it |
-| `written_ms` | only to the person's own devices, in the person's own `text`: when it was written, by the clock of the device it was written on; the others show that time and count the time to edit from it |
+| `written_ms` | only to the person's own devices, in the person's own `text`: when it was written, by the clock of the device it was written on; the others show that time and count the time to edit from it, also when that device deleted the text for itself before the copy went |
 | `message` | only in a copy that went apart from the message (below): the message's own ID |
 
 Such a plaintext carries the kinds of a conversation that every device keeps:
@@ -466,7 +466,7 @@ it from then on, before the main phone hears of it. So the caller hands a list
 that the server took to the core before it receives or sends anything else.
 Where there is no place or no room for what is passed on, the other devices go
 without it and the main phone keeps it. A deletion has places of its own, and
-joins one that waits. Whatever way a deletion for everyone comes, also this
+joins one that waits, which names each message once. Whatever way a deletion for everyone comes, also this
 phone's own once the server took it, a text it names that waits to be told apart
 is not encrypted for them any more, and an answer that waits, or comes later, is
 encrypted without the words it quotes. What was deleted on one device alone
@@ -548,7 +548,7 @@ A device has the conversation since it was linked, so a change or a
 device brings the contact with its card: each device ends up with the same
 contacts.
 
-Whom the person answered, on whatever device since this one was linked, takes a
+Whom the person answered (taking a pin off is no answer), on whatever device since this one was linked, takes a
 [place](messaging.md#client-state-rules) on each of them. A linked device does
 not know of the answers before that, so nobody waits for one there while it has
 places left; the main phone does know, and holds a stranger to the limits. A
