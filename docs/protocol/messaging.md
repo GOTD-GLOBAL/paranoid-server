@@ -8,8 +8,8 @@ never parses it. Code: `crates/core/src/contact_v2.rs`,
 ## Primitives
 
 - Olm from vodozemac 0.10 (Curve25519, Double Ratchet) for message
-  encryption. One device per account, so every channel is between exactly
-  two devices.
+  encryption. Every channel is between exactly two devices, also where a
+  person has [several](devices.md#messages-in-the-client-core).
 - Ed25519 device-auth keys sign contacts and every outgoing frame.
 - SHA-256 for fingerprints and channel IDs. `LP(...)` as in
   [transport](transport.md).
@@ -75,7 +75,7 @@ and that every recipient field is its own before decrypting.
 
 Strict JSON `{v: 1, channel, realm, from, to, id, kind, body}` with the
 optional fields `reply` and `forwarded` (see [reply and forward](#reply-and-forward))
-and `album` (see [albums](#albums)); `from`, `to`, `id`, `channel` and
+and `album` (see [albums](#albums)) and, between [several devices](devices.md#what-travels), `devices`; `from`, `to`, `id`, `channel` and
 `realm` must equal the authenticated frame.
 
 | `kind` | `body` |
@@ -90,13 +90,13 @@ and `album` (see [albums](#albums)); `from`, `to`, `id`, `channel` and
 | `delete` | `{targets: [{id, author}]}`, see [edit and delete](#edit-and-delete) |
 | `pin` | `{targets: [{id, author, album?}], pinned, stamp}` or `{clear: true, stamp}`, see [pins](pins.md) |
 | `group` | a group control (a welcome, a key share, a history share or a request for a key), see [groups](groups.md#controls); it has no receipt and makes no conversation |
+| `delivered` | `{delivered}`, only with `devices`, see [several devices](devices.md#what-travels) |
 | `signal_key` | `{signal_key}`, see [signal key](#signal-key) |
 | `team_consent` | a request `{openai?, ask?}` or an answer `{openai, applied, ask?}`, see [team consent](team-consent.md) |
 
 A receipt means the peer device decrypted and stored the text. It does not
 mean the text was read: that is a [`read`](#read). Receipts are not acknowledged. For an attachment the
-receipt means more: the peer downloaded the file and checked its digest; it
-is held back until then.
+receipt means more: the peer downloaded the file and checked its digest; it is held back until then.
 
 ## Reply and forward
 
@@ -302,10 +302,10 @@ receiver's own in the conversation is `unknown_read_target`, a malformed
 ID `invalid_read`. Code: `crates/core/src/read_v1.rs`.
 
 Each conversation keeps this phone's read mark: `through`, the contact's
-newest message read here, and `at_ms`, the client's clock when the
-conversation was last read. The view gives each dialog `unread`, the
-number of the contact's messages after the mark, and `read_ms`, the mark's
-time; the apps also count a missed call after `read_ms` as unread. The
+newest message read here, `elsewhere`, the server's sequence read up to on
+[other devices](devices.md#receiving), and `at_ms`, the client's clock when it
+was last read. The view gives each dialog `unread`, the number of
+the contact's messages the mark does not cover, and `read_ms`, its time; the apps also count a missed call after `read_ms` as unread. The
 apps move the mark with `read_v1 {account, through, now_ms, seen_ms,
 notify}` when the conversation is on the screen with its newest message,
 and when the person marks the chat read in the chat list («Mark as read»,

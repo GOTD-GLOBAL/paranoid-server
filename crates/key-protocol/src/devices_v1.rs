@@ -123,7 +123,7 @@ pub struct DeviceList {
 }
 
 /// A link key: canonical unpadded base64 of a key an Ed25519 pair can have.
-pub(crate) fn link_key(text: &str) -> bool {
+pub fn link_key(text: &str) -> bool {
     STANDARD_NO_PAD
         .decode(text)
         .ok()

@@ -4,16 +4,18 @@ How one nickname has several devices on a server
 (ADR-0069). Code:
 `crates/key-protocol/src/devices_v1.rs` (the signed list),
 `device_link_v1.rs` (what a linked device signs), `server/src/devices.rs`,
-`server/src/device_messages.rs` and `crates/core/src/clean_service/devices.rs`
-(the client core).
+`server/src/device_messages.rs` and, in the client core,
+`crates/core/src/clean_service/devices.rs` (lists) and `copies.rs` (messages).
 Test vectors: `device-list-v1-vectors.json`; the transcripts of a linked
 device are fixed in `crates/key-protocol/tests/device_link.rs`.
 
 The server's part exists and is announced in `GET /health` by
 `"devices":"devices-v1"` and, for [messages](#messages) to several devices,
 `"device_messages":"device-messages-v1"`. The client core checks and keeps
-lists ([below](#in-the-client-core)), but no app asks it to: none signs a list, links a device or reads the devices of
-another member, so in practice a nickname has one device on a server
+lists ([below](#in-the-client-core)) and encrypts and reads
+[messages for several devices](#messages-in-the-client-core), but no app asks
+it to: none signs a list, links a device, reads the devices of another member
+or sends `capable`, so in practice a nickname has one device on a server
 ([identity](identity.md#membership-on-a-server)).
 
 `LP(...)` is the length-prefixed transcript of [transport](transport.md).
@@ -333,9 +335,13 @@ taken; a build from before them refuses a state that has them (`invalid_state`).
 The core does not see the registry. Its caller first confirms on the finalized
 registry that the record `identity` of the nickname names `owner` as its
 device key, and passes the record's `generation`. Without `entry` that key is
-the one that signed the list held, and with none held the one an earlier
-`entry` proved; where there was none either, or `devices` is `null`, the answer
-is `devices_unproved`.
+the one that signed the list held, with none held the one an earlier `entry`
+proved, and with none of those the `nickname` that a message
+[named](#what-travels); where there is none either, the answer is
+`devices_unproved`. That is for a list: `null` without `entry` is always
+`devices_unproved`, or `devices_stale` where a list is held.
+After `devices_unproved` for a list that came without an entry, as in
+`devices_changed`, the caller asks the directory by the `account`.
 
 What the core checks:
 
@@ -361,6 +367,9 @@ What the core checks:
   fingerprint of each device apart from the lists, for 128 of a main phone, as
   many as it can link.
 
+Whoever is no contact yet needs `entry` and a list: the conversation is made
+and stays hidden until a message of that person is taken.
+
 Nothing is taken when a check fails. The devices of the list held that the new
 one allows stay, marked as not serving while the server does not name them; a
 removed one stays only while the phone has not read as far as its `through`.
@@ -371,7 +380,8 @@ the same generation `null` does not tell which phone is the later one and
 changes nothing. A list of an earlier generation than the one at which the next
 phone was learned of, or a phone was shown without a list, is `devices_stale`,
 whichever account it names and also where no list was held then; so for the
-phone's own person. What the server says of devices is taken also when the
+phone's own person, whose `null` counts only with a proof of that generation
+(`devices_unproved`). What the server says of devices is taken also when the
 state is [full](messaging.md#client-state-rules): 16 KiB are kept for it there.
 Where that is not enough the list held stays (`local_state_full`) until something was deleted.
 
@@ -383,11 +393,179 @@ phone keeps what it held. A list of an earlier main phone counts as none.
 
 The view gives each dialog `devices`: `null` or `{version, digest, signed,
 leaves, linked: [{account, key, serves}]}`, and at the top the phone's own
-`devices`: `null` or `{main, linked, listed, identity, owner, devices}`, where
+`devices`: `null` or `{main, linked, listed, identity, owner, devices_wanted,
+devices}`, where
 `linked` says that this phone is a linked device, `listed` that the newest list
 allows it, and the inner `devices` are the person's others in the form above.
 
 `sign_session_v2` signs `devices_own`, `devices_list` (a signed list of this
 phone, the one it accepted last or one that [follows](#order) it),
 `devices_stop` (a link key), the last two on a main phone only (`not_main_phone`),
-and `devices_of` (the entry of a contact with its devices).
+`devices_of` (the entry of the member whose device the
+account given is, with that member's devices) and, for messages,
+`devices_message` and `devices_capable` ([below](#messages-in-the-client-core)).
+
+## Messages in the client core
+
+### What travels
+
+A copy is a [frame](messaging.md#frame) over the channel of the two devices,
+with the message's `id`. Its plaintext is a
+[PlainV1](messaging.md#plaintext-plainv1) between those devices with one more
+field, `devices`, which says whose message it is. A person is named by the
+transport account of the main phone:
+
+| Field | Value |
+| --- | --- |
+| `from`, `to` | the person who wrote and the person written to; authors in a quote, a reaction, a deletion or a pin are these two |
+| `list` | `{version, digest}` of the newest list that the sending device holds of its own person, `null` while there is none |
+| `contact` | only to the person's own devices: the contact card of the other person's main phone |
+| `nickname` | `{identity, owner, generation}` of the sender's own nickname from a main phone with a list, or beside `contact` of that person's as far as it is known; left out otherwise |
+| `sequence` | only beside `message`: the server's `sequence` of the message itself, which orders it; always there in what the main phone passes on |
+| `through` | only in a `read`: the server's `sequence` of the message `read_through` names; left out where the device does not know it |
+| `written_ms` | only to the person's own devices, in the person's own `text`: when it was written, by the clock of the device it was written on; the others show that time and count the time to edit from it |
+| `message` | only in a copy that went apart from the message (below): the message's own ID |
+
+Such a plaintext carries the kinds of a conversation that every device keeps:
+`text`, `reaction`, `read`, `edit`, `delete`, `pin` and `delivered`. Calls,
+attachments, group controls and signal keys stay in the plain form between
+main phones: a linked device sends none (`main_phone_only`) and refuses every
+plaintext without `devices` (`device_message_required`).
+
+`nickname` is for a person whom the directory hides: it says whose key signs
+their first list where the server shows no `entry`. It is kept only while
+neither a list nor an entry was taken, and proves nothing by itself: the list
+has to be signed by that key and to name the account of the main phone.
+
+`delivered` `{delivered}` names a text of the receiver that is on a device of
+the sender now. It stands for a `receipt`, whose digest is of one device's
+copy. The first device that takes a text says so; another one that sees this
+before its own went out does not repeat it.
+
+### Which form a message takes
+
+A message goes to all devices when the phone's person or the contact has a
+list, also one of the contact that is only known to exist, and always from a
+linked device. Otherwise it stays the plain message
+that every app reads.
+
+While the contact's app reads no lists (`recipient_unsupported`), the main
+phone writes to the contact in the plain form, and its own other devices get
+the message in a copy apart: a request of its own, with `to: null` and an ID
+of its own. What the contact answers in the plain form the main phone passes
+on to them the same way, a `receipt` as `delivered`. An edit, a reaction or a `read` of
+the contact that goes to every device itself is passed on as well while a
+text it is about is still on its way to them apart, or came to them after it,
+and so is a `read` without `through` of a message whose sequence this phone has
+by then. A text, an edit or a deletion that waits in the plain
+form since before the first device was linked gets its copy apart when the server
+takes it, but not a text that the person deleted on this phone alone until then.
+From the moment the main phone took a list that allows a first device, copies
+apart are made as if that one were there: it may register, and messages are for
+it from then on, before the main phone hears of it. So the caller hands a list
+that the server took to the core before it receives or sends anything else.
+Where there is no place or no room for what is passed on, the other devices go
+without it and the main phone keeps it. A deletion has places of its own, and
+joins one that waits. Whatever way a deletion for everyone comes, also this
+phone's own once the server took it, a text it names that waits to be told apart
+is not encrypted for them any more, and an answer that waits, or comes later, is
+encrypted without the words it quotes. What was deleted on one device alone
+stays on the others, quotes of it too, unless its whole chat was deleted on the
+main phone: that no longer knows for whom, and passes an answer to one of its
+[last 32 messages](messaging.md#edit-and-delete) on without the words. A linked device cannot
+write to such a contact (`contact_app_old`); its `read` goes to the main
+phone, which tells the contact. This ends with a list or a message with
+`devices` of the contact, and is tried anew with `copies_retry_v1`.
+
+### Sending
+
+A message for several devices waits in the state as it was written, in the
+order of its conversation, and is encrypted when its turn comes. The view
+lists what waits as `copies: [{id, account, apart, sealed}]`. A message whose
+copy would not fit a frame is refused when it is written
+(`introduction_limit`), and a deletion of more than ten messages goes in
+several. What may grow the state is measured with the largest message that
+waits counted as encrypted for all devices known, and with every session that
+what waits will start, so there is room to send what was queued. A list whose devices would leave none is not
+taken (`local_state_full`).
+
+| Operation | Effect |
+| --- | --- |
+| `copies_prepare_v1 {id}` | encrypts the first message of its conversation for the devices known now (`earlier_first` for a later one, or while a text, an attachment or a change queued before it, or the message itself of a copy apart, waits in the outbox); what the contact did waits also for a text, an edit or a deletion that is still to get its copy apart; one already encrypted stays byte for byte, so that a retry is exact; of a deletion of more than ten messages the rest goes after it; a copy for own devices only is dropped when there are none; while the list allows a device that has not registered as far as the phone knows, the answer is `own_devices_wanted` first, and the caller asks for the own devices and comes again with `lists_asked: true` |
+| `copies_sent_v1 {id, sequence}` | the server took it |
+| `accepted_v2 {id, sequence}` | the server took the plain message: `sequence` orders it on every device; a copy apart that was not queued with it is queued now, in that order |
+| `copies_changed_v1 {id}` | the answer was `devices_changed` and its lists were taken: the message is encrypted anew at its next turn |
+| `copies_plain_v1 {id}` | the answer was `recipient_unsupported`: the message takes the plain form, and what waits behind it does so at its own `copies_prepare_v1`, so that the order stays; on a linked device each is refused |
+| `refused_v2 {id}` | it was refused for good: a text stays as not sent, a change or a reaction is undone, a change with the later ones of the same message, which are not sent in either form; the copy apart of a refused plain message goes with it |
+| `copies_retry_v1 {}` | at each start of the app: contacts with an older app may have a newer one |
+| `devices_declared_v1 {}` | the mark that this phone tells its server that it reads lists; a build from before it refuses the state |
+
+`sign_session_v2` signs `devices_message` for a message prepared
+(`not_prepared`) and `devices_capable` only after the mark
+(`devices_not_declared`). A conversation has room for 400 messages that wait,
+in whichever form (`outbox_full`; one more while a message that takes the plain
+form waits with its copy apart), and for 64 deletions of the contact, of up
+to ten messages each, that the main phone passes on.
+
+Nothing is encrypted for a linked device of the contact while a newer list
+than the one held is known to exist (`devices_wanted` in the dialog): the main
+phone alone gets a copy. A server that has the newer list, or any where none is
+held, takes no such message but answers `devices_changed` with it, also for a
+person whom the directory hides. When that answer brings nothing newer, the
+caller waits before it tries again. Nothing is encrypted for anybody while a
+newer list of the own person is known (`own_devices_wanted`) or the newest one
+does not allow this phone (`device_removed`).
+
+### Receiving
+
+`receive_v2` takes a copy from a device that a list held names. The channel is
+the one with that device; its card has to be the one its proof had
+(`peer_already_pinned`). Then:
+
+- a contact's device speaks for its own person to this one, and an own device
+  for this person; only the own main phone passes on what a contact wrote
+  (`context_mismatch`);
+- a device that was removed counts up to its `through` (`device_removed`), also
+  one that this phone first hears of after the removal: the list gives its
+  account, which is the digest of the key that signed the card it sends;
+- nothing that a blocked contact wrote is taken, whoever passes it on
+  (`contact_blocked`);
+- a list of the same version as the one held and another digest is
+  `devices_conflict`; a linked device always names one (`context_mismatch`).
+
+When the sender is not known, or names a newer list than the one held, nothing
+changes, the cursor included: `acceptance` is `waiting` and `wanted` is
+`{own, device}`. The caller asks the server for the own devices (`own: true`)
+or for the entry of `device`, hands the answer to the core and receives the
+same message again with `lists_asked: true`. A sender still unknown is then
+refused (`unknown_device`). A list still missing is one the server holds
+back: the message is taken, and less goes out, as above, until that list
+or a later one came, or one that removes the device that named it
+(`devices_wanted` in the dialog and in the own `devices`).
+
+A device has the conversation since it was linked, so a change or a
+`delivered` that names a message it does not have changes nothing. An own
+device brings the contact with its card: each device ends up with the same
+contacts.
+
+Whom the person answered, on whatever device since this one was linked, takes a
+[place](messaging.md#client-state-rules) on each of them. A linked device does
+not know of the answers before that, so nobody waits for one there while it has
+places left; the main phone does know, and holds a stranger to the limits. A
+chat deleted on one device stays on the others. Its tombstones go once nothing
+of it is on its way to several devices, no `read` is owed, and this phone read
+what the server had before the texts it told apart; those of a blocked contact
+do not wait for what is on its way.
+
+Of two edits, or two reactions, of one person the one with the higher server
+`sequence` (that of the message itself where it was told apart) stays on
+every device, whichever came first.
+A reaction refused for good gives way to what another device put there since,
+else to the one it replaced. A `read` only moves forward, and covers the texts
+that the server had up to its `through`, also one whose sending the server
+confirms only later. For the own devices it covers what they have up to there
+(`elsewhere` in the [read mark](messaging.md#read)), and says nothing of missed
+calls. A device names in its `read` the message it read that the server had
+last. What has no known `sequence` goes by its place in the
+history. Pins are ordered by their `stamp`, then by the
+account of the device that made them ([pins](pins.md)).
