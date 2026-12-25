@@ -98,7 +98,23 @@ on the administrator's phone, the list saved there.
   for none), and takes the list the server signs as saved on this phone,
   with its days. On `409 routes_stale` it reads the server's list, takes it,
   and the save fails, so that the administrator sees that list before saving
-  again.
+  again. That holds for a save whose answer was lost or could not
+  be kept too: made again, it shows the list the server took, and one more
+  save signs it anew. Nothing is saved over a list the administrator did
+  not see.
+  The page reads the list with `Engine::read_server_routes`: the server is
+  asked at once, whatever was asked in the session, in a session opened for
+  it if none stands; no list (`404`, whatever the phone holds) is told from
+  a server that does not answer or a list the phone refuses, which are
+  errors. When the server gives its own older list (its database was put
+  back) and the phone did not save the list it holds, the page gets the
+  list held and is told so (`RoutesRead::Older`), for the administrator to
+  save it back by hand. A newer list met while keeping the held one alive
+  (`409 routes_stale`) is taken and is the answer.
+  The apps read what the administrator types as a route with the engine's
+  `route_entry`: an IPv4 or IPv6 address, alone (the port is then the
+  realm's) or with a port, made canonical and refused when the page lists it
+  already or holds 8 routes; `realm_route` gives the realm's own route.
 - **Keeping the list alive.** On the phone that saved the list held, after
   each read: with at most two thirds of its lifetime left by the server's
   clock, the engine saves the same routes for the same days again; when the
