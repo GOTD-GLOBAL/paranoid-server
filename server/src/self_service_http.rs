@@ -379,7 +379,8 @@ pub(crate) async fn service(
     sqlx::raw_sql(crate::reports::SCHEMA).execute(&pool).await?;
     crate::reports::expire(&pool).await?;
     // ADR-0019: attachment objects, additive like the tables above. Expired
-    // objects go at start and then every hour.
+    // objects go at start and then every hour; the readings of a group's
+    // object that count no more only in the hourly pass, which reads them all.
     let attachments =
         crate::attachments::Limits::from_env().map_err(|e| sqlx::Error::Configuration(e.into()))?;
     sqlx::raw_sql(crate::attachments::SCHEMA)
@@ -447,6 +448,7 @@ pub(crate) async fn service(
         loop {
             hourly.tick().await;
             let _ = crate::reports::expire(&expiring).await;
+            let _ = crate::attachments::sweep_readers(&expiring).await;
             let _ = crate::attachments::sweep(&expiring).await;
             if grouped {
                 let _ = crate::groups::sweep(&expiring).await;

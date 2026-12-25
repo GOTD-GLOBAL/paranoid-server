@@ -334,5 +334,24 @@
         "После долгого простоя сервер может не подключать телефоны, пока не прочитает все изменения реестра."
       ]
     }
+  },
+  {
+    "release": 47,
+    "new": {
+      "en": [
+        "The server takes photos, videos, files and voice messages sent to a group. Apps that send them come later."
+      ],
+      "ru": [
+        "Сервер принимает фото, видео, файлы и голосовые, отправленные в группу. Приложения с отправкой выйдут позже."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "Without this release photos, videos, files and voice messages cannot be sent to a group on this server."
+      ],
+      "ru": [
+        "Без этого выпуска в группу на этом сервере нельзя отправить фото, видео, файлы и голосовые."
+      ]
+    }
   }
 ]

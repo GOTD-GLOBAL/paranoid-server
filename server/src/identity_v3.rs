@@ -741,6 +741,8 @@ pub async fn app_with_trial(
     // ADR-0065: the facts a reservation may carry, while attachments are on.
     if attachments != "off" {
         health["attachment_facts"] = json!(crate::attachments::FACTS);
+        // ADR-0029, Delivery 5: an object may be reserved for a group.
+        health["group_attachments"] = crate::attachments::GROUPS.into();
     }
     let (call_hint, turn_early) = s.call_announcements();
     if call_hint {

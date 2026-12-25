@@ -193,15 +193,7 @@ Typing, online and last seen between two contacts go through
 
 ## Attachments
 
-An attachment (ADR-0019)
-is an object of encrypted chunks that the server stores for one recipient.
-The server knows its ID, sender, recipient, padded size `size` and its fact,
-nothing else. A chunk holds `min(1 MiB, size - index * 1 MiB)` bytes of plaintext plus
-the 16-byte tag; an object has `ceil(size / 1 MiB)` chunks, at most 1024.
-An object whose `size` is above 104857600 (the padded size of a file of
-100 MiB; a larger file pads to at least 109051904) is *large* (ADR-0050).
-`<id>` is a canonical UUIDv4 the sender picks, and `<index>` a decimal number
-without leading zeros.
+An attachment (ADR-0019) is an object of encrypted chunks that the server stores for one recipient, or for the readers of one group message ([group objects](#group-objects)). The server knows its ID, sender, recipient or group, padded size `size` and its fact, nothing else. A chunk holds `min(1 MiB, size - index * 1 MiB)` bytes of plaintext plus the 16-byte tag; an object has `ceil(size / 1 MiB)` chunks, at most 1024. An object whose `size` is above 104857600 (the padded size of a file of 100 MiB; a larger file pads to at least 109051904) is *large* (ADR-0050). `<id>` is a canonical UUIDv4 the sender picks, and `<index>` a decimal number without leading zeros.
 
 `POST /v2/attachments` takes one of:
 
@@ -211,18 +203,13 @@ without leading zeros.
 | `albums_capable` | any member | none | The caller's app reads albums (ADR-0042); recorded for the account, so for its current phone; deleted with the account, and for an account no longer active (a replaced phone, a banned member) no longer used at once and deleted at the server's next cleanup (at start and hourly); `{albums_capable: true}` |
 | `large_capable` | any member | none | The caller's app reads large objects (ADR-0050); recorded, kept and deleted as `albums_capable`; `{large_capable: true}` |
 | `transient_only` | any member | none | The caller's app takes objects only as `transient` (ADR-0068): every object reserved for the account from then on is stored `transient`, whatever `fact` the sender gave; recorded, kept and deleted as `albums_capable`; the «ParanoID Team» bot sends it once per start to every server it is on, whether that takes attachments at the time or not, before `capable` (`Servers::set_transient_only`); `{transient_only: true}` |
-| `create` | sender | `id`, `recipient` (an account), `size` (a multiple of 4096 from 4096 to 1073741824: a padded size), `large` (`true`, present exactly when `size` is large; `400` otherwise), optional `fact` (`"transient"`, ADR-0065; any other value and `null` are `400`) | Reserves the object, with its fact (`transient` also when the recipient sent `transient_only`); `{id, chunks, completed, albums}`, where `albums` says whether the recipient's app had sent `albums_capable` when the object was reserved. An exact retry answers the same, `albums` as stored with the reservation; different fields, or a `fact` the reservation was stored without, are `409 idempotency_conflict`; a retry may give or leave out a `fact` the reservation has, also one the server added for `transient_only`, and the stored fact never changes. A recipient that can no longer read is `409 recipient_retired` or `recipient_removed`; one whose app never sent `capable` is `409 recipient_unsupported`, and a large object for one whose current phone's app never sent `large_capable` is `409 recipient_large_unsupported`, both before any quota is used |
+| `group_capable` | any member | none | The caller's app reads the attachments of a group ([group objects](#group-objects)); recorded, kept and deleted as `albums_capable`; `{group_capable: true}` |
+| `create` | sender | `id`, `recipient` (an account; or `group` in its place, [group objects](#group-objects)), `size` (a multiple of 4096 from 4096 to 1073741824: a padded size), `large` (`true`, present exactly when `size` is large; `400` otherwise), optional `fact` (`"transient"`, ADR-0065; any other value and `null` are `400`) | Reserves the object, with its fact (`transient` also when the recipient sent `transient_only`); `{id, chunks, completed, albums}`, where `albums` says whether the recipient's app had sent `albums_capable` when the object was reserved. An exact retry answers the same, `albums` as stored with the reservation; different fields, or a `fact` the reservation was stored without, are `409 idempotency_conflict`; a retry may give or leave out a `fact` the reservation has, also one the server added for `transient_only`, and the stored fact never changes. A recipient that can no longer read is `409 recipient_retired` or `recipient_removed`; one whose app never sent `capable` is `409 recipient_unsupported`, and a large object for one whose current phone's app never sent `large_capable` is `409 recipient_large_unsupported`, both before any quota is used |
 | `complete` | sender | `id` | Every chunk is stored: the recipient may read from now on; `{id, completed: true}`, `409 attachment_incomplete` otherwise |
 | `received` | recipient | `id`, optional `sender` (an account) | The recipient needs the object no more: it has the file, or deleted the message without downloading it ([messaging](messaging.md)); for the latter the engine names the message's author as `sender`, and an object of another sender is `404` as for a stranger. The object is deleted; `{id, deleted: true}`, also when it is already gone. It proves no delivery: the end-to-end receipt does |
 | `cancel` | sender | `id` | The sender gives the object up: deleted as above |
 
-`PUT` stores one chunk of an unfinished object of the caller; its length
-must be exact (`400` otherwise). Sending the same bytes again succeeds,
-other bytes are `409 idempotency_conflict`. `GET` returns one chunk of a
-finished object to its sender or recipient. Every other caller, and an
-object that does not exist, gets `404 attachment_unknown`. A chunk request
-is signed like every session request; its body digest is the SHA-256 of the
-raw chunk bytes.
+`PUT` stores one chunk of an unfinished object of the caller; its length must be exact (`400` otherwise). Sending the same bytes again succeeds, other bytes are `409 idempotency_conflict`. `GET` returns one chunk of a finished object to its sender or recipient. Every other caller, and an object that does not exist, gets `404 attachment_unknown`. A chunk request is signed like every session request; its body digest is the SHA-256 of the raw chunk bytes.
 
 The server knows the object ID, uploader, recipient, padded size, its fact and the times of upload, download and acknowledgement; nothing about the file itself. The client engine reserves every object to ParanoID Team (an account linked to its nickname by a current link) with `transient` where the server announces it, whatever the file is (ADR-0065), so the fact tells nothing about the file; it decides the fact once, before the first `create`, and asks every retry with the same one. The server also stores it for a recipient that sent `transient_only`. A `transient` object is never kept beyond delivery: it goes when it is received or by the times below, as every object does today; the stored fact keeps it so whatever the server keeps later.
 
@@ -232,13 +219,17 @@ one 7 days after `complete` when its sender's current phone had sent
 reserved by a server before release 35; each object keeps the time it was
 reserved with), and every object whose sender or recipient
 account is no longer active (a banned member, a replaced phone), at start
-and every hour; account deletion deletes them at once. Limits: at most 8
+and every hour; account deletion deletes them at once. An object past these times is gone for every request from that moment (`404 attachment_unknown`, and a `create` under its ID is a new reservation). Its rows are deleted by the cleanup and by that `create`, and count towards the limits below until then. Limits: at most 8
 unfinished objects per sender, a main phone with all its devices (`429 too_many_uploads`), 1000 objects per sender and 100000 per server, finished or not (`507 quota_exceeded`), and the bytes stored
 per sender and per server that `PARANOID_ATTACHMENT_MEMBER_MB` and
 `PARANOID_ATTACHMENT_SERVER_MB` set (`507 quota_exceeded`). With either set
 to `0` a `create` is `404 attachments_disabled`. `GET /health` announces
 `"attachments":"attachment-v1"` while attachments are on, `"off"` otherwise;
-the client engine uploads only to a server that announces them. While they are on it also announces the facts `create` takes, `"attachment_facts":["transient"]`; an older server announces none.
+the client engine uploads only to a server that announces them. While they are on it also announces the facts `create` takes, `"attachment_facts":["transient"]`, and that an object may be reserved for a group, `"group_attachments":"group-attachment-v1"`. Each is announced on its own and means only what it names: an older server announces neither, or `attachment_facts` without `group_attachments`.
+
+### Group objects
+
+An object of a group (ADR-0088) is reserved with `group` (the group's ID) in place of `recipient`: exactly one of the two is given (`400` otherwise, also for `null`), and with `group` no `fact`. The caller's nickname must be a member of the group (`404 group_unknown`) and its phone must have acknowledged its welcome (`409 group_unwelcomed`); a call group takes none (`409 call_group_refused`). The answer is that of any `create`, with `albums: true`: an app that reads a group's attachments reads albums and large objects, so a large object needs `large: true` and nothing else. A retry must name the same group. The limits are those of every object, counted for its sender. The `id` must be a UUID of version 4, as a group message's is, and none is reserved under the ID of a message the group already took from that member (`409 idempotency_conflict`). The object is announced by the group message with the same `id` and `attachment: true`, sent by the phone that reserved it to the group it was reserved for ([groups](#groups)): `send` refuses that message when there is no such object (`404 attachment_unknown`, also once its time ended) or it is not complete (`409 attachment_incomplete`), refuses a message under that `id` that does not say `attachment` (`409 attachment_expected`), and gives it only to the phones whose app sent `group_capable`, held ones included; no other phone of the group gets it, from its inbox or from `history`, also after the object is gone. A retry of the message must say `attachment` as the first upload did (`409 idempotency_conflict`), and a message cannot both announce an object and start a call (`400`). Those phones are the object's readers. `GET` returns a chunk to the sender and to a reader whose nickname is in the group; before its message is accepted only the sender reads it. `received` from a reader ends that reader's own reading, with `{id, deleted: true}` whoever asks and however often, except the sender (`404`) and a request that names another `sender` (`404`); the object is gone, for every request as one past its time, when its message was accepted and no reader is left. `cancel` is the sender's, as for every object. A reader whose nickname leaves the group or is removed from it reads no more at once, like the messages that waited for it, also when it comes back; it is no longer waited for from the server's next hourly cleanup (the first runs once the server has started), like one whose account is no longer active; account deletion ends its readings at once. The times above delete a group's object like any other.
 
 ## Groups
 
@@ -257,7 +248,7 @@ has identities. `POST /v2/groups` takes one of:
 | `get` | a member of the group | `group`, `from` (a position, default 0), `limit` (1..32, default 32) | `{group, head, count, from, changes, next, members, roster}`: one page of the chain in order from that position, at most `limit` changes and about 256 KiB of them (always at least one). `next` is the position to ask for next, or `null` when the page reaches `head`; `count` is the length of the chain. `members` is `null` except on that last page, where it holds for every member `{identity, account, welcomed, entry}`: its current transport account (`null` if the server ended the membership or the phone was not replaced yet), whether that phone acknowledged a welcome, and its directory entry, also for a member hidden from search. That page of a server that drops messages nobody fetched also says `drops_unfetched: true`, and the administrator's phone then gives a [welcome](groups.md) nobody took again; no server does yet |
 | `list` | any member of the server | none | `{groups: [{group, head, roster, held}], me}`: the caller's groups; `held` counts the messages held for the caller's phone. `me` is the caller's own directory entry as its co-members get it, also when it hides from search, or `null` while it has published no card |
 | `ack` | a member of the group | `group` | The caller's phone accepted its welcome; `{group, welcomed: true}` |
-| `send` | a member of the group | `group`, `id`, `ciphertext` (a group frame, at most 16384 bytes), `wake?` (`message` or `none`; `call` with `call`), `call?` (`{id, ring_end_ms}`: the message starts a [group call](#group-calls)) | Stored once and referenced for every other member's current phone whose app sent `capable`: in its inbox if it has acknowledged its welcome, held for it otherwise; `{id, sequence}` |
+| `send` | a member of the group | `group`, `id`, `ciphertext` (a group frame, at most 16384 bytes), `wake?` (`message` or `none`; `call` with `call`), `call?` (`{id, ring_end_ms}`: the message starts a [group call](#group-calls)), `attachment?` (`true`: the message announces a [group object](#group-objects)) | Stored once and referenced for every other member's current phone whose app sent `capable`: in its inbox if it has acknowledged its welcome, held for it otherwise; `{id, sequence}` |
 | `held` | a member of the group whose phone acknowledged its welcome (`409 group_unwelcomed` otherwise) | `group`, `after` (default 0), `limit` (1..100, default 50) | `{messages, cursor}`: what was held for the caller's phone, in the order it was sent, as `{id, sender, sequence, ciphertext, group}` under the sequence each was sent with. `after` says that the phone has stored everything up to it: those are held no longer |
 | `history` | a member of the group | `group`, `after`, `limit` (1..100) | `{messages, cursor}`: the stored messages of a group that shows its history; empty when it hides it |
 | `call_capable` | any member of the server | none | The caller's app takes group calls; recorded for the account; `{call_capable: true}` |
@@ -333,7 +324,7 @@ replaced phone, a banned member) are removed at start and every hour.
 Account deletion removes, in its own transaction, what waited for the
 member, the content of what the member sent and, in a group that hides its
 history, every message that waited only for that member. `GET /health` announces `"groups":"group-v1"`.
-Group attachments are not implemented.
+A `send` with `attachment: true` announces the attachment object its sender's phone reserved for the group under the message's ID and goes only to the phones that read a group's attachments ([group objects](#group-objects)).
 
 ### Group calls
 
@@ -592,9 +583,9 @@ for typing and online, [signals](signals.md#the-engine)):
 
 ## Health
 
-`GET /health` returns `{status, protocol, realtime, admission, wake, attachments, groups, group_calls, avatars, signals, devices, device_messages}` ([devices](devices.md#on-a-server)), and `attachment_facts` ([attachments](#attachments)), `call_hint` and `turn_early` where they apply, for
+`GET /health` returns `{status, protocol, realtime, admission, wake, attachments, groups, group_calls, avatars, signals, devices, device_messages}` ([devices](devices.md#on-a-server)), and `attachment_facts` and `group_attachments` ([attachments](#attachments)), `call_hint` and `turn_early` where they apply, for
 example
-`{"status":"ok","protocol":"paranoid-identity-v3","realtime":"signed-long-poll-v1","admission":"open","wake":"submission-wake-v1","attachments":"attachment-v1","attachment_facts":["transient"],"groups":"group-v1","group_calls":"off","avatars":"avatar-v1","signals":"signals-v1","devices":"devices-v1","device_messages":"device-messages-v1"}`.
+`{"status":"ok","protocol":"paranoid-identity-v3","realtime":"signed-long-poll-v1","admission":"open","wake":"submission-wake-v1","attachments":"attachment-v1","attachment_facts":["transient"],"group_attachments":"group-attachment-v1","groups":"group-v1","group_calls":"off","avatars":"avatar-v1","signals":"signals-v1","devices":"devices-v1","device_messages":"device-messages-v1"}`.
 `admission` is `closed` on a server that admits only invited people
 ([identity](identity.md#closed-servers-and-invitations)); `wake` says the
 server accepts the `wake` field of a submission. A server that wakes through the push relay adds `"call_hint":"call-hint-v1"`: it accepts `hint` in a submission and `wake_key` in a relay registration ([call hints](push-wake.md#call-hints)); one with a TURN relay adds `"turn_early":2`: it gives early credentials to a phone that rings, keeping two of the phone's four of the minute free ([calls](calls.md#turn-credentials)). A trial server adds `trial`, `{"until":<Unix seconds>}`, the time from which it admits nobody new ([identity](identity.md#closed-servers-and-invitations)).

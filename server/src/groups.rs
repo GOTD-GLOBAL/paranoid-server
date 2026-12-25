@@ -69,7 +69,7 @@ const RECORD_INDEX_LOCK: i64 = 0x7061_7261_6772_6978;
 // build on a reference that is not held belongs to a phone that had
 // acknowledged when the message was sent, so running it again changes
 // nothing.
-pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS gr_groups(id TEXT PRIMARY KEY,head TEXT NOT NULL,admin TEXT NOT NULL,history TEXT NOT NULL CHECK(history IN('shown','hidden')),changes INTEGER NOT NULL CHECK(changes>0),state TEXT NOT NULL,created BIGINT NOT NULL CHECK(created>0)); CREATE TABLE IF NOT EXISTS gr_changes(group_id TEXT NOT NULL REFERENCES gr_groups(id) ON DELETE CASCADE,position INTEGER NOT NULL CHECK(position>=0),hash TEXT NOT NULL,change TEXT NOT NULL,PRIMARY KEY(group_id,position),UNIQUE(group_id,hash)); CREATE TABLE IF NOT EXISTS gr_members(group_id TEXT NOT NULL REFERENCES gr_groups(id) ON DELETE CASCADE,identity TEXT NOT NULL,PRIMARY KEY(group_id,identity)); CREATE INDEX IF NOT EXISTS gr_members_identity ON gr_members(identity); CREATE TABLE IF NOT EXISTS gr_welcomed(group_id TEXT NOT NULL REFERENCES gr_groups(id) ON DELETE CASCADE,account TEXT NOT NULL,PRIMARY KEY(group_id,account)); CREATE TABLE IF NOT EXISTS gr_messages(sequence BIGINT PRIMARY KEY CHECK(sequence>0),group_id TEXT NOT NULL REFERENCES gr_groups(id) ON DELETE CASCADE,sender TEXT NOT NULL,account TEXT NOT NULL,message_id TEXT NOT NULL,digest TEXT NOT NULL,size INTEGER NOT NULL CHECK(size BETWEEN 1 AND 16384),ciphertext BYTEA,UNIQUE(group_id,sender,message_id)); CREATE INDEX IF NOT EXISTS gr_messages_group ON gr_messages(group_id,sequence); CREATE TABLE IF NOT EXISTS gr_inbox(account TEXT NOT NULL,sequence BIGINT NOT NULL REFERENCES gr_messages(sequence) ON DELETE CASCADE,PRIMARY KEY(account,sequence)); CREATE TABLE IF NOT EXISTS gr_clients(account TEXT PRIMARY KEY,since BIGINT NOT NULL CHECK(since>0)); CREATE INDEX IF NOT EXISTS gr_messages_sender ON gr_messages(sender); CREATE INDEX IF NOT EXISTS gr_messages_kept ON gr_messages(sender) WHERE ciphertext IS NOT NULL; CREATE TABLE IF NOT EXISTS gr_meta(id SMALLINT PRIMARY KEY CHECK(id=1),records BIGINT NOT NULL CHECK(records>=0)); INSERT INTO gr_meta VALUES(1,0) ON CONFLICT DO NOTHING; ALTER TABLE gr_inbox ADD COLUMN IF NOT EXISTS held BOOLEAN NOT NULL DEFAULT false; UPDATE gr_inbox i SET held=true FROM gr_messages m WHERE m.sequence=i.sequence AND NOT i.held AND NOT EXISTS(SELECT 1 FROM gr_welcomed w WHERE w.group_id=m.group_id AND w.account=i.account); ALTER TABLE gr_groups ADD COLUMN IF NOT EXISTS for_call BOOLEAN NOT NULL DEFAULT false; CREATE INDEX IF NOT EXISTS gr_groups_for_call ON gr_groups(created) WHERE for_call; CREATE INDEX IF NOT EXISTS gr_inbox_sequence ON gr_inbox(sequence); ALTER TABLE gr_messages ADD COLUMN IF NOT EXISTS freed BIGINT; ALTER TABLE gr_meta ADD COLUMN IF NOT EXISTS mark BIGINT NOT NULL DEFAULT 0; ALTER TABLE gr_meta ADD COLUMN IF NOT EXISTS marked BIGINT NOT NULL DEFAULT 0";
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS gr_groups(id TEXT PRIMARY KEY,head TEXT NOT NULL,admin TEXT NOT NULL,history TEXT NOT NULL CHECK(history IN('shown','hidden')),changes INTEGER NOT NULL CHECK(changes>0),state TEXT NOT NULL,created BIGINT NOT NULL CHECK(created>0)); CREATE TABLE IF NOT EXISTS gr_changes(group_id TEXT NOT NULL REFERENCES gr_groups(id) ON DELETE CASCADE,position INTEGER NOT NULL CHECK(position>=0),hash TEXT NOT NULL,change TEXT NOT NULL,PRIMARY KEY(group_id,position),UNIQUE(group_id,hash)); CREATE TABLE IF NOT EXISTS gr_members(group_id TEXT NOT NULL REFERENCES gr_groups(id) ON DELETE CASCADE,identity TEXT NOT NULL,PRIMARY KEY(group_id,identity)); CREATE INDEX IF NOT EXISTS gr_members_identity ON gr_members(identity); CREATE TABLE IF NOT EXISTS gr_welcomed(group_id TEXT NOT NULL REFERENCES gr_groups(id) ON DELETE CASCADE,account TEXT NOT NULL,PRIMARY KEY(group_id,account)); CREATE TABLE IF NOT EXISTS gr_messages(sequence BIGINT PRIMARY KEY CHECK(sequence>0),group_id TEXT NOT NULL REFERENCES gr_groups(id) ON DELETE CASCADE,sender TEXT NOT NULL,account TEXT NOT NULL,message_id TEXT NOT NULL,digest TEXT NOT NULL,size INTEGER NOT NULL CHECK(size BETWEEN 1 AND 16384),ciphertext BYTEA,UNIQUE(group_id,sender,message_id)); CREATE INDEX IF NOT EXISTS gr_messages_group ON gr_messages(group_id,sequence); CREATE TABLE IF NOT EXISTS gr_inbox(account TEXT NOT NULL,sequence BIGINT NOT NULL REFERENCES gr_messages(sequence) ON DELETE CASCADE,PRIMARY KEY(account,sequence)); CREATE TABLE IF NOT EXISTS gr_clients(account TEXT PRIMARY KEY,since BIGINT NOT NULL CHECK(since>0)); CREATE INDEX IF NOT EXISTS gr_messages_sender ON gr_messages(sender); CREATE INDEX IF NOT EXISTS gr_messages_kept ON gr_messages(sender) WHERE ciphertext IS NOT NULL; CREATE TABLE IF NOT EXISTS gr_meta(id SMALLINT PRIMARY KEY CHECK(id=1),records BIGINT NOT NULL CHECK(records>=0)); INSERT INTO gr_meta VALUES(1,0) ON CONFLICT DO NOTHING; ALTER TABLE gr_inbox ADD COLUMN IF NOT EXISTS held BOOLEAN NOT NULL DEFAULT false; UPDATE gr_inbox i SET held=true FROM gr_messages m WHERE m.sequence=i.sequence AND NOT i.held AND NOT EXISTS(SELECT 1 FROM gr_welcomed w WHERE w.group_id=m.group_id AND w.account=i.account); ALTER TABLE gr_groups ADD COLUMN IF NOT EXISTS for_call BOOLEAN NOT NULL DEFAULT false; CREATE INDEX IF NOT EXISTS gr_groups_for_call ON gr_groups(created) WHERE for_call; CREATE INDEX IF NOT EXISTS gr_inbox_sequence ON gr_inbox(sequence); ALTER TABLE gr_messages ADD COLUMN IF NOT EXISTS freed BIGINT; ALTER TABLE gr_meta ADD COLUMN IF NOT EXISTS mark BIGINT NOT NULL DEFAULT 0; ALTER TABLE gr_meta ADD COLUMN IF NOT EXISTS marked BIGINT NOT NULL DEFAULT 0; ALTER TABLE gr_messages ADD COLUMN IF NOT EXISTS attachment BOOLEAN NOT NULL DEFAULT false; ALTER TABLE gr_members ADD COLUMN IF NOT EXISTS joined INTEGER NOT NULL DEFAULT 0";
 
 fn now() -> i64 {
     std::time::SystemTime::now()
@@ -112,6 +112,11 @@ enum Request {
         #[serde(default)]
         wake: crate::push_relay::WakeKind,
         call: Option<crate::group_calls::Start>,
+        /// The message announces the attachment object with its ID
+        /// (`attachments`). An older server refuses the field, so a phone
+        /// sends it only where `GET /health` announces group attachments.
+        #[serde(default)]
+        attachment: bool,
     },
     /// The caller's app takes group calls.
     CallCapable,
@@ -235,11 +240,65 @@ fn kept(result: Result<Outcome, Failure>) -> Result<Outcome, Failure> {
 /// The nickname identity of the caller: its transport account is the current
 /// account of an active membership.
 async fn caller(conn: &mut PgConnection, credential: &Credential) -> Result<String, Failure> {
-    sqlx::query_scalar("SELECT m.identity FROM id_memberships m JOIN id_bindings b ON b.account=m.account AND b.membership=m.membership WHERE m.account=$1 AND m.state='active' AND NOT b.retired")
-        .bind(&credential.account)
-        .fetch_optional(&mut *conn)
+    identity_of(conn, &credential.account)
         .await?
         .ok_or(Failure(StatusCode::UNAUTHORIZED, "unauthorized"))
+}
+
+/// The nickname identity whose current phone `account` is.
+async fn identity_of(conn: &mut PgConnection, account: &str) -> Result<Option<String>, Failure> {
+    Ok(sqlx::query_scalar("SELECT m.identity FROM id_memberships m JOIN id_bindings b ON b.account=m.account AND b.membership=m.membership WHERE m.account=$1 AND m.state='active' AND NOT b.retired")
+        .bind(account)
+        .fetch_optional(&mut *conn)
+        .await?)
+}
+
+/// Whether the phone `account` may reserve an attachment object for
+/// `group` (`attachments::control`): as for a message, its nickname is a
+/// member and the phone acknowledged its welcome. A call group takes
+/// nothing but its call (ADR-0046). Anything else is an unknown group,
+/// also on a server without groups. The object's ID `id` is its message's:
+/// none is reserved under the ID of a message the group already took from
+/// that nickname, which nothing could announce any more.
+pub(crate) async fn attachable(
+    conn: &mut PgConnection,
+    account: &str,
+    group: &str,
+    id: &str,
+) -> Result<(), Failure> {
+    let tables: bool = sqlx::query_scalar("SELECT to_regclass('public.gr_groups') IS NOT NULL")
+        .fetch_one(&mut *conn)
+        .await?;
+    if !tables {
+        return Err(unknown());
+    }
+    let identity = identity_of(conn, account).await?.ok_or_else(unknown)?;
+    let g = member_group(conn, group, &identity).await?;
+    if g.state.call {
+        return Err(conflict("call_group_refused"));
+    }
+    let welcomed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM gr_welcomed WHERE group_id=$1 AND account=$2)",
+    )
+    .bind(group)
+    .bind(account)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !welcomed {
+        return Err(conflict("group_unwelcomed"));
+    }
+    let taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM gr_messages WHERE group_id=$1 AND sender=$2 AND message_id=$3)",
+    )
+    .bind(group)
+    .bind(&identity)
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if taken {
+        return Err(conflict("idempotency_conflict"));
+    }
+    Ok(())
 }
 
 /// `(identity, current active account)` of every member, by identity; the
@@ -513,6 +572,7 @@ pub(crate) async fn control(
             ciphertext,
             wake,
             call,
+            attachment,
         } => {
             let upload = Upload {
                 group: &group,
@@ -520,6 +580,7 @@ pub(crate) async fn control(
                 ciphertext: &ciphertext,
                 wake,
                 call,
+                attachment,
             };
             send(conn, credential, &identity, calls, upload).await
         }
@@ -622,11 +683,20 @@ pub(crate) async fn control(
                 // What starts a call is for the phones whose app takes
                 // group calls, here as in the inbox (ADR-0038).
                 let calls = group_calls::takes(conn, &credential.account).await?;
-                sqlx::query_as("SELECT message_id,sequence,account,ciphertext FROM gr_messages WHERE group_id=$1 AND sequence>$2 AND ciphertext IS NOT NULL AND ($4 OR call_start IS NULL) ORDER BY sequence LIMIT $3")
+                // And what announces an attachment object for the phones
+                // whose app reads a group's attachments (ADR-0088).
+                let objects = !crate::attachments::reading_groups(
+                    conn,
+                    std::slice::from_ref(&credential.account),
+                )
+                .await?
+                .is_empty();
+                sqlx::query_as("SELECT message_id,sequence,account,ciphertext FROM gr_messages WHERE group_id=$1 AND sequence>$2 AND ciphertext IS NOT NULL AND ($4 OR call_start IS NULL) AND ($5 OR NOT attachment) ORDER BY sequence LIMIT $3")
                     .bind(&group)
                     .bind(after)
                     .bind(limit)
                     .bind(calls)
+                    .bind(objects)
                     .fetch_all(&mut *conn)
                     .await?
             } else {
@@ -818,9 +888,13 @@ async fn apply(
     admissible(conn, &added, g.state.call).await?;
     store_change(conn, &id, g.changes, &hash, change).await?;
     for member in &added {
-        sqlx::query("INSERT INTO gr_members(group_id,identity) VALUES($1,$2)")
+        // `joined`: an attachment object announced before this change is
+        // not read by who comes with it, also a member that comes back
+        // (`attachments`).
+        sqlx::query("INSERT INTO gr_members(group_id,identity,joined) VALUES($1,$2,$3)")
             .bind(&id)
             .bind(member)
+            .bind(g.changes)
             .execute(&mut *conn)
             .await?;
     }
@@ -947,6 +1021,7 @@ struct Upload<'a> {
     ciphertext: &'a str,
     wake: crate::push_relay::WakeKind,
     call: Option<group_calls::Start>,
+    attachment: bool,
 }
 
 async fn send(
@@ -962,12 +1037,14 @@ async fn send(
         ciphertext,
         wake,
         call,
+        attachment: object,
     } = upload;
     // Only the message that starts a call asks for the wake of a call, and
     // it asks for no other: the server chooses what its recipients get.
     if !canonical_id(message)
         || (wake == crate::push_relay::WakeKind::Call) != call.is_some()
         || call.as_ref().is_some_and(|call| !call.shaped())
+        || (object && call.is_some())
     {
         return Err(invalid());
     }
@@ -986,18 +1063,21 @@ async fn send(
     // An exact retry of an accepted message gets the original acceptance and
     // no second fan-out, whatever changed since, also when the sender has
     // left or was removed meanwhile (ADR-0029, Delivery 2).
-    let old: Option<(i64, String, Option<String>)> = sqlx::query_as(
-        "SELECT sequence,digest,call_start FROM gr_messages WHERE group_id=$1 AND sender=$2 AND message_id=$3",
+    let old: Option<(i64, String, Option<String>, bool)> = sqlx::query_as(
+        "SELECT sequence,digest,call_start,attachment FROM gr_messages WHERE group_id=$1 AND sender=$2 AND message_id=$3",
     )
     .bind(id)
     .bind(identity)
     .bind(message)
     .fetch_optional(&mut *conn)
     .await?;
-    if let Some((sequence, old, started)) = old {
-        // The retry says of a call what the first upload said, or nothing
-        // as the first did.
-        if old != stored || started != call.as_ref().map(group_calls::Start::kept) {
+    if let Some((sequence, old, started, announced)) = old {
+        // The retry says of a call and of an attachment what the first
+        // upload said, or nothing as the first did.
+        if old != stored
+            || started != call.as_ref().map(group_calls::Start::kept)
+            || announced != object
+        {
             return Err(conflict("idempotency_conflict"));
         }
         return Ok(Outcome::of(json!({"id": message, "sequence": sequence})));
@@ -1052,6 +1132,9 @@ async fn send(
     {
         return Err(conflict("call_group_refused"));
     }
+    // A message announces the object this phone reserved for the group
+    // under the message's ID, whole and within its time, and says so.
+    crate::attachments::announced(conn, id, &credential.account, message, object).await?;
     // The call opens with the message that starts it, or neither is kept.
     if let Some(call) = &call {
         group_calls::start(conn, calls, id, identity, g.state.call, call).await?;
@@ -1086,7 +1169,7 @@ async fn send(
     sqlx::query("UPDATE gr_meta SET records=records+1 WHERE id=1")
         .execute(&mut *conn)
         .await?;
-    sqlx::query("INSERT INTO gr_messages(sequence,group_id,sender,account,message_id,digest,size,ciphertext) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+    sqlx::query("INSERT INTO gr_messages(sequence,group_id,sender,account,message_id,digest,size,ciphertext,attachment) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
         .bind(sequence)
         .bind(id)
         .bind(identity)
@@ -1095,16 +1178,25 @@ async fn send(
         .bind(&stored)
         .bind(bytes.len() as i32)
         .bind(&bytes)
+        .bind(object)
         .execute(&mut *conn)
         .await?;
     if let Some(call) = &call {
         group_calls::mark(conn, sequence, call).await?;
     }
     let mut recipients = Vec::new();
+    let mut readers = Vec::new();
     let wake = if call.is_some() {
         group_calls::wake(roster.len())
     } else {
         wake
+    };
+    // The phones whose app reads a group's attachments, asked once.
+    let reading = if object {
+        let phones: Vec<String> = roster.iter().filter_map(|(_, a)| a.clone()).collect();
+        crate::attachments::reading_groups(conn, &phones).await?
+    } else {
+        Vec::new()
     };
     for (member, account) in roster {
         let Some(account) = account else { continue };
@@ -1132,6 +1224,15 @@ async fn send(
         if g.state.call && !group_calls::takes_call_groups(conn, &account).await? {
             continue;
         }
+        // A message that announces an object goes only to a phone whose
+        // app reads a group's attachments: an older app refuses it. Each
+        // phone it goes to is a reader of the object.
+        if object {
+            if !reading.contains(&account) {
+                continue;
+            }
+            readers.push(account.clone());
+        }
         // A phone that has not acknowledged its welcome does not know the
         // group yet: the message is held for it here, outside its inbox,
         // and the phone asks for what was held once it is in (`held`), at
@@ -1152,6 +1253,9 @@ async fn send(
         if welcomed {
             recipients.push(account);
         }
+    }
+    if object {
+        crate::attachments::sent(conn, message, &readers).await?;
     }
     drop_fetched(conn, Some(id)).await?;
     Ok(Outcome {

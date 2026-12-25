@@ -905,6 +905,7 @@ async fn legacy_registration_and_unknown_routes_are_absent() {
             "call_groups",
             "device_messages",
             "devices",
+            "group_attachments",
             "group_calls",
             "groups",
             "protocol",
@@ -6267,13 +6268,26 @@ fn group_frame(
     by: &Member,
     text: &[u8],
 ) -> (String, String) {
-    use base64::{engine::general_purpose::STANDARD, Engine};
     let id = uuid::Uuid::new_v4().to_string();
+    let ciphertext = group_frame_as(&id, group, head, roster, by, text);
+    (id, ciphertext)
+}
+
+/// The frame of the message `id`.
+fn group_frame_as(
+    id: &str,
+    group: &str,
+    head: &str,
+    roster: &str,
+    by: &Member,
+    text: &[u8],
+) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine};
     let sender = identity_of(by);
     let signature = Ed25519SecretKey::from_base64(&by.device.auth_secret)
         .unwrap()
         .sign(&frame_bytes(
-            group, head, roster, &sender, &id, "session", text,
+            group, head, roster, &sender, id, "session", text,
         ))
         .to_base64();
     let mut bytes = vec![3];
@@ -6283,7 +6297,7 @@ fn group_frame(
         .to_string()
         .into_bytes(),
     );
-    (id, STANDARD.encode(bytes))
+    STANDARD.encode(bytes)
 }
 
 /// The roster the server reports to `m` now.
@@ -11040,6 +11054,433 @@ async fn reserve(s: &Server, m: &Member, id: &str, recipient: &str) -> (u16, Val
     .await
 }
 
+/// ADR-0029, Delivery 5: an object is reserved for a group by a member's
+/// phone, announced by the group message with its ID, read by the phones
+/// that message went to while their nickname is in the group, and gone
+/// when the last of them has it.
+#[tokio::test]
+async fn a_groups_object_is_read_by_the_phones_its_message_went_to() {
+    let s = server().await;
+    let anna = member(&s, "anna_gfile").await;
+    let boris = member(&s, "boris_gfile").await;
+    let carl = member(&s, "carl_gfile").await;
+    let dora = member(&s, "dora_gfile").await;
+    let eve = member(&s, "eve_gfile").await;
+    capable(&s, &[&anna, &boris, &carl, &dora]).await;
+    let create = group_create(
+        &anna,
+        group_state(&[&anna, &boris, &carl, &dora], &anna, History::Shown),
+    );
+    let group = create.hash().unwrap();
+    let (status, v) = groups(&s, &anna, json!({"op":"create","change":create})).await;
+    assert_eq!(status, 200, "{v}");
+    let health: Value = s
+        .http
+        .get(format!("{}/health", s.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["group_attachments"], "group-attachment-v1");
+    let reserve = |id: &str| json!({"op":"create","id":id,"group":group,"size":4096});
+    let exists = |id: String| {
+        let db = s.db.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM ss_attachments WHERE id=$1)")
+                .bind(id)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    // Not for a stranger, not before the phone acknowledged its welcome,
+    // and for a group or an account, never both or neither.
+    let (status, v) = attachments(&s, &eve, reserve(&id)).await;
+    assert_eq!((status, v["error"].as_str()), (404, Some("group_unknown")));
+    let (status, v) = attachments(&s, &boris, reserve(&id)).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("group_unwelcomed"))
+    );
+    for body in [
+        json!({"op":"create","id":id,"size":4096}),
+        json!({"op":"create","id":id,"group":group,"recipient":boris.device.credential.account,"size":4096}),
+        json!({"op":"create","id":id,"group":null,"recipient":boris.device.credential.account,"size":4096}),
+        json!({"op":"create","id":id,"group":group,"size":4096,"fact":"transient"}),
+        json!({"op":"create","id":id,"group":"nogroup","size":4096}),
+    ] {
+        let (status, v) = attachments(&s, &anna, body.clone()).await;
+        assert_eq!(status, 400, "{body}: {v}");
+    }
+    assert!(!exists(id.clone()).await);
+    for m in [&boris, &carl] {
+        let (status, _) = groups(&s, m, json!({"op":"ack","group":group})).await;
+        assert_eq!(status, 200);
+    }
+    // Boris and Dora read a group's attachments, Carl's app does not; Dora
+    // has not acknowledged her welcome yet.
+    for m in [&boris, &dora] {
+        let (status, v) = attachments(&s, m, json!({"op":"group_capable"})).await;
+        assert_eq!((status, v), (200, json!({"group_capable":true})));
+    }
+    let (status, v) = attachments(&s, &anna, json!({"op":"group_capable","enabled":true})).await;
+    assert_eq!(status, 400, "{v}");
+    for _ in 0..2 {
+        let (status, v) = attachments(&s, &anna, reserve(&id)).await;
+        assert_eq!(
+            (status, v),
+            (
+                200,
+                json!({"id":id,"chunks":1,"completed":false,"albums":true})
+            )
+        );
+    }
+    // The same ID for an account, or for the group by another member, is
+    // another reservation.
+    let (status, v) = self::reserve(&s, &anna, &id, &boris.device.credential.account).await;
+    assert_eq!((status, v), (409, json!({"error":"idempotency_conflict"})));
+    let (status, v) = attachments(&s, &boris, reserve(&id)).await;
+    assert_eq!((status, v), (409, json!({"error":"idempotency_conflict"})));
+
+    // Its message is not taken before the object is whole.
+    let roster = roster_now(&s, &anna, &group).await;
+    let frame = group_frame_as(&id, &group, &group, &roster, &anna, b"photo");
+    let send = json!({"op":"send","group":group,"id":id,"ciphertext":frame,"attachment":true});
+    let (status, v) = groups(&s, &anna, send.clone()).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("attachment_incomplete"))
+    );
+    // Nor a message that announces an object nobody reserved, or one
+    // another phone reserved, or one that also starts a call.
+    let stray = uuid::Uuid::new_v4().to_string();
+    let stray_frame = group_frame_as(&stray, &group, &group, &roster, &anna, b"none");
+    let (status, v) = groups(
+        &s,
+        &anna,
+        json!({"op":"send","group":group,"id":stray,"ciphertext":stray_frame,"attachment":true}),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (404, Some("attachment_unknown"))
+    );
+    let theirs = group_frame_as(&id, &group, &group, &roster, &boris, b"theirs");
+    let (status, v) = groups(
+        &s,
+        &boris,
+        json!({"op":"send","group":group,"id":id,"ciphertext":theirs,"attachment":true}),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (404, Some("attachment_unknown"))
+    );
+    // Nor the same message without the word that it announces its object.
+    let (status, v) = groups(
+        &s,
+        &anna,
+        json!({"op":"send","group":group,"id":id,"ciphertext":frame}),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (409, Some("attachment_expected"))
+    );
+    // A UUID of another version is no message's ID, so no object's.
+    let (status, v) = attachments(&s, &anna, reserve("018f4e2a-7b1c-7def-8abc-0123456789ab")).await;
+    assert_eq!(status, 400, "{v}");
+    let chunk = vec![7u8; 4096 + 16];
+    let path = format!("/v2/attachments/{id}/0");
+    let (status, v) = session_put(&s, &anna.device, &anna.session, &path, &chunk).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = attachments(&s, &anna, json!({"op":"complete","id":id})).await;
+    assert_eq!(status, 200, "{v}");
+    // Before its message nobody but the sender reads it.
+    assert_eq!(session_get(&s, &boris, &path).await.0, 404);
+    assert_eq!(session_get(&s, &anna, &path).await, (200, chunk.clone()));
+    let (status, v) = groups(&s, &anna, send.clone()).await;
+    assert_eq!(status, 200, "{v}");
+    let sequence = v["sequence"].as_i64().unwrap();
+    let (status, v) = groups(&s, &anna, send).await;
+    assert_eq!((status, v["sequence"].as_i64()), (200, Some(sequence)));
+    // A retry says of the object what the first upload said.
+    let (status, v) = groups(
+        &s,
+        &anna,
+        json!({"op":"send","group":group,"id":id,"ciphertext":frame}),
+    )
+    .await;
+    assert_eq!((status, v), (409, json!({"error":"idempotency_conflict"})));
+
+    // The message goes to the phones that read a group's attachments, and
+    // those read the object: not Carl, whose app would refuse the message.
+    assert_eq!(
+        inbox(&s, &boris, 0).await["messages"][0]["ciphertext"],
+        json!(frame)
+    );
+    assert!(inbox(&s, &carl, 0).await["messages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(session_get(&s, &boris, &path).await, (200, chunk.clone()));
+    for m in [&carl, &eve] {
+        assert_eq!(session_get(&s, m, &path).await.0, 404);
+    }
+    // Nor does the shown history give it to Carl's app.
+    async fn history(s: &Server, m: &Member, group: &str) -> usize {
+        let (status, v) = groups(s, m, json!({"op":"history","group":group})).await;
+        assert_eq!(status, 200, "{v}");
+        v["messages"].as_array().unwrap().len()
+    }
+    assert_eq!(
+        (
+            history(&s, &boris, &group).await,
+            history(&s, &carl, &group).await
+        ),
+        (1, 0)
+    );
+    // A message of the same phone that is no object's goes to all three.
+    let (status, v) = group_send(&s, &group, &group, &anna, b"text").await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        inbox(&s, &carl, 0).await["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Dora's message is held until she is in; she is a reader meanwhile.
+    // Only the sender cancels; a reader gives up its own reading, also
+    // twice, and the object stays for the others.
+    let (status, _) = attachments(&s, &boris, json!({"op":"cancel","id":id})).await;
+    assert_eq!(status, 404);
+    let (status, _) = attachments(&s, &anna, json!({"op":"received","id":id})).await;
+    assert_eq!(status, 404);
+    let (status, _) = attachments(
+        &s,
+        &boris,
+        json!({"op":"received","id":id,"sender":carl.device.credential.account}),
+    )
+    .await;
+    assert_eq!(status, 404);
+    assert_eq!(session_get(&s, &boris, &path).await.0, 200);
+    for _ in 0..2 {
+        let (status, v) = attachments(
+            &s,
+            &boris,
+            json!({"op":"received","id":id,"sender":anna.device.credential.account}),
+        )
+        .await;
+        assert_eq!((status, v), (200, json!({"id":id,"deleted":true})));
+    }
+    assert_eq!(session_get(&s, &boris, &path).await.0, 404);
+    assert!(exists(id.clone()).await);
+    let (status, _) = groups(&s, &dora, json!({"op":"ack","group":group})).await;
+    assert_eq!(status, 200);
+    assert_eq!(session_get(&s, &dora, &path).await, (200, chunk.clone()));
+
+    // A removed member reads no more and is not waited for: with no reader
+    // left the object is gone, and nothing is reserved under the ID of a
+    // message the group took. The history still keeps it from Carl.
+    let remove = group_next(
+        &create,
+        Op::Remove,
+        group_state(&[&anna, &boris, &carl], &anna, History::Shown),
+        &anna,
+    );
+    let (status, v) = groups(&s, &anna, json!({"op":"change","change":remove})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(session_get(&s, &dora, &path).await.0, 404);
+    // Nor when its nickname comes back: it reads what is sent from then.
+    let back = group_next(
+        &remove,
+        Op::Add,
+        group_state(&[&anna, &boris, &carl, &dora], &anna, History::Shown),
+        &anna,
+    );
+    let (status, v) = groups(&s, &anna, json!({"op":"change","change":back})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(session_get(&s, &dora, &path).await.0, 404);
+    let remove = group_next(
+        &back,
+        Op::Remove,
+        group_state(&[&anna, &boris, &carl], &anna, History::Shown),
+        &anna,
+    );
+    let (status, v) = groups(&s, &anna, json!({"op":"change","change":remove})).await;
+    assert_eq!(status, 200, "{v}");
+    // The cleanup ends her reading, and the object goes with the last.
+    assert!(exists(id.clone()).await);
+    paranoid_server::sweep_attachment_readers(&s.db)
+        .await
+        .unwrap();
+    assert!(!exists(id.clone()).await);
+    let (status, v) = attachments(&s, &anna, reserve(&id)).await;
+    assert_eq!((status, v), (409, json!({"error":"idempotency_conflict"})));
+    assert_eq!(
+        (
+            history(&s, &boris, &group).await,
+            history(&s, &carl, &group).await
+        ),
+        (2, 1)
+    );
+
+    // An object whose message nobody could be given is gone with it, and
+    // one whose last reader has it is gone at once.
+    let head = remove.hash().unwrap();
+    for (readers, by) in [(0, &boris), (1, &anna)] {
+        let id = uuid::Uuid::new_v4().to_string();
+        let (status, v) = attachments(&s, by, reserve(&id)).await;
+        assert_eq!(status, 200, "{v}");
+        let path = format!("/v2/attachments/{id}/0");
+        let (status, v) = session_put(&s, &by.device, &by.session, &path, &chunk).await;
+        assert_eq!(status, 200, "{v}");
+        let (status, v) = attachments(&s, by, json!({"op":"complete","id":id})).await;
+        assert_eq!(status, 200, "{v}");
+        let roster = roster_now(&s, by, &group).await;
+        let frame = group_frame_as(&id, &group, &head, &roster, by, b"voice");
+        let (status, v) = groups(
+            &s,
+            by,
+            json!({"op":"send","group":group,"id":id,"ciphertext":frame,"attachment":true}),
+        )
+        .await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(exists(id.clone()).await, readers == 1);
+        if readers == 1 {
+            let (status, _) = attachments(&s, &boris, json!({"op":"received","id":id})).await;
+            assert_eq!(status, 200);
+            assert!(!exists(id).await);
+        }
+    }
+
+    // An object past its time is not announced, also before the cleanup
+    // took it.
+    let id = uuid::Uuid::new_v4().to_string();
+    let (status, v) = attachments(&s, &anna, reserve(&id)).await;
+    assert_eq!(status, 200, "{v}");
+    let path = format!("/v2/attachments/{id}/0");
+    let (status, v) = session_put(&s, &anna.device, &anna.session, &path, &chunk).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = attachments(&s, &anna, json!({"op":"complete","id":id})).await;
+    assert_eq!(status, 200, "{v}");
+    let roster = roster_now(&s, &anna, &group).await;
+    let frame = group_frame_as(&id, &group, &head, &roster, &anna, b"late");
+    // Finished and past its keeping time, then unfinished and past the
+    // time of an upload.
+    for past in [
+        "UPDATE ss_attachments SET completed=completed-keep-1 WHERE id=$1",
+        "UPDATE ss_attachments SET completed=NULL,created=created-8*24*3600 WHERE id=$1",
+    ] {
+        sqlx::query(past).bind(&id).execute(&s.db).await.unwrap();
+        let (status, v) = groups(
+            &s,
+            &anna,
+            json!({"op":"send","group":group,"id":id,"ciphertext":frame,"attachment":true}),
+        )
+        .await;
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (404, Some("attachment_unknown")),
+            "{past}"
+        );
+    }
+    // It is gone for every request alike, so the same ID is reserved,
+    // uploaded and finished anew without waiting for the cleanup.
+    let (status, v) = attachments(&s, &anna, json!({"op":"complete","id":id})).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (404, Some("attachment_unknown"))
+    );
+    assert_eq!(session_get(&s, &anna, &path).await.0, 404);
+    let (status, v) = attachments(&s, &anna, reserve(&id)).await;
+    assert_eq!((status, &v["completed"]), (200, &json!(false)), "{v}");
+    let (status, v) = session_put(&s, &anna.device, &anna.session, &path, &chunk).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = attachments(&s, &anna, json!({"op":"complete","id":id})).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, _) = attachments(&s, &anna, json!({"op":"cancel","id":id})).await;
+    assert_eq!(status, 200);
+
+    // An account's deletion ends its readings and deletes, in the same
+    // transaction, the object that waited only for it.
+    let (status, v) = attachments(&s, &carl, json!({"op":"group_capable"})).await;
+    assert_eq!(status, 200, "{v}");
+    let id = uuid::Uuid::new_v4().to_string();
+    let (status, v) = attachments(&s, &anna, reserve(&id)).await;
+    assert_eq!(status, 200, "{v}");
+    let path = format!("/v2/attachments/{id}/0");
+    let (status, v) = session_put(&s, &anna.device, &anna.session, &path, &chunk).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = attachments(&s, &anna, json!({"op":"complete","id":id})).await;
+    assert_eq!(status, 200, "{v}");
+    let roster = roster_now(&s, &anna, &group).await;
+    let frame = group_frame_as(&id, &group, &head, &roster, &anna, b"last");
+    let (status, v) = groups(
+        &s,
+        &anna,
+        json!({"op":"send","group":group,"id":id,"ciphertext":frame,"attachment":true}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let (status, _) = attachments(&s, &boris, json!({"op":"received","id":id})).await;
+    assert_eq!(status, 200);
+    assert_eq!(session_get(&s, &carl, &path).await.0, 200);
+    let (status, v) = session_json(
+        &s,
+        &carl.device,
+        &carl.session,
+        "/v3/account/delete",
+        &json!({"name": "carl_gfile"}),
+    )
+    .await;
+    assert_eq!((status, v), (200, json!({"deleted": true})));
+    assert!(!exists(id.clone()).await);
+
+    // The cleanup stops waiting for a phone the server serves no more.
+    let id = uuid::Uuid::new_v4().to_string();
+    let (status, v) = attachments(&s, &anna, reserve(&id)).await;
+    assert_eq!(status, 200, "{v}");
+    let path = format!("/v2/attachments/{id}/0");
+    let (status, v) = session_put(&s, &anna.device, &anna.session, &path, &chunk).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = attachments(&s, &anna, json!({"op":"complete","id":id})).await;
+    assert_eq!(status, 200, "{v}");
+    let roster = roster_now(&s, &anna, &group).await;
+    let frame = group_frame_as(&id, &group, &head, &roster, &anna, b"file");
+    let (status, v) = groups(
+        &s,
+        &anna,
+        json!({"op":"send","group":group,"id":id,"ciphertext":frame,"attachment":true}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        paranoid_server::sweep_attachment_readers(&s.db)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(exists(id.clone()).await);
+    sqlx::query("UPDATE ss_accounts SET mode='revoked' WHERE account=$1")
+        .bind(&boris.device.credential.account)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        paranoid_server::sweep_attachment_readers(&s.db)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(!exists(id).await);
+}
+
 /// ADR-0042: a reservation tells whether the recipient's app reads albums,
 /// as the app said before it was made, and a retry answers the same.
 #[tokio::test]
@@ -13070,6 +13511,18 @@ async fn the_devices_of_a_member_share_its_quotas() {
     ] {
         assert_eq!(error(&answer), (429, "too_many_uploads"));
     }
+    // Uploads past their time hold their room until the cleanup.
+    sqlx::query("UPDATE ss_attachments SET created=1 WHERE completed IS NULL")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let answer = as_member(&s, &anna, "/v2/attachments", create()).await;
+    assert_eq!(error(&answer), (429, "too_many_uploads"));
+    paranoid_server::sweep_attachment_readers(&s.db)
+        .await
+        .unwrap();
+    let answer = as_member(&s, &anna, "/v2/attachments", create()).await;
+    assert_eq!(answer.0, 200, "{}", answer.1);
 }
 
 #[tokio::test]
