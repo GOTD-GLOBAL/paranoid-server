@@ -21,7 +21,8 @@ umask 077
 # ADMIN_MODE: empty (no administrator option), "set" (--admin) or "if-none" (--admin-if-none).
 # ADMIN_KEY: the public administration key of that administrator (--admin-key, ADR-0028).
 # TRIAL: until when a trial server admits new members, in Unix seconds (--trial-until, #439).
-BINARY="" IP="" REGISTRAR="" ADMIN="" ADMIN_MODE="" ADMIN_KEY="" TRIAL="" TRIAL_SET=""
+# DATABASE: the database of a server moved here (--database, a pg_dump of move.sh).
+BINARY="" IP="" REGISTRAR="" ADMIN="" ADMIN_MODE="" ADMIN_KEY="" TRIAL="" TRIAL_SET="" DATABASE=""
 while [ $# -gt 0 ]; do
   [ $# -ge 2 ] || { echo "argument without a value: $1" >&2; exit 2; }
   case "$1" in
@@ -32,10 +33,12 @@ while [ $# -gt 0 ]; do
     --admin-if-none) ADMIN="$2"; ADMIN_MODE=if-none; shift 2 ;;
     --admin-key) ADMIN_KEY="$2"; shift 2 ;;
     --trial-until) TRIAL="$2"; TRIAL_SET=1; shift 2 ;;
+    --database) [ -n "$2" ] || { echo "--database names no file" >&2; exit 2; }; DATABASE="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 [ -n "$BINARY" ] && [ -f "$BINARY" ] || { echo "--binary <paranoid-server> required" >&2; exit 2; }
+[ -z "$DATABASE" ] || [ -f "$DATABASE" ] || { echo "--database names no file" >&2; exit 2; }
 # Seconds the server reads as a positive 64-bit number: at most 18 digits, no leading zero.
 # `off` is the operator's word that the trial is over (release 25 or later).
 if [ -n "$TRIAL_SET" ] && ! [[ "$TRIAL" =~ ^([1-9][0-9]{0,17}|off)$ ]]; then
@@ -92,12 +95,61 @@ ETC=/etc/paranoid
 # installed server's lock is taken before its addresses are read and held to the end of
 # the run, so that no run writes back an older choice over another's. A first installation
 # has nothing to read; its configuration block takes the lock itself.
+# The lock of a move (move.sh) comes first on every path, here as there: move.sh holds it
+# for the run it starts and says so.
+if [ -z "${PARANOID_MOVE_LOCKED:-}" ]; then
+  exec 8>>/var/lib/paranoid-move.lock
+  flock 8
+fi
 IDENTITY_LOCKED=""
 if [ -d "$ETC" ]; then
   exec 7>>"$ETC/identity.lock"
   flock 7
   IDENTITY_LOCKED=1
 fi
+# >>> one line (crates/engine/tests/install.rs runs this block)
+# The configuration is kept line by line (below), so each setting stands on one line: a
+# value that goes on after a backslash or inside quotes to the next line, as systemd
+# would read it, stops the run here, before anything of the server changes.
+if [ -f "$ETC/identity.env" ] && awk '
+    /\\[ \t]*$/ { bad = 1 }
+    match($0, /^[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*=[ \t]*/) {
+      value = substr($0, RSTART + RLENGTH); sub(/[ \t]+$/, "", value); quote = substr(value, 1, 1)
+      if ((quote == "\"" || quote == "\047") && (length(value) < 2 || substr(value, length(value)) != quote \
+          || substr(value, length(value) - 1, 1) == "\\")) bad = 1
+    }
+    END { exit !bad }' "$ETC/identity.env"; then
+  echo "a setting in $ETC/identity.env goes on to a next line; write each on one line" >&2; exit 2
+fi
+# <<< one line
+MOVE=/var/lib/paranoid-move
+# >>> move state (crates/engine/tests/install.rs runs this block)
+# A server that moved to another machine (move.sh pack) never starts here again by an
+# update or a repair: two machines answering under one name would each take messages
+# the other never sees. Only `move.sh back` lifts the mark.
+if [ -e "$ETC/moved" ]; then
+  echo "this server moved to another machine; it is not started here (move.sh back undoes the move)" >&2; exit 2
+fi
+# A machine that a move reached (move.sh unpack) goes by the move's state, read under the
+# move's lock taken above: the server is started there only
+# after `move.sh start` recorded that, and a database is restored only while a move
+# prepares the machine. A state that cannot be read, or is none of a move's, stops the
+# run.
+MOVE_STATE=none
+if [ -e "$MOVE" ]; then
+  MOVE_STATE=$(sed -n 1p "$MOVE") || MOVE_STATE=""
+  case "$MOVE_STATE" in
+    preparing|prepared|started|cancelled) ;;
+    *) echo "$MOVE names no state of a move; nothing was changed" >&2; exit 2 ;;
+  esac
+fi
+if [ -n "$DATABASE" ]; then
+  [ "$MOVE_STATE" = preparing ] \
+    || { echo "--database is for a machine a move prepares (move.sh unpack); this one's state is $MOVE_STATE" >&2; exit 2; }
+elif [ "$MOVE_STATE" != none ] && [ "$MOVE_STATE" != started ]; then
+  echo "a move left this machine $MOVE_STATE: the server is started here by move.sh start only" >&2; exit 2
+fi
+# <<< move state
 # >>> addresses (crates/engine/tests/install.rs runs this block with a stand-in ip)
 # Two addresses (ADR-0057 point 3). The realm's, REALM_IP, is the server's name: phones
 # pin it with the key, the certificate names it and so does the voice relay's answer. The
@@ -252,12 +304,12 @@ fi
 TOOLS=(coturn ufw openssl curl iproute2 unattended-upgrades bind9-dnsutils)
 if [ -n "$DB_MAJOR" ]; then
   # The client's programs are a package of their own, and this script needs them too.
-  DATABASE=("postgresql-$DB_MAJOR" "postgresql-client-$DB_MAJOR")
+  PG_PACKAGES=("postgresql-$DB_MAJOR" "postgresql-client-$DB_MAJOR")
 else
-  DATABASE=(postgresql)
+  PG_PACKAGES=(postgresql)
 fi
 MISSING=()
-for package in "${DATABASE[@]}" "${TOOLS[@]}"; do
+for package in "${PG_PACKAGES[@]}" "${TOOLS[@]}"; do
   grep -qxF "$package installed" <<<"$DPKG" || MISSING+=("$package")
 done
 # With everything installed the package manager is not asked: an update of the server does
@@ -341,6 +393,30 @@ done
 apt-mark manual "postgresql-$DB_MAJOR" "${TOOLS[@]}" >/dev/null 2>&1 \
   || log "cannot mark as needed, keep installed: postgresql-$DB_MAJOR ${TOOLS[*]}"
 # <<< database version
+
+# A server a move started here (move.sh start) runs on the database that move restored,
+# known by the mark move.sh left on it, and on no earlier copy of it: an update does not
+# start what a repeated move.sh start refuses. Answers 0 for that database, 1 when it
+# cannot be read and 2 for another one or none.
+moved_database() {
+  local at mark held
+  # Without the record of what the move restored nothing is started on a guess.
+  [ -s "$MOVE.database" ] \
+    || { log "$MOVE.database, the record of the database the move restored, is missing: the server is not started on a database that cannot be told from an earlier copy (deploy/one-touch/README.md)"; return 2; }
+  read -r _ _ at mark < "$MOVE.database" || true
+  held=$(runuser -u paranoid -- "$PGBIN/psql" -h "$SOCK" -d paranoid -v ON_ERROR_STOP=1 -Atqc \
+    "SELECT sequence || ' ' || coalesce(shobj_description(d.oid, 'pg_database'), '') FROM ss_meta, pg_database d WHERE id=1 AND d.datname='paranoid'" 2>/dev/null) \
+    || { log "cannot read the mark of the move in the database; the server was not changed"; return 1; }
+  [ -n "$mark" ] && [ "${held#* }" = "$mark" ] && [[ "$at" =~ ^[0-9]+$ ]] \
+    && [[ "${held%% *}" =~ ^[0-9]+$ ]] && [ "${held%% *}" -ge "$at" ] \
+    || { log "the database here is not the one the move restored, or an earlier copy of it: put the moved database back before this run (deploy/one-touch/README.md)"; return 2; }
+}
+# Asked before the run changes anything, where the database answers (it does while the
+# server runs): a refusal leaves the running server and its programs as they were, and
+# whoever started the run (the helper's update) has nothing to put back or restart.
+if [ "$MOVE_STATE" = started ] && runuser -u paranoid -- "$PGBIN/pg_isready" -h "$SOCK" -q 2>/dev/null; then
+  moved_database || exit $?
+fi
 
 log "users and directories"
 id paranoid >/dev/null 2>&1 || useradd --system --home-dir "$BASE" --shell /usr/sbin/nologin paranoid
@@ -469,12 +545,33 @@ DB_URL="postgresql://paranoid@localhost/paranoid?host=$SOCK"
 if [ "$(runuser -u paranoid -- "$PGBIN/psql" -h "$SOCK" -d postgres -Atqc "SELECT 1 FROM pg_database WHERE datname='paranoid'")" != 1 ]; then
   runuser -u paranoid -- "$PGBIN/createdb" -h "$SOCK" paranoid
 fi
+# The database of a server moved here (move.sh unpack), only into a database that holds
+# nothing, in one transaction. A database that already holds tables is not the moved
+# server's, whatever name it carries (an installer run meanwhile may have made an empty
+# one under that name): the run stops, and the machine is not prepared.
+if [ -n "$DATABASE" ]; then
+  TABLES=$(runuser -u paranoid -- "$PGBIN/psql" -h "$SOCK" -d paranoid -v ON_ERROR_STOP=1 -Atqc \
+    "SELECT count(*) FROM pg_tables WHERE schemaname='public'") \
+    || { log "cannot read the database; nothing was restored"; exit 1; }
+  [ "$TABLES" = 0 ] || { log "the database here already holds tables; the moved server's was not restored"; exit 1; }
+  log "database of the moved server"
+  # It takes no writes from the moment it holds anything (a session opened before is
+  # ended), but the restoring itself, until
+  # move.sh start has recorded its decision: what a command of the server's own wrote
+  # here meanwhile would be lost with a move called off.
+  runuser -u paranoid -- "$PGBIN/psql" -h "$SOCK" -d paranoid -v ON_ERROR_STOP=1 -qc \
+    "ALTER DATABASE paranoid SET default_transaction_read_only = on; SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'paranoid' AND pid <> pg_backend_pid()" >/dev/null \
+    || { log "cannot close the database to writes; nothing was restored"; exit 1; }
+  runuser -u paranoid -- env PGOPTIONS=-cdefault_transaction_read_only=off "$PGBIN/pg_restore" -h "$SOCK" -d paranoid --single-transaction --exit-on-error --no-owner < "$DATABASE" \
+    || { log "the database was not restored; the server was not started"; exit 1; }
+fi
 
 # A server on a machine whose address is not its realm's, or whose configuration listened
-# on another address (also one moved back to its realm's), was moved here: its database
+# on another address (also one moved back to its realm's), or that a move started here
+# (also one that kept its address), was moved here: its database
 # comes with it, holding the same realm and pin. Without it the run stops before the
 # configuration or a schema is written, rather than start an empty server under the name.
-if [ "$IP" != "$REALM_IP" ] || { [ -n "$KEPT_BIND" ] && [ "$KEPT_BIND" != "$IP:$PORT" ]; }; then
+if [ -n "$DATABASE" ] || [ "$MOVE_STATE" = started ] || [ "$IP" != "$REALM_IP" ] || { [ -n "$KEPT_BIND" ] && [ "$KEPT_BIND" != "$IP:$PORT" ]; }; then
   # A failed question is told apart from an answer: a database that cannot be read here
   # is not one that is missing.
   held() { runuser -u paranoid -- "$PGBIN/psql" -h "$SOCK" -d paranoid -v ON_ERROR_STOP=1 -Atqc "$1"; }
@@ -488,6 +585,18 @@ if [ "$IP" != "$REALM_IP" ] || { [ -n "$KEPT_BIND" ] && [ "$KEPT_BIND" != "$IP:$
     || { log "the database here holds no server: restore the database of $REALM before this run"; exit 2; }
   [ "$HELD_NAME" = "$REALM $PIN" ] \
     || { log "the database here is another server's, not $REALM with this key"; exit 2; }
+  # A server a move started here runs on the database that move restored and on no
+  # earlier copy of it; asked again here, with the database surely running.
+  if [ "$MOVE_STATE" = started ]; then
+    moved_database || exit $?
+  fi
+fi
+# A run with --database prepares the machine and ends here, before anything exists that
+# could start the server (its unit, the helper, the administrator's SSH login): the move
+# can still be called off. The next run, without --database, starts it.
+if [ -n "$DATABASE" ]; then
+  log "prepared: the database of $REALM is here; the server is not started"
+  exit 0
 fi
 # >>> configuration (crates/engine/tests/install.rs runs this block)
 # The administrator of a closed server (ADR-0018). --admin names one, also in place of
@@ -541,6 +650,12 @@ else
 fi
 # Written whole beside the old file and moved over it in one step: a run that stops
 # here leaves the old configuration, administrator included.
+# The names this installer writes or leaves out by its own rules.
+WRITTEN='PARANOID_MODE|PARANOID_DATABASE_URL|PARANOID_KEY_REALM|PARANOID_KEY_PIN|PARANOID_BIND'
+WRITTEN+='|PARANOID_REVIEWED_IDENTITY_V3_IP|PARANOID_TLS_CERT|PARANOID_TLS_KEY|PARANOID_TURN_SECRET_FILE'
+WRITTEN+='|PARANOID_TURN_RELAY_IP|PARANOID_TURN_MACHINE_IP|PARANOID_ADMIN_OWNER|PARANOID_REGISTRAR_KEYPAIR_FILE'
+WRITTEN+='|PARANOID_PUSH_RELAY|PARANOID_TRIAL_UNTIL|PARANOID_AVATAR_SERVER_MB|PARANOID_REGISTRY_SERVICE'
+WRITTEN+='|PARANOID_ADMIN_KEY|PARANOID_HELPER_SOCKET'
 {
 cat <<EOF
 PARANOID_MODE=identity-v3
@@ -573,6 +688,16 @@ if [ -n "$REGISTRY_SERVICE" ]; then echo "PARANOID_REGISTRY_SERVICE=$REGISTRY_SE
 if [ -n "$ADMIN" ] && [ -n "$ADMIN_KEY" ]; then
   echo "PARANOID_ADMIN_KEY=$ADMIN_KEY"
   echo "PARANOID_HELPER_SOCKET=/run/paranoid-helper/socket"
+fi
+# The operator's own settings (docs/api/server.md: the limits of attachments, the number
+# of people, an RPC of their own and the like) survive too: every line of the file that
+# sets a name this installer does not write itself, as it stands, blanks before the name
+# and before the equals sign included, as systemd reads it.
+if [ -f "$ETC/identity.env" ]; then
+  awk -v written="^($WRITTEN)\$" 'match($0, /^[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*=/) {
+    name = substr($0, RSTART, RLENGTH - 1); gsub(/[ \t]/, "", name)
+    if (name !~ written) print
+  }' "$ETC/identity.env"
 fi
 } > "$ETC/identity.env.new"
 chown root:paranoid "$ETC/identity.env.new"; chmod 0640 "$ETC/identity.env.new"
@@ -777,7 +902,7 @@ if [ -z "$DNS_DECIDE" ]; then
 elif [ -z "$DNS_HOST" ] || grep -Eq '^127\.|^::1$' <<<"$DNS_HOST" \
     || sed -n 's/^[[:space:]]*hosts:[[:space:]]*//p' "${NSSWITCH:-/etc/nsswitch.conf}" 2>/dev/null \
          | awk '{for (i = 1; i <= NF; i++) { if ($i == "dns") break; if ($i == "resolve") { found = 1; break } }} END {exit !found}' \
-    || grep -Eq '^PARANOID_REGISTRY_RPC=|^PARANOID_PUSH_RELAY=.*://' "$ETC/identity.env" "$ETC/rpc.env" 2>/dev/null; then
+    || grep -Eq '^[[:space:]]*PARANOID_REGISTRY_RPC[[:space:]]*=|^[[:space:]]*PARANOID_PUSH_RELAY[[:space:]]*=.*://' "$ETC/identity.env" "$ETC/rpc.env" 2>/dev/null; then
   DNS_ROOM=0
 else
   DNS_ROOM=$(( 3 - $(grep -c . <<<"$DNS_HOST") ))

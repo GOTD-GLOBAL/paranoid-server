@@ -368,7 +368,7 @@ Secrets are passed as file paths, never as values.
 
 ### Second entrance on port 443
 
-A server answers on port 443 too when its configuration names the port (ADR-0048). The installer does not set this up. It rewrites `identity.env` and the unit `paranoid-server.service` on every run, an update from the app included, so an operator keeps the setting where the installer writes nothing, in a drop-in of the unit, on a host where nothing else holds port 443:
+A server answers on port 443 too when its configuration names the port (ADR-0048). The installer does not set this up. It rewrites `identity.env` (keeping the lines whose names it does not write itself) and the unit `paranoid-server.service` on every run, an update from the app included, so an operator keeps the setting where the installer writes nothing, in a drop-in of the unit, on a host where nothing else holds port 443:
 
 ```sh
 mkdir -p /etc/systemd/system/paranoid-server.service.d
