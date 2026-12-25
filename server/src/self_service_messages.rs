@@ -31,6 +31,10 @@ pub(crate) async fn messages(
         // `after` says that the phone has stored everything up to it
         // (issue #405): what it stored no longer waits here.
         crate::message_store::acknowledge(tx, sender, c.after).await?;
+        // ADR-0077 point 3: the read says that the app passes repeats over.
+        if c.repeats == Some(1) {
+            crate::message_store::passes_repeats(tx, sender).await?;
+        }
         let rows:Vec<(String,i64,String,Vec<u8>)>=sqlx::query_as("SELECT message_id,sequence,sender,ciphertext FROM ss_messages WHERE recipient=$1 AND sequence>$2 AND ciphertext IS NOT NULL ORDER BY sequence LIMIT $3").bind(sender).bind(c.after).bind(limit).fetch_all(&mut **tx).await?;
         let mut page: Vec<(i64, Value)> = rows.into_iter().map(|(id,sequence,sender,bytes)|(sequence,json!({"id":id,"sequence":sequence,"sender":sender,"ciphertext":STANDARD.encode(bytes)}))).collect();
         // Group messages share the inbox and its sequence (ADR-0029); an

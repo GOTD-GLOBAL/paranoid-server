@@ -154,11 +154,14 @@ struct Cursor {
     limit: Option<i64>,
     /// `1`: the answer carries `signals` (ADR-0039), on a server that has them.
     signals: Option<u8>,
+    /// `1`: the caller's app passes over a 1:1 message that comes again
+    /// under a new sequence (ADR-0077 point 3).
+    repeats: Option<u8>,
 }
 impl Cursor {
     /// Whether the query is valid apart from `after` and `limit`.
     fn valid_signals(&self) -> bool {
-        self.signals.is_none_or(|value| value == 1)
+        self.signals.is_none_or(|value| value == 1) && self.repeats.is_none_or(|value| value == 1)
     }
 }
 

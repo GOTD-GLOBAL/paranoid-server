@@ -140,7 +140,7 @@ deleted: nothing the server sees proves that a sender has the answer to a
 submission, and a message must never get a second sequence (older apps stop
 receiving at the second copy; the core now [passes it over](messaging.md)). A record goes
 only with the account of its sender or recipient; records have a limit of
-their own. A message that is never acknowledged waits until
+their own. A read with `repeats=1` says that the caller's app passes such a repeat over (ADR-0077, point 3); any other value is `400`. The server keeps that for the account: it goes with the account, or at the next cleanup (at start and hourly) once the account is no longer active (a replaced phone, a banned member), and no read takes it back. No record is deleted for it yet. A message that is never acknowledged waits until
 the account of its sender or its recipient is deleted. A phone that returns with an older
 cursor than it once sent is not served the acknowledged messages again.
 
@@ -583,9 +583,9 @@ for typing and online, [signals](signals.md#the-engine)):
 
 ## Health
 
-`GET /health` returns `{status, protocol, realtime, admission, wake, push_keep, attachments, groups, group_calls, avatars, signals, devices, device_messages}` ([devices](devices.md#on-a-server)), and `attachment_facts` and `group_attachments` ([attachments](#attachments)), `call_hint` and `turn_early` where they apply, for
+`GET /health` returns `{status, protocol, realtime, admission, wake, push_keep, attachments, groups, group_calls, avatars, signals, devices, device_messages, repeats}` ([devices](devices.md#on-a-server)), and `attachment_facts` and `group_attachments` ([attachments](#attachments)), `call_hint` and `turn_early` where they apply, for
 example
-`{"status":"ok","protocol":"paranoid-identity-v3","realtime":"signed-long-poll-v1","admission":"open","wake":"submission-wake-v1","push_keep":"push-keep-v1","attachments":"attachment-v1","attachment_facts":["transient"],"group_attachments":"group-attachment-v1","groups":"group-v1","group_calls":"off","avatars":"avatar-v1","signals":"signals-v1","devices":"devices-v1","device_messages":"device-messages-v1"}`.
+`{"status":"ok","protocol":"paranoid-identity-v3","realtime":"signed-long-poll-v1","admission":"open","wake":"submission-wake-v1","push_keep":"push-keep-v1","attachments":"attachment-v1","attachment_facts":["transient"],"group_attachments":"group-attachment-v1","groups":"group-v1","group_calls":"off","avatars":"avatar-v1","signals":"signals-v1","devices":"devices-v1","device_messages":"device-messages-v1","repeats":"repeats-v1"}`.
 `admission` is `closed` on a server that admits only invited people
 ([identity](identity.md#closed-servers-and-invitations)); `wake` says the
-server accepts the `wake` field of a submission; `"push_keep":"push-keep-v1"`, that a relay registration may leave a kind out ([registration](push-wake.md#registration)). A server that wakes through the push relay adds `"call_hint":"call-hint-v1"`: it accepts `hint` in a submission and `wake_key` in a relay registration ([call hints](push-wake.md#call-hints)); one with a TURN relay adds `"turn_early":2`: it gives early credentials to a phone that rings, keeping two of the phone's four of the minute free ([calls](calls.md#turn-credentials)). A trial server adds `trial`, `{"until":<Unix seconds>}`, the time from which it admits nobody new ([identity](identity.md#closed-servers-and-invitations)).
+server accepts the `wake` field of a submission; `"push_keep":"push-keep-v1"`, that a relay registration may leave a kind out ([registration](push-wake.md#registration)); `repeats`, that it takes `repeats=1` in a read ([session operations](#session-operations)). A server that wakes through the push relay adds `"call_hint":"call-hint-v1"`: it accepts `hint` in a submission and `wake_key` in a relay registration ([call hints](push-wake.md#call-hints)); one with a TURN relay adds `"turn_early":2`: it gives early credentials to a phone that rings, keeping two of the phone's four of the minute free ([calls](calls.md#turn-credentials)). A trial server adds `trial`, `{"until":<Unix seconds>}`, the time from which it admits nobody new ([identity](identity.md#closed-servers-and-invitations)).

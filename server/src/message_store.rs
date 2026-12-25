@@ -15,6 +15,12 @@
 //! recipient. Records have a bound of their own instead (`SENDER_RECORDS`,
 //! `SERVER_RECORDS`), as the acceptance records of group messages have.
 //!
+//! `ss_repeat_clients` holds the accounts whose app said in a read
+//! (`repeats=1`, ADR-0077 point 3) that it passes such a repeat over. The row
+//! goes with the account, and when the account serves no more; no read takes
+//! it back, so reads that overlap, or one that only looks for a notification,
+//! change nothing.
+//!
 //! One submission may hold a copy for each of several devices (ADR-0069): a
 //! row for each, all with one sequence and one ID. One of them is the record
 //! (`record`), one of the sender's own devices if there is one, since it goes
@@ -53,7 +59,7 @@ pub(crate) const SERVER_RECORDS: i64 = 5_000_000;
 /// ciphertext, the totals table, and keys that let copies share a sequence.
 /// The last statement drops the delivered copies that an older build, which
 /// does not know them, kept.
-const SCHEMA: &str = "ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS digest BYTEA, ADD COLUMN IF NOT EXISTS size INTEGER, ADD COLUMN IF NOT EXISTS delivered BIGINT, ALTER COLUMN ciphertext DROP NOT NULL; UPDATE ss_messages SET digest=sha256(ciphertext),size=octet_length(ciphertext) WHERE digest IS NULL AND ciphertext IS NOT NULL; CREATE INDEX IF NOT EXISTS ss_messages_waiting ON ss_messages(recipient,sequence) WHERE ciphertext IS NOT NULL; CREATE TABLE IF NOT EXISTS ss_message_totals(sender TEXT PRIMARY KEY,rows BIGINT NOT NULL CHECK(rows>=0),bytes BIGINT NOT NULL CHECK(bytes>=0),records BIGINT NOT NULL CHECK(records>=0)); ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS request BYTEA, ADD COLUMN IF NOT EXISTS record BOOLEAN NOT NULL DEFAULT true; DO $$BEGIN IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='ss_messages'::regclass AND contype='p' AND array_length(conkey,1)=1) THEN ALTER TABLE ss_messages DROP CONSTRAINT ss_messages_pkey, DROP CONSTRAINT ss_messages_sender_message_id_key, ADD PRIMARY KEY(sequence,recipient), ADD UNIQUE(sender,message_id,recipient); END IF; END$$; DELETE FROM ss_messages WHERE NOT record AND ciphertext IS NULL";
+const SCHEMA: &str = "ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS digest BYTEA, ADD COLUMN IF NOT EXISTS size INTEGER, ADD COLUMN IF NOT EXISTS delivered BIGINT, ALTER COLUMN ciphertext DROP NOT NULL; UPDATE ss_messages SET digest=sha256(ciphertext),size=octet_length(ciphertext) WHERE digest IS NULL AND ciphertext IS NOT NULL; CREATE INDEX IF NOT EXISTS ss_messages_waiting ON ss_messages(recipient,sequence) WHERE ciphertext IS NOT NULL; CREATE TABLE IF NOT EXISTS ss_message_totals(sender TEXT PRIMARY KEY,rows BIGINT NOT NULL CHECK(rows>=0),bytes BIGINT NOT NULL CHECK(bytes>=0),records BIGINT NOT NULL CHECK(records>=0)); ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS request BYTEA, ADD COLUMN IF NOT EXISTS record BOOLEAN NOT NULL DEFAULT true; DO $$BEGIN IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='ss_messages'::regclass AND contype='p' AND array_length(conkey,1)=1) THEN ALTER TABLE ss_messages DROP CONSTRAINT ss_messages_pkey, DROP CONSTRAINT ss_messages_sender_message_id_key, ADD PRIMARY KEY(sequence,recipient), ADD UNIQUE(sender,message_id,recipient); END IF; END$$; DELETE FROM ss_messages WHERE NOT record AND ciphertext IS NULL; CREATE TABLE IF NOT EXISTS ss_repeat_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account))";
 
 /// Messages and bytes that wait, and records kept.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,6 +79,48 @@ pub(crate) async fn prepare(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(SCHEMA).execute(&mut *tx).await?;
     recount(&mut tx).await?;
     tx.commit().await
+}
+
+/// A read of `account` said that its app passes over a 1:1 message that
+/// comes again under a new sequence. Only that it said so, not when.
+pub(crate) async fn passes_repeats(
+    conn: &mut PgConnection,
+    account: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO ss_repeat_clients(account) VALUES($1) ON CONFLICT DO NOTHING")
+        .bind(account)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Deletes what these accounts said about their apps. The table is not there
+/// yet when an operator's command runs before the first start of this
+/// release.
+pub(crate) async fn forget_clients(
+    conn: &mut PgConnection,
+    accounts: &[String],
+) -> Result<(), sqlx::Error> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.ss_repeat_clients') IS NOT NULL")
+            .fetch_one(&mut *conn)
+            .await?;
+    if exists {
+        sqlx::query("DELETE FROM ss_repeat_clients WHERE account=ANY($1)")
+            .bind(accounts)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// At start and hourly: what an account that serves no more (a replaced
+/// phone, a banned member) said about its app is deleted.
+pub(crate) async fn sweep(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM ss_repeat_clients c WHERE NOT EXISTS(SELECT 1 FROM ss_accounts s WHERE s.account=c.account AND s.mode='active')")
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 /// Whether the table holds copies. An operator's command may run on a

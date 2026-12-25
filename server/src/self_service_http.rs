@@ -394,6 +394,7 @@ pub(crate) async fn service(
     // Issue #405: a delivered 1:1 message frees its ciphertext; additive like
     // the tables above.
     crate::message_store::prepare(&pool).await?;
+    crate::message_store::sweep(&pool).await?;
     // ADR-0029: group chats, additive like the tables above; only an
     // identity-v3 server has the nickname identities that groups name.
     if v3.is_some() {
@@ -450,6 +451,7 @@ pub(crate) async fn service(
             let _ = crate::reports::expire(&expiring).await;
             let _ = crate::attachments::sweep_readers(&expiring).await;
             let _ = crate::attachments::sweep(&expiring).await;
+            let _ = crate::message_store::sweep(&expiring).await;
             if grouped {
                 let _ = crate::groups::sweep(&expiring).await;
                 // Its indexes and the times of older records are made here

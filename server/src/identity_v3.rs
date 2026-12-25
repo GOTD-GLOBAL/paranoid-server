@@ -736,7 +736,8 @@ pub async fn app_with_trial(
         "call_groups": if s.calls.is_some() { "call-group-v1" } else { "off" },
         "avatars": if s.avatars.server > 0 { "avatar-v1" } else { "off" },
         "signals": "signals-v1", "devices": crate::devices::ANNOUNCED,
-        "device_messages": crate::device_messages::ANNOUNCED});
+        "device_messages": crate::device_messages::ANNOUNCED,
+        "repeats": "repeats-v1"});
     // ADR-0056: hints in call wakes, and early relay credentials for a ring.
     // ADR-0065: the facts a reservation may carry, while attachments are on.
     if attachments != "off" {

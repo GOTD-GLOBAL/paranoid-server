@@ -13,8 +13,8 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 | `POST /v2/auth/verify` | proof | Device binding status |
 | `POST /v2/session` | proof | Open a signed session |
 | `POST /v2/messages` | session or proof | Store a ciphertext; a call's may carry a call hint for the recipient's wake ([transport](../protocol/push-wake.md#call-hints)) |
-| `GET /v2/messages` | session or proof | Read the inbox from a cursor |
-| `GET /v2/events` | session | Long-poll the inbox |
+| `GET /v2/messages` | session or proof | Read the inbox from a cursor; `repeats=1` says that the caller's app passes over a 1:1 message that comes again under a new sequence, on a server whose `GET /health` announces `"repeats":"repeats-v1"` ([transport](../protocol/transport.md#session-operations)) |
+| `GET /v2/events` | session | Long-poll the inbox; `repeats=1` as for `GET /v2/messages` |
 | `GET /v2/voice/turn` | session | TURN credentials; `?early=1` for a phone that rings, given only while two of the phone's four of the minute stay free after it, which `"turn_early":2` in `GET /health` announces ([calls](../protocol/calls.md#turn-credentials)) |
 | `POST /v2/report` | session | Report another member to the operator |
 | `POST /v2/push` | session | Register or remove an FCM token or wake handles for the push relay, each kind of handle on its own, with the phone's wake key for call hints |

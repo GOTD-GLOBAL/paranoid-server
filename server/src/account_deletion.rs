@@ -97,6 +97,7 @@ pub(crate) async fn forget(
     crate::attachments::forget(&mut *conn, accounts).await?;
     forget_reports(&mut *conn, accounts).await?;
     crate::devices::forget(&mut *conn, accounts).await?;
+    crate::message_store::forget_clients(&mut *conn, accounts).await?;
     // Last seen notes it sent or was sent (ADR-0039).
     crate::signals::forget(&mut *conn, accounts).await?;
     sqlx::query("DELETE FROM ss_messages WHERE sender=ANY($1) OR recipient=ANY($1)")

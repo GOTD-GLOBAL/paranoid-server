@@ -372,5 +372,24 @@
         "Новое приложение iPhone может перестать получать уведомления о сообщениях, пока его не откроют."
       ]
     }
+  },
+  {
+    "release": 49,
+    "new": {
+      "en": [
+        "Groundwork: the server notes which apps skip a message that comes twice. It deletes no records yet."
+      ],
+      "ru": [
+        "Основа: сервер запоминает, какие приложения пропускают повторное сообщение. Записи он пока не удаляет."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "Apps cannot tell the server that they skip a message that comes twice."
+      ],
+      "ru": [
+        "Приложения не могут сообщить серверу, что пропускают повторное сообщение."
+      ]
+    }
   }
 ]

@@ -912,6 +912,7 @@ async fn legacy_registration_and_unknown_routes_are_absent() {
             "protocol",
             "push_keep",
             "realtime",
+            "repeats",
             "signals",
             "status",
             "wake"
@@ -11598,6 +11599,77 @@ async fn the_album_flag_goes_with_a_replaced_phone_and_a_deleted_account() {
         &alice.session,
         "/v3/account/delete",
         &json!({"name": "alice_albflag"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert!(flags(&s).await.is_empty());
+}
+
+/// ADR-0077 point 3: that a phone's read said its app passes repeated 1:1
+/// messages over is kept for its account.
+#[tokio::test]
+async fn the_repeats_flag_is_set_by_a_read_and_goes_with_the_account() {
+    let s = server().await;
+    let alice = member(&s, "alice_repflag").await;
+    let bob = member(&s, "bob_repflag").await;
+    let flags = |s: &Server| {
+        let db = s.db.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT account FROM ss_repeat_clients ORDER BY 1")
+                .fetch_all(&db)
+                .await
+                .unwrap()
+        }
+    };
+    async fn read(s: &Server, m: &Member, query: &str) -> u16 {
+        session_read(s, &m.device, &m.session, query).await.0
+    }
+    // Only `1` is a value.
+    for query in [
+        "/v2/messages?after=0&repeats=0",
+        "/v2/messages?after=0&repeats=2",
+        "/v2/events?after=0&repeats=yes",
+    ] {
+        assert_eq!(read(&s, &alice, query).await, 400, "{query}");
+    }
+    assert_eq!(read(&s, &alice, "/v2/messages?after=0").await, 200);
+    assert!(flags(&s).await.is_empty());
+    // Said in every read: a second time changes nothing.
+    for m in [&alice, &bob] {
+        for query in [
+            "/v2/messages?after=0&limit=20&repeats=1",
+            "/v2/messages?after=0&limit=20&signals=1&repeats=1",
+        ] {
+            assert_eq!(read(&s, m, query).await, 200, "{query}");
+        }
+    }
+    let mut both = vec![account(&alice).to_string(), account(&bob).to_string()];
+    both.sort();
+    assert_eq!(flags(&s).await, both);
+    // A read without it takes nothing back: it may be one that overlaps, or
+    // one that only looks for a notification.
+    assert_eq!(read(&s, &bob, "/v2/messages?after=0&limit=20").await, 200);
+    assert_eq!(flags(&s).await, both);
+
+    // Bob's account moves to another phone, which has read nothing yet. The
+    // old phone's flag goes when the server next cleans up, as at a start.
+    let new = device();
+    let (status, v) = call(&s, &bob.user, &new, Purpose::Replace, "1", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    let s = restarted(s, None).await;
+    assert_eq!(flags(&s).await, [account(&alice).to_string()]);
+
+    // Deleting the account deletes its flag at once.
+    let alice = Member {
+        session: open_session(&s, &alice.device).await,
+        ..alice
+    };
+    let (status, v) = session_json(
+        &s,
+        &alice.device,
+        &alice.session,
+        "/v3/account/delete",
+        &json!({"name": "alice_repflag"}),
     )
     .await;
     assert_eq!(status, 200, "{v}");
