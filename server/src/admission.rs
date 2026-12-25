@@ -31,6 +31,8 @@ const LISTED: i64 = 100;
 const MEMBERS_PAGE: i64 = 100;
 /// Closed invitations nobody used are forgotten this long after they expire.
 const KEPT: i64 = 30 * 24 * 3600;
+/// ADR-0089: what `GET /health` says of a server that knows stays.
+pub(crate) const STAYS: &str = "stay-v1";
 
 pub(crate) const SCHEMA: &str = include_str!("../identity-admission-schema.sql");
 
@@ -71,7 +73,15 @@ async fn clock(conn: &mut PgConnection) -> Result<i64, Failure> {
 /// Revoke the invitations of every administrator but `admin` that could still be
 /// used. Run when the server starts: an invitation of a former administrator admits
 /// nobody. One that had already expired stays as it was, and is listed as expired.
+/// ADR-0089: the administrator's membership has no end; one it has is taken
+/// off, for good, before the server takes a request.
 pub(crate) async fn retire_others(pool: &sqlx::PgPool, admin: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.id_memberships SET leaves=NULL WHERE identity=$1 AND leaves IS NOT NULL",
+    )
+    .bind(admin)
+    .execute(pool)
+    .await?;
     sqlx::query(
         "UPDATE public.id_invitations SET state='revoked' WHERE state='open' AND issuer<>$1 AND expires > floor(extract(epoch FROM clock_timestamp()))::bigint",
     )
@@ -81,22 +91,23 @@ pub(crate) async fn retire_others(pool: &sqlx::PgPool, admin: &str) -> Result<()
     Ok(())
 }
 
-/// The open invitation of `admin` that `code` belongs to, if it can still be used.
+/// The open invitation of `admin` that `code` belongs to, if it can still be
+/// used, and the days of its stay.
 async fn open_invitation(
     conn: &mut PgConnection,
     admin: &str,
     code: &str,
     lock: bool,
-) -> Result<Option<String>, Failure> {
+) -> Result<Option<(String, Option<i64>)>, Failure> {
     if !valid_code(code) {
         return Ok(None);
     }
     let sql = if lock {
-        "SELECT invitation FROM id_invitations WHERE code=$1 AND issuer=$2 AND state='open' AND taken < places AND expires > floor(extract(epoch FROM clock_timestamp()))::bigint FOR UPDATE"
+        "SELECT invitation,stay FROM id_invitations WHERE code=$1 AND issuer=$2 AND state='open' AND taken < places AND expires > floor(extract(epoch FROM clock_timestamp()))::bigint FOR UPDATE"
     } else {
-        "SELECT invitation FROM id_invitations WHERE code=$1 AND issuer=$2 AND state='open' AND taken < places AND expires > floor(extract(epoch FROM clock_timestamp()))::bigint"
+        "SELECT invitation,stay FROM id_invitations WHERE code=$1 AND issuer=$2 AND state='open' AND taken < places AND expires > floor(extract(epoch FROM clock_timestamp()))::bigint"
     };
-    Ok(sqlx::query_scalar(sql)
+    Ok(sqlx::query_as(sql)
         .bind(digest(code.as_bytes()))
         .bind(admin)
         .fetch_optional(&mut *conn)
@@ -115,13 +126,27 @@ pub(crate) enum Admitted {
 /// may enroll. Without `lock` this is
 /// a hint that saves the registry call; with it, inside the commit transaction, it is
 /// the decision, and the invitation row stays locked until `spend`.
+/// ADR-0089: `shown` is the stay the person was shown, when the app says
+/// it; an invitation that says otherwise admits nobody by it.
 pub(crate) async fn admit(
     conn: &mut PgConnection,
     admin: Option<&str>,
     identity: &str,
     code: Option<&str>,
+    shown: Option<Option<i64>>,
     lock: bool,
 ) -> Result<Admitted, Failure> {
+    // ADR-0089: a nickname whose membership with an end was deleted gets
+    // none again. The table of memberships refuses it by itself; this is
+    // the answer a person gets, before the registry is asked.
+    let spent: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.id_stays_spent WHERE identity=$1)")
+            .bind(identity)
+            .fetch_one(&mut *conn)
+            .await?;
+    if spent {
+        return Err(not_admitted());
+    }
     let Some(admin) = admin else {
         // An open server has no invitations. A login that brings one was told to
         // join a closed server here, and joining an open one is another choice.
@@ -136,17 +161,41 @@ pub(crate) async fn admit(
     let Some(code) = code else {
         return Err(not_admitted());
     };
-    open_invitation(conn, admin, code, lock)
-        .await?
-        .map(Admitted::Invited)
-        .ok_or_else(not_admitted)
+    let Some((invitation, stay)) = open_invitation(conn, admin, code, lock).await? else {
+        return Err(not_admitted());
+    };
+    if shown.is_some_and(|shown| shown != stay) {
+        return Err(Failure(StatusCode::CONFLICT, "stay_differs"));
+    }
+    Ok(Admitted::Invited(invitation))
 }
 
 /// Take a place of the invitation for the membership created in the same
 /// transaction. An invitation for one person is used up and names the membership; one
 /// for many (ADR-0030) only counts, and is used up, naming nobody, by the enrollment
-/// that takes its last place.
+/// that takes its last place. The membership of an invitation with a stay
+/// (ADR-0089) gets its end: this moment and the days of the stay.
 pub(crate) async fn spend(
+    conn: &mut PgConnection,
+    invitation: &str,
+    membership: &str,
+) -> Result<(), Failure> {
+    // An invitation with a stay gives its places only to a build that says
+    // it writes the end (the table's trigger): one from before stays would
+    // admit a member without one.
+    sqlx::query("SELECT set_config('paranoid.stays', 'on', true)")
+        .execute(&mut *conn)
+        .await?;
+    take_place(conn, invitation, membership).await?;
+    sqlx::query("UPDATE id_memberships m SET leaves=floor(extract(epoch FROM clock_timestamp()))::bigint + i.stay * 86400 FROM id_invitations i WHERE i.invitation=$1 AND i.stay IS NOT NULL AND m.membership=$2")
+        .bind(invitation)
+        .bind(membership)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+async fn take_place(
     conn: &mut PgConnection,
     invitation: &str,
     membership: &str,
@@ -176,7 +225,8 @@ struct Code {
 }
 
 /// `POST /v3/invitation/inspect`: what a person holding an invitation may know before
-/// creating a nickname for it: that it can still be used, until when, and who invites.
+/// creating a nickname for it: that it can still be used, until when, who invites and,
+/// when it names one, for how many days it lets a person stay (ADR-0089).
 /// Every other case is the same `not_admitted`.
 pub(crate) async fn inspect(
     conn: &mut PgConnection,
@@ -190,12 +240,12 @@ pub(crate) async fn inspect(
     if !valid_code(&request.code) {
         return Err(not_admitted());
     }
-    let expires: Option<i64> = sqlx::query_scalar("SELECT expires FROM id_invitations WHERE code=$1 AND issuer=$2 AND state='open' AND taken < places AND expires > floor(extract(epoch FROM clock_timestamp()))::bigint")
+    let found: Option<(i64, Option<i64>)> = sqlx::query_as("SELECT expires,stay FROM id_invitations WHERE code=$1 AND issuer=$2 AND state='open' AND taken < places AND expires > floor(extract(epoch FROM clock_timestamp()))::bigint")
         .bind(digest(request.code.as_bytes()))
         .bind(admin)
         .fetch_optional(&mut *conn)
         .await?;
-    let Some(expires) = expires else {
+    let Some((expires, stay)) = found else {
         return Err(not_admitted());
     };
     let name: Option<String> =
@@ -203,7 +253,7 @@ pub(crate) async fn inspect(
             .bind(admin)
             .fetch_optional(&mut *conn)
             .await?;
-    Ok(json!({"expires":expires,"administrator":name}))
+    Ok(json!({"expires":expires,"administrator":name,"stay":stay}))
 }
 
 #[derive(serde::Deserialize)]
@@ -211,9 +261,11 @@ pub(crate) async fn inspect(
 struct Empty {}
 
 /// ADR-0030: how many people the invitation admits and for how many days;
-/// one person and seven days when not named. The body is an object with
-/// `people` and `days`, either or both, each a whole number and each at
-/// most once: no other field, no `null`, no array in the object's place.
+/// one person and seven days when not named. ADR-0089: `stay`, for how many
+/// days a person it admits is a member; no end when not named. The body is
+/// an object with any of `people`, `days` and `stay`, each a whole number
+/// and each at most once: no other field, no `null`, no array in the
+/// object's place.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Create {
@@ -221,6 +273,8 @@ struct Create {
     people: Option<i64>,
     #[serde(default, deserialize_with = "named")]
     days: Option<i64>,
+    #[serde(default, deserialize_with = "named")]
+    stay: Option<i64>,
 }
 
 /// A field that is there is a whole number; `null` is not an absent field.
@@ -266,6 +320,7 @@ type Listed = (
     Option<String>,
     i64,
     i64,
+    Option<i64>,
 );
 
 /// What an administrator's request did.
@@ -313,6 +368,7 @@ pub(crate) async fn handle(
             let places = request.people.unwrap_or(1);
             if !(1..=MOST_PLACES).contains(&places)
                 || request.days.is_some_and(|d| !(1..=MOST_DAYS).contains(&d))
+                || request.stay.is_some_and(|d| !(1..=MOST_DAYS).contains(&d))
             {
                 return Err(crate::invalid());
             }
@@ -350,17 +406,18 @@ pub(crate) async fn handle(
             let invitation = uuid::Uuid::new_v4().to_string();
             let expires = trial.map_or(now + lifetime, |until| until.min(now + lifetime));
             // `now < until` here, so `expires > now` as the table wants.
-            sqlx::query("INSERT INTO id_invitations(invitation,code,issuer,created,expires,state,places) VALUES($1,$2,$3,$4,$5,'open',$6)")
+            sqlx::query("INSERT INTO id_invitations(invitation,code,issuer,created,expires,state,places,stay) VALUES($1,$2,$3,$4,$5,'open',$6,$7)")
                 .bind(&invitation)
                 .bind(digest(code.as_bytes()))
                 .bind(&caller)
                 .bind(now)
                 .bind(expires)
                 .bind(places)
+                .bind(request.stay)
                 .execute(&mut *conn)
                 .await?;
             Ok(
-                json!({"invitation":invitation,"code":code,"created":now,"expires":expires,"people":places}),
+                json!({"invitation":invitation,"code":code,"created":now,"expires":expires,"people":places,"stay":request.stay}),
             )
         }
         "/v3/admin/invitation/list" => {
@@ -368,11 +425,11 @@ pub(crate) async fn handle(
             let now = clock(conn).await?;
             // Every invitation that can still be used, so that each of them can be
             // revoked from here, and the newest of the others.
-            let mut rows: Vec<Listed> = sqlx::query_as("SELECT i.invitation,i.created,i.expires,i.state,i.used,m.name,i.places,i.taken FROM id_invitations i LEFT JOIN id_memberships m ON m.membership=i.membership WHERE i.state='open' AND i.taken < i.places AND i.expires > $1")
+            let mut rows: Vec<Listed> = sqlx::query_as("SELECT i.invitation,i.created,i.expires,i.state,i.used,m.name,i.places,i.taken,i.stay FROM id_invitations i LEFT JOIN id_memberships m ON m.membership=i.membership WHERE i.state='open' AND i.taken < i.places AND i.expires > $1")
                 .bind(now)
                 .fetch_all(&mut *conn)
                 .await?;
-            let closed: Vec<Listed> = sqlx::query_as("SELECT i.invitation,i.created,i.expires,i.state,i.used,m.name,i.places,i.taken FROM id_invitations i LEFT JOIN id_memberships m ON m.membership=i.membership WHERE NOT (i.state='open' AND i.taken < i.places AND i.expires > $1) ORDER BY i.created DESC, i.invitation LIMIT $2")
+            let closed: Vec<Listed> = sqlx::query_as("SELECT i.invitation,i.created,i.expires,i.state,i.used,m.name,i.places,i.taken,i.stay FROM id_invitations i LEFT JOIN id_memberships m ON m.membership=i.membership WHERE NOT (i.state='open' AND i.taken < i.places AND i.expires > $1) ORDER BY i.created DESC, i.invitation LIMIT $2")
                 .bind(now)
                 .bind(LISTED)
                 .fetch_all(&mut *conn)
@@ -382,7 +439,7 @@ pub(crate) async fn handle(
             let invitations: Vec<Value> = rows
                 .into_iter()
                 .map(
-                    |(invitation, created, expires, state, used, name, places, taken)| {
+                    |(invitation, created, expires, state, used, name, places, taken, stay)| {
                         // One whose places are all taken is used, whenever
                         // its time ends; an invitation used before the
                         // places were counted took its one.
@@ -401,7 +458,7 @@ pub(crate) async fn handle(
                         };
                         json!({"invitation":invitation,"created":created,"expires":expires,
                             "state":state,"used":used,"name":name,
-                            "people":places,"joined":joined})
+                            "people":places,"joined":joined,"stay":stay})
                     },
                 )
                 .collect();
@@ -436,7 +493,7 @@ pub(crate) async fn handle(
             }
             // A page at a time, by nickname: a server has no member cap, and every
             // member must be reachable for removal.
-            let mut rows: Vec<(String, String)> = sqlx::query_as("SELECT name,identity FROM id_memberships WHERE state='active' AND ($1::text IS NULL OR name COLLATE \"C\" > $1::text COLLATE \"C\") ORDER BY name COLLATE \"C\" LIMIT $2")
+            let mut rows: Vec<(String, String, Option<i64>)> = sqlx::query_as("SELECT name,identity,leaves FROM id_memberships WHERE state='active' AND ($1::text IS NULL OR name COLLATE \"C\" > $1::text COLLATE \"C\") ORDER BY name COLLATE \"C\" LIMIT $2")
                 .bind(&request.after)
                 .bind(MEMBERS_PAGE + 1)
                 .fetch_all(&mut *conn)
@@ -444,13 +501,13 @@ pub(crate) async fn handle(
             let more = rows.len() as i64 > MEMBERS_PAGE;
             rows.truncate(MEMBERS_PAGE as usize);
             let next = if more {
-                rows.last().map(|(name, _)| name.clone())
+                rows.last().map(|(name, ..)| name.clone())
             } else {
                 None
             };
             let members: Vec<Value> = rows
                 .into_iter()
-                .map(|(name, identity)| json!({"name":name,"administrator":identity == caller}))
+                .map(|(name, identity, leaves)| json!({"name":name,"administrator":identity == caller,"leaves":leaves}))
                 .collect();
             Ok(json!({"members":members,"next":next}))
         }

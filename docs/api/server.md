@@ -8,7 +8,7 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 
 | Route | Auth | Purpose |
 | --- | --- | --- |
-| `GET /health` | none | Liveness, protocol name, admission mode, for a trial server until when it admits new members ([identity](../protocol/identity.md)), whether it takes call hints and gives early TURN credentials, and the facts an attachment reservation may carry (`attachment_facts`), and that it takes linked devices (`devices`) and messages to several devices (`device_messages`) ([transport](../protocol/transport.md#health)); `503 unavailable` when the database cannot be read |
+| `GET /health` | none | Liveness, protocol name, admission mode, for a trial server until when it admits new members ([identity](../protocol/identity.md)), whether it takes call hints and gives early TURN credentials, and the facts an attachment reservation may carry (`attachment_facts`), and that it takes linked devices (`devices`) and messages to several devices (`device_messages`), and that invitations can name a stay (`stays`) ([transport](../protocol/transport.md#health)); `503 unavailable` when the database cannot be read |
 | `POST /v2/auth/challenge` | none | Challenge for a device proof |
 | `POST /v2/auth/verify` | proof | Device binding status |
 | `POST /v2/session` | proof | Open a signed session |
@@ -24,8 +24,8 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 | `POST /v2/groups` | session | Group chats: create a group, change its members, read its chain, send and read group messages ([transport](../protocol/transport.md#groups)); group calls on a server with a voice relay: start, join, leave, see and end a call ([transport](../protocol/transport.md#group-calls)); call groups that exist for one call ([call groups](../protocol/call-groups.md)) |
 | `POST /v3/identity/challenge` | none | Identity challenge |
 | `POST /v3/identity/inspect` | owner + device | Membership of the proving identity |
-| `POST /v3/identity/status` | device | Status of the proving device binding; for an active one also `record_generation`, the generation of the registry record its proof is of; always `renews` ([identity](../protocol/identity.md#new-recovery-words)) |
-| `POST /v3/identity/commit` | owner + device | Enroll or replace a phone |
+| `POST /v3/identity/status` | device | Status of the proving device binding; for an active one also `record_generation`, the generation of the registry record its proof is of, and `leaves`, the end of the membership or null (ADR-0089); always `renews` ([identity](../protocol/identity.md#new-recovery-words)) |
+| `POST /v3/identity/commit` | owner + device | Enroll or replace a phone; with an invitation, an app that knows stays says in the header `Paranoid-Shown-Stay` the days of the stay its person was shown, or `none`, once (`409 stay_differs` when the invitation says otherwise) |
 | `POST /v3/directory/search` | session | Search members by nickname prefix |
 | `POST /v3/directory/member` | session | The directory entry of one contact's account; with `attested: true` and `devices: true` also that of a hidden member who has a [device list](../protocol/devices.md#another-members-devices) |
 | `POST /v3/directory/visibility` | session | Show or hide self in search |
@@ -44,11 +44,11 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 | `PUT /v3/avatar/{serial}` | session | Bring the caller's photo: the manifest and both files as raw bytes |
 | `GET /v3/avatar/{account}/small`, `GET /v3/avatar/{account}/large` | session | One file of a photo the caller may see |
 | `POST /v3/account/delete` | session | Delete own account ([identity](../protocol/identity.md#account-deletion)) |
-| `POST /v3/invitation/inspect` | invitation code | Whether an invitation can still be used |
-| `POST /v3/admin/invitation/create` | session, administrator | Create an invitation, for one person or for many |
-| `POST /v3/admin/invitation/list` | session, administrator | List invitations |
+| `POST /v3/invitation/inspect` | invitation code | Whether an invitation can still be used, and the days its people stay (`stay`, or null) |
+| `POST /v3/admin/invitation/create` | session, administrator | Create an invitation, for one person or for many, with `stay` for the days its people are members (1 to 365) |
+| `POST /v3/admin/invitation/list` | session, administrator | List invitations, each with its `stay` |
 | `POST /v3/admin/invitation/revoke` | session, administrator | Revoke an invitation that still admits somebody; the people it admitted stay |
-| `POST /v3/admin/member/list` | session, administrator | List the members |
+| `POST /v3/admin/member/list` | session, administrator | List the members, each with `leaves`, the end of its membership or null |
 | `POST /v3/admin/member/remove` | session, administrator | Remove a member for good |
 | `POST /v3/admin/trial` | session, administrator | Set, move or end the server's trial (#439) |
 | `POST /v3/routes` | session | The server's list of routes, signed by its routes key ([routes](../protocol/routes.md)) |

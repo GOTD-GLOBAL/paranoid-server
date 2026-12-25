@@ -93,19 +93,33 @@ pub(crate) async fn forget(
     conn: &mut PgConnection,
     accounts: &[String],
 ) -> Result<(), sqlx::Error> {
+    forget_some(conn, accounts, true).await
+}
+
+async fn forget_some(
+    conn: &mut PgConnection,
+    accounts: &[String],
+    recount: bool,
+) -> Result<(), sqlx::Error> {
     // Attachment objects the member sent or was sent (ADR-0019).
     crate::attachments::forget(&mut *conn, accounts).await?;
     forget_reports(&mut *conn, accounts).await?;
     crate::devices::forget(&mut *conn, accounts).await?;
     crate::message_store::forget_clients(&mut *conn, accounts).await?;
     // Last seen notes it sent or was sent (ADR-0039).
-    crate::signals::forget(&mut *conn, accounts).await?;
+    // A caller that counts once forgets the signals of all its members
+    // once too.
+    if recount {
+        crate::signals::forget(&mut *conn, accounts).await?;
+    }
     sqlx::query("DELETE FROM ss_messages WHERE sender=ANY($1) OR recipient=ANY($1)")
         .bind(accounts)
         .execute(&mut *conn)
         .await?;
     // The quotas of the other senders lose what waited for the member.
-    crate::message_store::recount(&mut *conn).await?;
+    if recount {
+        crate::message_store::recount(&mut *conn).await?;
+    }
     sqlx::query(
         "DELETE FROM ss_conversations WHERE first_account=ANY($1) OR second_account=ANY($1)",
     )
@@ -151,6 +165,18 @@ pub(crate) async fn forget(
 /// transaction, which must hold the `ss_meta` lock. Returns the transport
 /// accounts of every generation.
 async fn erase(conn: &mut PgConnection, membership: &str) -> Result<Vec<String>, sqlx::Error> {
+    erase_some(conn, membership, true).await
+}
+
+/// `erase`, the totals of messages and signals counted again or left to the caller, who
+/// erases several memberships in one transaction and counts once.
+async fn erase_some(
+    conn: &mut PgConnection,
+    membership: &str,
+    recount: bool,
+) -> Result<Vec<String>, sqlx::Error> {
+    // ADR-0089: a membership with an end leaves the address of its registry
+    // record: the table keeps it when the row goes (`id_membership_spent`).
     // Every phone it ever had, and every device those linked (ADR-0069).
     let mut accounts: Vec<String> =
         sqlx::query_scalar("SELECT account FROM id_bindings WHERE membership=$1")
@@ -168,7 +194,7 @@ async fn erase(conn: &mut PgConnection, membership: &str) -> Result<Vec<String>,
             .fetch_one(&mut *conn)
             .await?;
     crate::groups::forget(&mut *conn, &accounts, &identity).await?;
-    forget(&mut *conn, &accounts).await?;
+    forget_some(&mut *conn, &accounts, recount).await?;
     // Reports about the member keep naming it for the operator while
     // they are kept (ADR-0017), so that a member who deletes and joins
     // again under the same nickname can still be told apart. Nothing is
@@ -208,6 +234,39 @@ async fn erase(conn: &mut PgConnection, membership: &str) -> Result<Vec<String>,
         .execute(&mut *conn)
         .await?;
     Ok(accounts)
+}
+
+/// ADR-0089: delete the accounts of members whose stay has ended, as their
+/// own deletion does: up to 16 of them in one transaction, so that the
+/// totals of messages and signals are counted once for all of them. The table keeps the
+/// address of each one's registry record. Answers their transport accounts,
+/// whose live sessions the caller ends before it asks again, or `None` when
+/// no stay has ended. The statement's time, not the clock's, bounds the
+/// index scan. One count for 16 members is what this pass adds to a
+/// deletion's own cost; stays end spread over the days people joined on,
+/// so a pass seldom has a second batch.
+pub(crate) async fn end_stays(pool: &sqlx::PgPool) -> Result<Option<Vec<String>>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL synchronous_commit=on")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT id FROM ss_meta WHERE id=1 FOR UPDATE")
+        .execute(&mut *tx)
+        .await?;
+    let ended: Vec<String> = sqlx::query_scalar("SELECT membership FROM id_memberships WHERE state='active' AND leaves IS NOT NULL AND leaves <= floor(extract(epoch FROM statement_timestamp()))::bigint ORDER BY leaves LIMIT 16 FOR UPDATE")
+        .fetch_all(&mut *tx)
+        .await?;
+    if ended.is_empty() {
+        return Ok(None);
+    }
+    let mut retired = Vec::new();
+    for membership in &ended {
+        retired.extend(erase_some(&mut tx, membership, false).await?);
+    }
+    crate::message_store::recount(&mut tx).await?;
+    crate::signals::forget(&mut tx, &retired).await?;
+    tx.commit().await?;
+    Ok(Some(retired))
 }
 
 /// Operator command `paranoid-server account-delete <nickname>` (a deletion

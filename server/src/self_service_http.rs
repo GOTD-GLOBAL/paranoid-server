@@ -539,6 +539,29 @@ pub(crate) async fn service(
     });
     alert_administrator(&s);
     if s.v3.is_some() {
+        // ADR-0089: the accounts of members whose stay has ended are deleted
+        // at start and then every ten minutes, and their live sessions end
+        // with it: a pass that fails is tried again well within the hour.
+        let service = Arc::downgrade(&s);
+        tokio::spawn(async move {
+            let mut pass = tokio::time::interval(Duration::from_secs(600));
+            loop {
+                pass.tick().await;
+                let Some(s) = service.upgrade() else {
+                    return;
+                };
+                loop {
+                    match crate::account_deletion::end_stays(&s.pool).await {
+                        Ok(Some(retired)) => s.retire_all(&retired).await,
+                        Ok(None) => break,
+                        Err(_) => {
+                            eprintln!("ended stays are not removed, next try in ten minutes");
+                            break;
+                        }
+                    }
+                }
+            }
+        });
         // ADR-0039: a live signal nobody took leaves memory after its 15
         // seconds also when nothing else is sent.
         let service = Arc::downgrade(&s);

@@ -271,7 +271,7 @@ generation as the phone last read it.
 | Purpose | Proves | Next request |
 | --- | --- | --- |
 | `inspect` | nickname key and device | `POST /v3/identity/inspect`: `{mode, generation}`, mode `absent`, `active` or `banned` |
-| `status` | device only | `POST /v3/identity/status`: `{mode, generation, operation}`, mode adds `revoked`; an active binding adds `record_generation`, the generation of the registry record its proof was made for; every answer has `renews: true` (the server keeps a member whose record grows a generation with the same device key) |
+| `status` | device only | `POST /v3/identity/status`: `{mode, generation, operation}`, mode adds `revoked`; an active binding adds `record_generation`, the generation of the registry record its proof was made for, and `leaves`, the end of the membership or null when it has none, always there, so that an answer without it is a build's from before stays and changes nothing the phone kept (ADR-0089); every answer has `renews: true` (the server keeps a member whose record grows a generation with the same device key) |
 | `enroll` | nickname key and device | `POST /v3/identity/commit`: first phone under this identity, or the phone the registry now names |
 | `replace` | nickname key and device | `POST /v3/identity/commit`: the same nickname key with a new server device, generation + 1; or the bound device itself at a higher `record_generation`, a renewal |
 
@@ -477,7 +477,7 @@ only server Android then runs its reset
 application's scope; iOS erases as described in iOS.
 
 The nickname stays in the Solana registry and still belongs to its master
-key. The same nickname may enroll again; that is a new, empty membership. The phone erases what it stores for that server after the
+key. The same nickname may enroll again; that is a new, empty membership, except that the deletion of a membership with an end keeps the address of the nickname's record, which no invitation of that server admits again (ADR-0089). The phone erases what it stores for that server after the
 server answered.
 
 ## Closed servers and invitations
@@ -523,15 +523,15 @@ member is removed. The server stores the
 SHA-256 of the code and the record address of the administrator who created
 it. Only invitations of the present administrator admit anybody; when the
 server starts with another administrator, the open ones of the former are
-revoked. At most 100 invitations are open at a time.
+revoked. At most 100 invitations are open at a time. An invitation may name a stay of 1 to 365 days (ADR-0089): the enrollment that takes a place of it writes the membership's end, that moment plus the stay, which `replace` and a renewal keep and nothing moves. Within an hour after the end, and at its start, the server deletes the account as [account deletion](#account-deletion) does, a banned membership excepted, and keeps the address of the nickname's record: no invitation admits that address again (`403 not_admitted` before any registry call). The administrator's membership has no end: the server takes off one it finds, for good. `GET /health` says `"stays":"stay-v1"`. An app that knows stays sends with a commit that carries an `invitation` the header `Paranoid-Shown-Stay`: the days of the stay the person was shown, or `none`. When the invitation says otherwise the answer is `409 stay_differs`, before any registry call, and no place is taken; a commit without the header is an app's from before stays and is admitted. A place of an invitation with a stay is taken only in a transaction that set `paranoid.stays`, so a server build from before stays admits nobody by one.
 
 | Request | Auth | Body | Answer |
 | --- | --- | --- | --- |
-| `POST /v3/invitation/inspect` | none | `{code}` | `{expires, administrator}` for an open invitation, `administrator` being the administrator's nickname or null (the server's own statement: a client shows it as such, not as a verified inviter); otherwise `403 not_admitted` |
-| `POST /v3/admin/invitation/create` | session | `{}`, or `{people, days}` with either or both: how many people it admits and for how many days | `{invitation, code, created, expires, people}`; the only time the code is returned |
-| `POST /v3/admin/invitation/list` | session | `{}` | `{invitations: [{invitation, created, expires, state, used, name, people, joined}]}`, newest first: every invitation that can still be used and the newest 100 others; `people` is how many it admits and `joined` how many it has admitted; `name` and `used` are the nickname that used an invitation for one person and when, null for an invitation for many |
+| `POST /v3/invitation/inspect` | none | `{code}` | `{expires, administrator, stay}` for an open invitation, `stay` being the days of its stay or null, `administrator` being the administrator's nickname or null (the server's own statement: a client shows it as such, not as a verified inviter); otherwise `403 not_admitted` |
+| `POST /v3/admin/invitation/create` | session | `{}`, or `{people, days, stay}` with any of them: how many people it admits, for how many days, and for how many days a person it admits stays | `{invitation, code, created, expires, people, stay}`, `stay` null when not named; the only time the code is returned |
+| `POST /v3/admin/invitation/list` | session | `{}` | `{invitations: [{invitation, created, expires, state, used, name, people, joined, stay}]}`, newest first: every invitation that can still be used and the newest 100 others; `people` is how many it admits and `joined` how many it has admitted; `name` and `used` are the nickname that used an invitation for one person and when, null for an invitation for many |
 | `POST /v3/admin/invitation/revoke` | session | `{invitation}` | `{invitation, state: "revoked"}`; the people it admitted stay; `409 invitation_closed` unless it could still be used (an expired one stays expired) |
-| `POST /v3/admin/member/list` | session | `{after}`: null, or the previous page's `next` | `{members: [{name, administrator}], next}`: the active members by nickname, 100 a page; `next` is null on the last page |
+| `POST /v3/admin/member/list` | session | `{after}`: null, or the previous page's `next` | `{members: [{name, administrator, leaves}], next}`: the active members by nickname, 100 a page, `leaves` being the end of a membership that has one, else null; `next` is null on the last page |
 | `POST /v3/admin/member/remove` | session | `{name}` | `{name, state: "removed"}`; `404 member_unknown` for a name that is not an active member, `409 member_is_administrator` for the administrator |
 | `POST /v3/admin/trial` | session | `{until}`: Unix seconds after now, or null to end the trial | `{until}` as now held, in force at once; open invitations end with it at the latest |
 
@@ -586,7 +586,7 @@ member of the invited server, also if the process ends in between.
 
 ## Errors
 
-Besides the transport errors: `not_admitted`, `trial_over`, `not_administrator`,
+Besides the transport errors: `not_admitted`, `stay_differs`, `trial_over`, `not_administrator`,
 `invitation_closed`, `invitation_capacity`, `member_unknown`,
 `member_is_administrator`, `identity_invalid`, `identity_mismatch`,
 `device_revoked`, `operation_conflict`, `generation_conflict`,

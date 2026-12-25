@@ -391,5 +391,24 @@
         "Приложения не могут сообщить серверу, что пропускают повторное сообщение."
       ]
     }
+  },
+  {
+    "release": 50,
+    "new": {
+      "en": [
+        "An invitation can limit the days its people stay: then the server deletes the account for good."
+      ],
+      "ru": [
+        "Приглашение может ограничить срок: когда дни истекут, сервер удалит аккаунт насовсем."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "Invitations with a limited stay admit nobody; accounts whose stay has ended are not deleted."
+      ],
+      "ru": [
+        "По приглашениям со сроком никто не войдёт; аккаунты с истёкшим сроком не удаляются."
+      ]
+    }
   }
 ]

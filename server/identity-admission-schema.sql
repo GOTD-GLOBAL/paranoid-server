@@ -50,3 +50,61 @@ BEGIN
    CASE WHEN places = 1 THEN (state = 'used') = (membership IS NOT NULL) ELSE membership IS NULL END);
  END IF;
 END $$;
+
+-- ADR-0089: an invitation may name a stay, the days a person it admits is a
+-- member. The enrollment that takes a place of it writes the membership's end
+-- into `leaves`; `account_deletion::end_stays` deletes the account when it has
+-- come. `id_stays_spent` holds the record address of every membership with an
+-- end that was deleted, whoever deleted it, and nothing else of it: the table
+-- writes it itself when the row goes, so a build from before stays keeps it too.
+-- That address gets no membership again: the table refuses the row, whichever
+-- invitation, role or build of the server asks for it.
+--
+-- A build from before stays reads none of this and would admit a member without
+-- an end. It admits nobody by such an invitation: a place of one is taken, or
+-- the invitation becomes `used` (the builds from before `taken`), only in a
+-- transaction that has set `paranoid.stays`, which the build that writes the
+-- end does (`admission::spend`).
+ALTER TABLE public.id_invitations
+ ADD COLUMN IF NOT EXISTS stay BIGINT CHECK(stay BETWEEN 1 AND 365);
+ALTER TABLE public.id_memberships
+ ADD COLUMN IF NOT EXISTS leaves BIGINT CHECK(leaves > 0);
+CREATE INDEX IF NOT EXISTS id_memberships_leaves ON public.id_memberships(leaves)
+ WHERE leaves IS NOT NULL AND state = 'active';
+CREATE TABLE IF NOT EXISTS public.id_stays_spent (identity TEXT PRIMARY KEY);
+CREATE OR REPLACE FUNCTION public.id_invitation_stay_guard() RETURNS trigger LANGUAGE plpgsql
+ SET search_path = pg_catalog, public AS $$
+BEGIN
+ IF NEW.stay IS NOT NULL
+  AND (NEW.taken > OLD.taken OR (NEW.state = 'used' AND OLD.state IS DISTINCT FROM 'used'))
+  AND current_setting('paranoid.stays', true) IS DISTINCT FROM 'on' THEN
+  RAISE EXCEPTION 'an invitation with a stay admits only with its end';
+ END IF;
+ RETURN NEW;
+END; $$;
+CREATE OR REPLACE FUNCTION public.id_membership_stay_guard() RETURNS trigger LANGUAGE plpgsql
+ SET search_path = pg_catalog, public AS $$
+BEGIN
+ IF EXISTS (SELECT 1 FROM public.id_stays_spent WHERE identity = NEW.identity) THEN
+  RAISE EXCEPTION 'the stay of this nickname is spent';
+ END IF;
+ RETURN NEW;
+END; $$;
+CREATE OR REPLACE FUNCTION public.id_membership_stay_spent() RETURNS trigger LANGUAGE plpgsql
+ SET search_path = pg_catalog, public AS $$
+BEGIN
+ IF OLD.leaves IS NOT NULL THEN
+  INSERT INTO public.id_stays_spent(identity) VALUES (OLD.identity) ON CONFLICT DO NOTHING;
+ END IF;
+ RETURN OLD;
+END; $$;
+DROP TRIGGER IF EXISTS id_membership_spent ON public.id_memberships;
+CREATE TRIGGER id_membership_spent BEFORE DELETE ON public.id_memberships
+ FOR EACH ROW EXECUTE FUNCTION public.id_membership_stay_spent();
+DROP TRIGGER IF EXISTS id_membership_stay ON public.id_memberships;
+CREATE TRIGGER id_membership_stay BEFORE INSERT ON public.id_memberships
+ FOR EACH ROW EXECUTE FUNCTION public.id_membership_stay_guard();
+DROP TRIGGER IF EXISTS id_invitation_stay ON public.id_invitations;
+-- Not `UPDATE OF taken`: the trigger must not hold the column in place.
+CREATE TRIGGER id_invitation_stay BEFORE UPDATE ON public.id_invitations
+ FOR EACH ROW EXECUTE FUNCTION public.id_invitation_stay_guard();

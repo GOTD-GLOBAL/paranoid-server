@@ -737,7 +737,7 @@ pub async fn app_with_trial(
         "avatars": if s.avatars.server > 0 { "avatar-v1" } else { "off" },
         "signals": "signals-v1", "devices": crate::devices::ANNOUNCED,
         "device_messages": crate::device_messages::ANNOUNCED,
-        "repeats": "repeats-v1"});
+        "repeats": "repeats-v1", "stays": crate::admission::STAYS});
     // ADR-0056: hints in call wakes, and early relay credentials for a ring.
     // ADR-0065: the facts a reservation may carry, while attachments are on.
     if attachments != "off" {
@@ -824,6 +824,36 @@ struct Proof {
     /// ADR-0018: the invitation code, on an `enroll` commit of an invited owner.
     #[serde(default)]
     invitation: Option<String>,
+}
+
+/// ADR-0089: what an app that knows stays says the person was shown, in the
+/// `Paranoid-Shown-Stay` header of an invited enrollment: the days of the
+/// stay, or `none`. `None` without the header (an app from before stays);
+/// anything else in it is refused.
+fn shown_stay(headers: &axum::http::HeaderMap) -> Result<Option<Option<i64>>, Failure> {
+    // Once at most: two of them say nothing certain.
+    let mut values = headers.get_all("paranoid-shown-stay").iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(crate::invalid());
+    }
+    match value.to_str().map_err(|_| crate::invalid())? {
+        "none" => Ok(Some(None)),
+        days if !days.is_empty()
+            && days.len() <= 3
+            && !days.starts_with('0')
+            && days.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            let days: i64 = days.parse().map_err(|_| crate::invalid())?;
+            if days > 365 {
+                return Err(crate::invalid());
+            }
+            Ok(Some(Some(days)))
+        }
+        _ => Err(crate::invalid()),
+    }
 }
 
 /// A challenge taken by a valid proof, and what came with the proof.
@@ -983,16 +1013,17 @@ type StatusRow = (
     String,
     String,
     i64,
+    Option<i64>,
 );
 
 async fn status(State(s): State<Arc<Service>>, bytes: Bytes) -> Result<Json<Value>, Failure> {
     let checked = take(&s, Purpose::Status.path(), &bytes)?.checked;
     let r = checked.request();
-    let row: Option<StatusRow> = sqlx::query_as("SELECT b.generation,b.operation,b.retired,m.state,m.generation,m.operation,m.identity,m.name,d.credential,m.record_generation FROM id_bindings b JOIN id_memberships m USING(membership) JOIN ss_devices d ON d.account=b.account WHERE b.fingerprint=$1")
+    let row: Option<StatusRow> = sqlx::query_as("SELECT b.generation,b.operation,b.retired,m.state,m.generation,m.operation,m.identity,m.name,d.credential,m.record_generation,m.leaves FROM id_bindings b JOIN id_memberships m USING(membership) JOIN ss_devices d ON d.account=b.account WHERE b.fingerprint=$1")
         .bind(checked.credential_fingerprint())
         .fetch_optional(&s.pool)
         .await?;
-    let exact = row.filter(|(.., identity, name, raw, _)| {
+    let exact = row.filter(|(.., identity, name, raw, _, _)| {
         *identity == r.identity
             && *name == r.name
             && serde_json::from_str::<paranoid_key_protocol::Credential>(raw)
@@ -1012,9 +1043,12 @@ async fn status(State(s): State<Arc<Service>>, bytes: Bytes) -> Result<Json<Valu
         // `record_generation` is the generation of the nickname's registry
         // record that this binding's directory proof was made for: a phone
         // whose record has grown past it renews the proof (`Decision::Renew`).
-        Some((_, _, false, state, generation, operation, .., proved)) => {
+        // ADR-0089: `leaves` is always there: the time from which the server
+        // deletes the account, or null for a membership without an end. An
+        // answer without it is a build's from before stays.
+        Some((_, _, false, state, generation, operation, _, _, _, proved, leaves)) => {
             json!({"mode":state,"generation":generation.to_string(),"operation":operation,
-                "record_generation":proved.to_string(),"renews":true})
+                "record_generation":proved.to_string(),"leaves":leaves,"renews":true})
         }
         None => json!({"mode":"absent","generation":"0","operation":"","renews":true}),
     }))
@@ -1320,7 +1354,12 @@ pub(crate) async fn store_account(
     Ok(())
 }
 
-async fn commit(State(s): State<Arc<Service>>, bytes: Bytes) -> Result<Json<Value>, Failure> {
+async fn commit(
+    State(s): State<Arc<Service>>,
+    headers: axum::http::HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<Value>, Failure> {
+    let stay = shown_stay(&headers)?;
     let Taken {
         challenge: ch,
         checked,
@@ -1347,6 +1386,7 @@ async fn commit(State(s): State<Arc<Service>>, bytes: Bytes) -> Result<Json<Valu
                     admin,
                     &checked.request().identity,
                     invitation.as_deref(),
+                    stay,
                     false,
                 )
                 .await;
@@ -1446,8 +1486,15 @@ async fn commit(State(s): State<Arc<Service>>, bytes: Bytes) -> Result<Json<Valu
             return Err(Failure(StatusCode::FORBIDDEN, "not_admitted"))
         }
         None => {
-            crate::admission::admit(&mut tx, admin, &r.identity, invitation.as_deref(), true)
-                .await?
+            crate::admission::admit(
+                &mut tx,
+                admin,
+                &r.identity,
+                invitation.as_deref(),
+                stay,
+                true,
+            )
+            .await?
         }
         Some(_) => crate::admission::Admitted::Freely,
     };

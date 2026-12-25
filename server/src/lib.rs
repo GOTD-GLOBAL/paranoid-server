@@ -67,6 +67,26 @@ pub async fn sweep_attachment_readers(pool: &sqlx::PgPool) -> Result<u64, sqlx::
     attachments::sweep(pool).await?;
     Ok(ended)
 }
+/// The hourly deletion of the accounts whose stay has ended (ADR-0089); the
+/// answer is their transport accounts. Public for the tests only.
+#[doc(hidden)]
+pub async fn end_stays(pool: &sqlx::PgPool) -> Result<Vec<String>, sqlx::Error> {
+    let mut retired = Vec::new();
+    while let Some(accounts) = account_deletion::end_stays(pool).await? {
+        retired.extend(accounts);
+    }
+    Ok(retired)
+}
+
+/// What a start does for the administrator's invitations and membership
+/// (ADR-0018, ADR-0089). Public for the tests only.
+#[doc(hidden)]
+pub async fn start_administrator(
+    pool: &sqlx::PgPool,
+    administrator: &str,
+) -> Result<(), sqlx::Error> {
+    admission::retire_others(pool, administrator).await
+}
 mod voice_turn;
 mod waiters;
 

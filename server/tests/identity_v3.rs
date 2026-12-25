@@ -915,6 +915,7 @@ async fn legacy_registration_and_unknown_routes_are_absent() {
             "repeats",
             "signals",
             "status",
+            "stays",
             "wake"
         ]
     );
@@ -1100,7 +1101,7 @@ async fn replacement_retires_old_device_everywhere_and_status_reports_it() {
     assert_eq!(
         st,
         json!({"mode": "active", "generation": "2", "operation": second,
-            "record_generation": "1", "renews": true})
+            "record_generation": "1", "leaves": null, "renews": true})
     );
     let (_, st) = call(&s, &alice, &device(), Purpose::Status, "0", &op()).await;
     assert_eq!(
@@ -3012,12 +3013,12 @@ async fn an_invitation_for_many_admits_as_many_people_as_it_has_places() {
         made["invitation"].as_str().unwrap().to_owned(),
         made["code"].as_str().unwrap().to_owned(),
     );
-    // What a person holding the link learns is what it was: nothing about places.
+    // What a person holding the link learns says nothing about places.
     let (status, v) = post(&s, "/v3/invitation/inspect", &json!({"code": code})).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(
         v.as_object().unwrap().keys().collect::<Vec<_>>(),
-        ["administrator", "expires"]
+        ["administrator", "expires", "stay"]
     );
 
     // Three people join with the same code, one place each.
@@ -4249,6 +4250,333 @@ async fn a_kept_name_lasts_as_long_as_the_reports_left_about_it() {
         1000 + 90 * 24 * 3600,
         "only the older report is left"
     );
+}
+
+/// ADR-0089: an invitation may name a stay. Its people get an end, which
+/// they and the administrator are told; when it comes the account is
+/// deleted and no invitation admits the nickname again.
+#[tokio::test]
+async fn an_invitation_with_a_stay_gives_its_people_an_end() {
+    let admin_user = user("admin_stay");
+    let s = closed_server(&admin_user).await;
+    let health: Value = s
+        .http
+        .get(format!("{}/health", s.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["stays"], "stay-v1");
+    let admin = administrator_of(&s, admin_user).await;
+    for body in [
+        json!({"stay": 0}),
+        json!({"stay": 366}),
+        json!({"stay": null}),
+        json!({"stay": "7"}),
+        json!({"stay": 1.5}),
+    ] {
+        let (status, v) = invite_many(&s, &admin, body.clone()).await;
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (400, Some("invalid_envelope")),
+            "{body}"
+        );
+    }
+    let before = db_clock(&s).await;
+    let (status, v) = invite_many(&s, &admin, json!({"people": 5, "stay": 7})).await;
+    assert_eq!((status, v["stay"].as_i64()), (200, Some(7)), "{v}");
+    let (staying, stay_code) = (
+        v["invitation"].as_str().unwrap().to_owned(),
+        v["code"].as_str().unwrap().to_owned(),
+    );
+    let (plain, plain_code) = invite(&s, &admin).await;
+    let (status, v) = post(&s, "/v3/invitation/inspect", &json!({"code": stay_code})).await;
+    assert_eq!((status, &v["stay"]), (200, &json!(7)), "{v}");
+    let (status, v) = post(&s, "/v3/invitation/inspect", &json!({"code": plain_code})).await;
+    assert_eq!((status, &v["stay"]), (200, &Value::Null), "{v}");
+    let list = invitations(&s, &admin).await;
+    assert_eq!(listed(&list, &staying)["stay"], 7);
+    assert_eq!(listed(&list, &plain)["stay"], Value::Null);
+
+    // A build from before stays would admit a member without an end: the
+    // table gives it no place of such an invitation.
+    let old = sqlx::query("UPDATE id_invitations SET taken=taken+1 WHERE invitation=$1")
+        .bind(&staying)
+        .execute(&s.db)
+        .await;
+    assert!(old.is_err(), "a place is taken only with the end written");
+    // Nor does one from before places, which writes its member into an
+    // invitation for one person.
+    let (status, v) = invite_many(&s, &admin, json!({"stay": 7})).await;
+    assert_eq!(status, 200, "{v}");
+    let older = sqlx::query(
+        "UPDATE id_invitations SET state='used', membership=(SELECT membership FROM id_memberships WHERE name='admin_stay'), used=1 WHERE invitation=$1 AND state='open'",
+    )
+    .bind(v["invitation"].as_str().unwrap())
+    .execute(&s.db)
+    .await;
+    assert!(
+        older.is_err_and(|e| e.to_string().contains("stay")),
+        "an invitation for one is used only with the end written"
+    );
+
+    let (bob, carol) = (user("bob_stay"), user("carol_stay"));
+    s.registry.register(&bob);
+    s.registry.register(&carol);
+    let (bob_device, carol_device) = (device(), device());
+    // An app that knows stays names the one the person was shown: another
+    // than the invitation's admits nobody and takes no place, the same does.
+    let rpc = s.registry.calls.load(Ordering::SeqCst);
+    for (code, stay) in [
+        (&stay_code, Value::Null),
+        (&stay_code, json!(8)),
+        (&plain_code, json!(7)),
+    ] {
+        let (status, v) = enroll_shown(&s, &bob, &bob_device, code, stay).await;
+        assert_eq!((status, v["error"].as_str()), (409, Some("stay_differs")));
+    }
+    for bad in ["", "0", "07", "366", "7d", "seven", "null"] {
+        let (status, v) = enroll_shown_header(&s, &bob, &bob_device, &stay_code, &[bad]).await;
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (400, Some("invalid_envelope")),
+            "{bad:?}"
+        );
+    }
+    // Said twice, it says nothing certain.
+    let (status, v) = enroll_shown_header(&s, &bob, &bob_device, &stay_code, &["7", "none"]).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (400, Some("invalid_envelope"))
+    );
+    assert_eq!(s.registry.calls.load(Ordering::SeqCst), rpc);
+    let (status, v) = enroll_shown(&s, &bob, &bob_device, &stay_code, json!(7)).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = enroll_invited(&s, &carol, &carol_device, &plain_code).await;
+    assert_eq!(status, 200, "{v}");
+    let after = db_clock(&s).await;
+    let (_, st) = call(&s, &bob, &bob_device, Purpose::Status, "0", &op()).await;
+    let leaves = st["leaves"].as_i64().expect("the member is told its end");
+    assert!(
+        (before + 7 * 86400..=after + 7 * 86400).contains(&leaves),
+        "{st}"
+    );
+    let (_, st) = call(&s, &carol, &carol_device, Purpose::Status, "0", &op()).await;
+    assert_eq!(
+        (st["mode"].as_str(), st.get("leaves")),
+        (Some("active"), Some(&Value::Null)),
+        "no end is said expressly"
+    );
+    let (status, v) = member_list(&s, &admin.device, &admin.session).await;
+    assert_eq!(status, 200, "{v}");
+    let ends: Vec<(&str, Option<i64>)> = v["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["name"].as_str().unwrap(), m["leaves"].as_i64()))
+        .collect();
+    assert_eq!(
+        ends,
+        [
+            ("admin_stay", None),
+            ("bob_stay", Some(leaves)),
+            ("carol_stay", None)
+        ]
+    );
+
+    // A new phone keeps the end.
+    let bob_new = device();
+    let (status, v) = call(&s, &bob, &bob_new, Purpose::Replace, "1", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    let (_, st) = call(&s, &bob, &bob_new, Purpose::Status, "0", &op()).await;
+    assert_eq!(st["leaves"].as_i64(), Some(leaves), "{st}");
+
+    // Before the end nobody goes.
+    let ended = paranoid_server::end_stays(&s.db).await.unwrap();
+    assert!(ended.is_empty());
+    assert_eq!(v2_status(&s, &bob_new).await, 200);
+    // A member with an end made the administrator loses it for good.
+    paranoid_server::start_administrator(&s.db, &record_of("bob_stay"))
+        .await
+        .unwrap();
+    let (_, st) = call(&s, &bob, &bob_new, Purpose::Status, "0", &op()).await;
+    assert_eq!(st.get("leaves"), Some(&Value::Null), "{st}");
+    sqlx::query("UPDATE id_memberships SET leaves=$1 WHERE name='bob_stay'")
+        .bind(leaves)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    // (That start also revoked the invitations of the one who is the
+    // administrator here.)
+    sqlx::query("UPDATE id_invitations SET state='open' WHERE state='revoked'")
+        .execute(&s.db)
+        .await
+        .unwrap();
+
+    // The end has come: the account is deleted, as by the member, and the
+    // others stay.
+    sqlx::query("UPDATE id_memberships SET leaves=$1 WHERE name='bob_stay'")
+        .bind(before - 1)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let ended = paranoid_server::end_stays(&s.db).await.unwrap();
+    assert!(ended.contains(&bob_new.credential.account), "{ended:?}");
+    assert!(ended.contains(&bob_device.credential.account), "{ended:?}");
+    let (_, st) = call(&s, &bob, &bob_new, Purpose::Status, "0", &op()).await;
+    assert_eq!(st["mode"], "absent", "{st}");
+    assert_ne!(v2_status(&s, &bob_new).await, 200);
+    assert_eq!(v2_status(&s, &carol_device).await, 200);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM id_memberships WHERE name='bob_stay'")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    // No invitation admits the nickname again, this one or a new one;
+    // the registry is not asked.
+    let (status, v) = invite_many(&s, &admin, json!({"stay": 30})).await;
+    assert_eq!(status, 200, "{v}");
+    let other_code = v["code"].as_str().unwrap().to_owned();
+    let rpc = s.registry.calls.load(Ordering::SeqCst);
+    for code in [&stay_code, &other_code] {
+        let (status, v) = enroll_invited(&s, &bob, &device(), code).await;
+        assert_eq!((status, v["error"].as_str()), (403, Some("not_admitted")));
+    }
+    assert_eq!(s.registry.calls.load(Ordering::SeqCst), rpc);
+    let taken: i64 = sqlx::query_scalar("SELECT taken FROM id_invitations WHERE invitation=$1")
+        .bind(&staying)
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(taken, 1, "a refused enrollment takes no place");
+
+    // Deleting the account starts no new stay either.
+    let dave = user("dave_stay");
+    s.registry.register(&dave);
+    let dave_device = device();
+    // An app from before stays says nothing and is admitted, with the end.
+    let (status, v) = enroll_invited(&s, &dave, &dave_device, &stay_code).await;
+    assert_eq!(status, 200, "{v}");
+    let session = open_session(&s, &dave_device).await;
+    let (status, v) = session_json(
+        &s,
+        &dave_device,
+        &session,
+        "/v3/account/delete",
+        &json!({"name": "dave_stay"}),
+    )
+    .await;
+    assert_eq!((status, v), (200, json!({"deleted": true})));
+    let (status, v) = enroll_invited(&s, &dave, &device(), &stay_code).await;
+    assert_eq!((status, v["error"].as_str()), (403, Some("not_admitted")));
+    // Nor does the operator's deletion, of a member the administrator
+    // removed before the end.
+    let erin = user("erin_stay");
+    s.registry.register(&erin);
+    let (status, v) = enroll_shown(&s, &erin, &device(), &stay_code, json!(7)).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = member_remove(&s, &admin, "erin_stay").await;
+    assert_eq!(status, 200, "{v}");
+    sqlx::query("UPDATE id_memberships SET leaves=$1 WHERE name='erin_stay'")
+        .bind(before - 1)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let ended = paranoid_server::end_stays(&s.db).await.unwrap();
+    assert!(ended.is_empty(), "a removed member stays removed");
+    let (status, v) = enroll_invited(&s, &erin, &device(), &stay_code).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (403, Some("membership_banned"))
+    );
+    assert!(
+        paranoid_server::account_deletion::delete_by_name(&s.db, "erin_stay")
+            .await
+            .unwrap()
+    );
+    let (status, v) = enroll_invited(&s, &erin, &device(), &stay_code).await;
+    assert_eq!((status, v["error"].as_str()), (403, Some("not_admitted")));
+    // A member without an end who deletes the account is remembered by
+    // nothing.
+    let session = open_session(&s, &carol_device).await;
+    let (status, _) = session_json(
+        &s,
+        &carol_device,
+        &session,
+        "/v3/account/delete",
+        &json!({"name": "carol_stay"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let spent: Vec<String> =
+        sqlx::query_scalar("SELECT identity FROM id_stays_spent ORDER BY identity")
+            .fetch_all(&s.db)
+            .await
+            .unwrap();
+    let mut expected = vec![
+        record_of("bob_stay"),
+        record_of("dave_stay"),
+        record_of("erin_stay"),
+    ];
+    expected.sort();
+    assert_eq!(spent, expected);
+    // Nor does an invitation without a stay admit such a nickname.
+    let (personal, personal_code) = invite(&s, &admin).await;
+    let (status, v) = enroll_invited(&s, &bob, &device(), &personal_code).await;
+    assert_eq!((status, v["error"].as_str()), (403, Some("not_admitted")));
+    assert_eq!(
+        listed(&invitations(&s, &admin).await, &personal)["state"],
+        "open"
+    );
+    // The table itself takes no membership for such an address, whatever
+    // build of the server writes it.
+    let refused = sqlx::query("INSERT INTO id_memberships(membership,identity) VALUES('m',$1)")
+        .bind(record_of("bob_stay"))
+        .execute(&s.db)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("stay"), "{refused}");
+}
+
+/// ADR-0089: an invited enrollment of an app that says what the person was
+/// shown: the days of the stay, or null for none.
+async fn enroll_shown(s: &Server, u: &User, d: &Identity, code: &str, stay: Value) -> (u16, Value) {
+    let shown = stay
+        .as_i64()
+        .map_or("none".to_owned(), |days| days.to_string());
+    enroll_shown_header(s, u, d, code, &[&shown]).await
+}
+
+async fn enroll_shown_header(
+    s: &Server,
+    u: &User,
+    d: &Identity,
+    code: &str,
+    shown: &[&str],
+) -> (u16, Value) {
+    let (status, ch) = challenge(s, &request(u, d, Purpose::Enroll, "0", &op())).await;
+    assert_eq!(status, 200, "challenge rejected: {ch}");
+    let mut proof = proofs(u, d, &ch);
+    proof["invitation"] = json!(code);
+    // Stay under the shared 8 auth-requests/second ingress window.
+    tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+    let mut asked = s.http.post(format!("{}{}", s.url, Purpose::Enroll.path()));
+    for shown in shown {
+        asked = asked.header("Paranoid-Shown-Stay", *shown);
+    }
+    let response = asked.json(&proof).send().await.unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap_or(Value::Null))
+}
+
+/// The database's clock, in seconds.
+async fn db_clock(s: &Server) -> i64 {
+    sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+        .fetch_one(&s.db)
+        .await
+        .unwrap()
 }
 
 async fn member_list(
