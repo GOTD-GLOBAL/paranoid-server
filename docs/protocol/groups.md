@@ -370,8 +370,9 @@ sends nothing. A server can withhold a group anyway; listed again, the
 phone reads the chain anew. A group the phone created and the server has
 not taken yet is not affected.
 
-Not in the state yet: the checkpoint of an administrator's new phone, and
-attachments in a group.
+Not in the state yet: the checkpoint of an administrator's new phone.
+
+An `attachment` (ADR-0088) is a message of the chat as a text is: its caption is the message's text (an edit of it keeps a caption's bounds, and is ignored otherwise), and a report quotes it by its kind and caption. The core queues one with `group_send_attachment_v1` (the descriptor of an object reserved for the group and uploaded, and the `album` of a photo or video; an ID queued or sent already is `duplicate_attachment`); one still queued when the phone leaves the group, or refused by the server for good, reached nobody and is deleted. An album's item without a caption takes none by an edit (`invalid_edit`). A deleted one stays named with its descriptor (`erase` in the group's view, with `hidden` for one deleted on this phone only and `account`, the phone another member's came from; one this phone is deleting for everyone is named with its descriptor in `files_deleting` until the server answered, and is fetched as one shown) until the engine erased its file (`group_cleanup_done_v1`). The phone signs the attachments operation `group_capable` only once its state has the mark `group_attachments_declared_v1` stores (`group_attachments_not_declared` before), which a build from before it refuses as `invalid_state`, as with [albums](messaging.md#albums).
 
 ## In the engine
 
@@ -438,6 +439,7 @@ goes on with its change is read no further until the nickname's phone is
 confirmed again), and nothing is sent to the group until the nickname's
 new phone is there. If the registry cannot be asked, the round fails and is
 repeated: nobody is treated as unchecked because a node did not answer.
+The attachments of a group are read as a conversation's ([messaging](messaging.md#attachments)): on a server that announces `group_attachments` a build that reads them (`READ_GROUP_ATTACHMENTS`, off: the apps' screens show none yet, and a phone that does not say so is given no such message) stores the mark and says `group_capable` once per start, fetches another member's file by itself up to the automatic limit or on `download_attachment`, and tells the server `received` once the file is in place; there is no receipt to the sender. When the server took the first `group_capable` of an account, the core hears of it at the next round of the groups (`group_attachments_told_v1`) and each group's history, which the server left such messages out of until then, is read again from its start, once. A file sent before this phone joined is not its to fetch (ADR-0088): the try ends it as `Unavailable`. The file of a deleted message is erased, and an object never fetched is released by `received` naming the phone it came from, which the core noted when the message came (`account` in `erase`) if it had checked that phone then (this phone's own, deleted for everyone, by `cancel`). The engine sends none: `Group.sends_attachments` is false and `send_group_attachment` is refused with `not_supported`. A report from a group never quotes a journal (ADR-0066).
 
 Sending: the keys first (settling queues them in the 1:1 outbox, which is
 flushed), then the frame, recorded as submitted before it leaves. A
@@ -511,8 +513,7 @@ goes on, and its controls go to that phone as [Controls](#controls) says.
 
 Strict JSON `{v: 1, group, from, id, kind, body}`; `group`, `from` and `id`
 must equal the frame. `kind` is `text` (a string of 1..2048 bytes),
-`attachment` (a valid attachment descriptor whose `object` is the message
-ID), `reaction` (`{target_id, target_author, emoji}`: the message UUID, the
+`attachment` (a valid attachment descriptor whose `object` is the message ID; of a photo or video the plaintext may also carry `album`, as a 1:1 message does, [messaging](messaging.md#albums), and on anything else `album` is `invalid_group_plaintext`), `reaction` (`{target_id, target_author, emoji}`: the message UUID, the
 identity of its author, and one of the emojis of a 1:1 reaction
 ([messaging](messaging.md#reactions)), or empty to take the reaction back;
 the latest by sender order wins), `pin` ([pins](pins.md#groups)) or `profile` (a profile
@@ -521,8 +522,8 @@ administrator at the change the frame's `head` names, whoever is
 administrator when it arrives; the phone keeps the administrator of every
 change it checked for this. Receipts and the control of a 1:1 call are not sent to a group; `call` starts a group call ([calls](calls.md#group-calls-on-the-phone)).
 
-`edit` (`{target_id, text}`: one of the sender's own texts and its new text,
-1..2048 bytes) and `delete` (`{targets: [{id, author}]}`: 1 to 50 distinct
+`edit` (`{target_id, text}`: one of the sender's own messages and its new text,
+1..2048 bytes, or the new caption of its attachment, 0..1024 bytes; a phone gives none to an album's item without one) and `delete` (`{targets: [{id, author}]}`: 1 to 50 distinct
 messages, each by its UUID and its author's identity) edit and delete
 messages (ADR-0032,
 [messaging](messaging.md#edit-and-delete)). Code:
@@ -550,7 +551,7 @@ messages (ADR-0032,
   deletion read again keeps one) that, if it reaches the message when it
   comes, keeps the message as a deleted entry with what waited for it
   dropped; an edit whose message is not here waits (`early_edits`, the
-  latest per message and proof, at most 64 per group in schema 3), applied when the
+  latest per message and proof, in whichever order they come, with the latest before it that fits where it does not (it may fit only a caption or only a text), at most 64 per group in schema 3), applied when the
   message comes from its author's session or with a confirmed author. Both
   stay with the history when a member who left joins again.
 - The first start of a version that knows these kinds reads the stored
