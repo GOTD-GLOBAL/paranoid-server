@@ -731,7 +731,7 @@ pub async fn app_with_trial(
         .route("/v3/routes", post(session_operation))
         .route("/v3/admin/routes", post(session_operation));
     let mut health = json!({"status":"ok","protocol":"paranoid-identity-v3","realtime":"signed-long-poll-v1","admission":admission,
-        "wake":"submission-wake-v1","attachments":attachments,"groups":"group-v1",
+        "wake":"submission-wake-v1","push_keep":"push-keep-v1","attachments":attachments,"groups":"group-v1",
         "group_calls": if s.calls.is_some() { "group-call-v1" } else { "off" },
         "call_groups": if s.calls.is_some() { "call-group-v1" } else { "off" },
         "avatars": if s.avatars.server > 0 { "avatar-v1" } else { "off" },

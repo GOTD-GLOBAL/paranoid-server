@@ -17,7 +17,7 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 | `GET /v2/events` | session | Long-poll the inbox |
 | `GET /v2/voice/turn` | session | TURN credentials; `?early=1` for a phone that rings, given only while two of the phone's four of the minute stay free after it, which `"turn_early":2` in `GET /health` announces ([calls](../protocol/calls.md#turn-credentials)) |
 | `POST /v2/report` | session | Report another member to the operator |
-| `POST /v2/push` | session | Register or remove an FCM token or wake handles for the push relay, with the phone's wake key for call hints |
+| `POST /v2/push` | session | Register or remove an FCM token or wake handles for the push relay, each kind of handle on its own, with the phone's wake key for call hints |
 | `POST /v2/attachments` | session | Create, complete, receive or cancel an attachment object; a `received` that names a `sender` frees only an object of that sender; `capable`, `albums_capable` and `large_capable` say that the caller's app takes attachments, reads albums and reads files over 100 MiB, `transient_only` that it takes objects only as `transient` (ADR-0068), `group_capable` that it reads the attachments of a group; `create` reserves for an account or for a group (ADR-0088), `create` takes an optional `fact` (`transient`, ADR-0065) and answers with `albums` ([transport](../protocol/transport.md#attachments)) |
 | `PUT /v2/attachments/{id}/{index}`, `GET /v2/attachments/{id}/{index}` | session | Upload or fetch one encrypted chunk of an object |
 | `POST /v2/signals` | session | Forward sealed typing and online signals and last seen notes to contacts, and acknowledge notes received ([transport](../protocol/signals.md)) |

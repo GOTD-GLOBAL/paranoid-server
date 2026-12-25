@@ -725,7 +725,7 @@ async fn relay_handles_wake_by_kind_and_gone_handles_are_removed() {
     for bad in [
         json!({"relay":{"message":"not a handle","call":""}}).to_string(),
         json!({"relay":{"message":"x".repeat(7000),"call":""}}).to_string(),
-        json!({"relay":{"message":""}}).to_string(),
+        json!({"relay":{}}).to_string(),
         json!({"relay":{"message":"","call":"","extra":""}}).to_string(),
     ] {
         assert_eq!(
@@ -1585,6 +1585,15 @@ async fn moving_to_the_relay_drops_the_direct_fcm_token() {
         200
     );
     let message = handle("m2");
+    // Taking one kind off registers nothing in the token's place and is no
+    // opt-out: the direct token stays.
+    assert_eq!(push(json!({"relay":{"call":""}})).await, 200);
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM ss_push_tokens WHERE account=$1")
+        .bind(&bob.credential.account)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(kept, 1, "the direct token stays");
     assert_eq!(
         push(json!({"relay":{"message":message,"call":""}})).await,
         200
@@ -1827,6 +1836,15 @@ async fn refused_switches_keep_and_opt_outs_clear() {
     // FCM only (relay off): a relay-format opt-out is refused but clears.
     let url = serve(&db, fcm()).await;
     let sb = session(&http, &url, &bob).await;
+    // One that unregisters one kind and leaves the other is no opt-out:
+    // refused, and the handle stays.
+    assert_eq!(push(&url, &sb, json!({"relay":{"call":""}})).await, 404);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM ss_push_handles WHERE account=$1")
+        .bind(&bob.credential.account)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(left, 1);
     assert_eq!(
         push(&url, &sb, json!({"relay":{"message":"","call":""}})).await,
         404
@@ -2125,6 +2143,114 @@ async fn a_call_wake_carries_the_hint_under_the_phones_wake_key() {
 
 /// A relay taken back to a version without hints refuses the field: the
 /// wake goes again without it, and later ones carry none (ADR-0056 point 3).
+/// A registration names the kinds it changes: a handle registers a kind, an
+/// empty one unregisters it, and a kind it does not name stays as it is,
+/// with its wake key.
+#[tokio::test]
+async fn a_kind_the_registration_does_not_name_stays_as_it_is() {
+    use paranoid_server::self_service::RelayConfig;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let db = database().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let relay_url = hint_relay(seen.clone(), false).await;
+    let relay = RelayConfig::from_option(Some(&relay_url), true).unwrap();
+    let url = serve(&db, PushConfig::with_relay(None, relay)).await;
+    let http = reqwest::Client::new();
+    let health: Value = http
+        .get(format!("{url}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["push_keep"], "push-keep-v1");
+    let bob = seed(&db).await;
+    let sb = session(&http, &url, &bob).await;
+    let push = |body: Value| {
+        let (http, url, bob, sb) = (&http, &url, &bob, &sb);
+        async move {
+            let answer = call(http, url, bob, sb, "POST", "/v2/push", &body.to_string()).await;
+            let status = answer.status().as_u16();
+            let registered = answer
+                .json::<Value>()
+                .await
+                .ok()
+                .map(|a| a["registered"] == true);
+            (status, registered)
+        }
+    };
+    let rows = || {
+        let (db, account) = (&db, &bob.credential.account);
+        async move {
+            sqlx::query_as::<_, (String, String, bool)>(
+                "SELECT kind,handle,wake_key IS NOT NULL FROM ss_push_handles WHERE account=$1 ORDER BY kind",
+            )
+            .bind(account)
+            .fetch_all(db)
+            .await
+            .unwrap()
+        }
+    };
+    let key = b64.encode([9u8; 32]);
+    let (message, voip) = (handle("msg"), handle("call"));
+    // A registration names a kind; a wake key comes with a call handle.
+    for bad in [
+        json!({"relay":{}}),
+        json!({"relay":{"message":null,"call":null}}),
+        json!({"relay":{"message":message,"wake_key":key}}),
+        json!({"relay":{"wake_key":key}}),
+    ] {
+        assert_eq!(push(bad.clone()).await.0, 400, "{bad}");
+    }
+    assert!(rows().await.is_empty());
+    assert_eq!(
+        push(json!({"relay":{"message":message,"call":voip,"wake_key":key}})).await,
+        (200, Some(true))
+    );
+    let both = vec![
+        ("call".to_owned(), voip.clone(), true),
+        ("message".to_owned(), message.clone(), false),
+    ];
+    assert_eq!(rows().await, both);
+
+    // The message handle alone: the call handle stays, with its wake key.
+    let message2 = handle("msg2");
+    assert_eq!(
+        push(json!({"relay":{"message":message2}})).await,
+        (200, Some(true))
+    );
+    assert_eq!(rows().await[0], both[0]);
+    assert_eq!(rows().await[1].1, message2);
+
+    // The call handle alone, without a wake key: the message handle stays.
+    let voip2 = handle("call2");
+    assert_eq!(
+        push(json!({"relay":{"call":voip2,"message":null}})).await,
+        (200, Some(true))
+    );
+    assert_eq!(
+        rows().await,
+        vec![
+            ("call".to_owned(), voip2, false),
+            ("message".to_owned(), message2.clone(), false),
+        ]
+    );
+
+    // One kind unregistered: the other still wakes the phone.
+    assert_eq!(push(json!({"relay":{"call":""}})).await, (200, Some(true)));
+    assert_eq!(rows().await, vec![("message".to_owned(), message2, false)]);
+    assert_eq!(push(json!({"relay":{"call":""}})).await, (200, Some(true)));
+    assert_eq!(
+        push(json!({"relay":{"message":""}})).await,
+        (200, Some(false))
+    );
+    assert!(rows().await.is_empty());
+    // With nothing registered, leaving a kind registers nothing.
+    assert_eq!(push(json!({"relay":{"call":""}})).await, (200, Some(false)));
+    assert!(seen.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn a_relay_that_refuses_hints_still_gets_the_call_wake() {
     use paranoid_server::self_service::RelayConfig;

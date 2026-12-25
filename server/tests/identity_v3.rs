@@ -880,6 +880,7 @@ async fn legacy_registration_and_unknown_routes_are_absent() {
     assert_eq!(health["protocol"], "paranoid-identity-v3");
     assert_eq!(health["admission"], "open");
     assert_eq!(health["wake"], "submission-wake-v1");
+    assert_eq!(health["push_keep"], "push-keep-v1");
     assert_eq!(health["attachments"], "attachment-v1");
     assert_eq!(health["attachment_facts"], json!(["transient"]));
     assert_eq!(health["groups"], "group-v1");
@@ -909,6 +910,7 @@ async fn legacy_registration_and_unknown_routes_are_absent() {
             "group_calls",
             "groups",
             "protocol",
+            "push_keep",
             "realtime",
             "signals",
             "status",

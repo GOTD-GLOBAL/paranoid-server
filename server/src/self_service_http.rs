@@ -1826,8 +1826,10 @@ async fn register_push(
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Handles {
-        message: String,
-        call: String,
+        /// A handle registers its kind, an empty one unregisters it, and a
+        /// kind that is not named is left as it is.
+        message: Option<String>,
+        call: Option<String>,
         /// The phone's wake key for call hints (ADR-0056 point 3), with a
         /// `call` handle only.
         wake_key: Option<String>,
@@ -1875,14 +1877,23 @@ async fn register_push(
             Ok(serde_json::json!({"registered": !p.token.is_empty()}))
         }
         Push::Relay(Relay { relay: h }) => {
-            for handle in [&h.message, &h.call] {
+            if h.message.is_none() && h.call.is_none() {
+                return Err(crate::invalid());
+            }
+            for handle in [&h.message, &h.call].into_iter().flatten() {
                 if !handle.is_empty() && !crate::push_relay::valid_handle(handle) {
                     return Err(crate::invalid());
                 }
             }
+            // Every kind is unregistered: the phone opts out.
+            let opt_out = [&h.message, &h.call]
+                .into_iter()
+                .all(|handle| handle.as_ref().is_some_and(String::is_empty));
             let wake_key = match &h.wake_key {
                 None => None,
-                Some(_) if h.call.is_empty() => return Err(crate::invalid()),
+                Some(_) if h.call.as_ref().is_none_or(String::is_empty) => {
+                    return Err(crate::invalid())
+                }
                 Some(key) => Some(
                     crate::push_relay::exact::<{ crate::push_relay::WAKE_KEY_LEN }>(key)
                         .ok_or_else(crate::invalid)?
@@ -1892,7 +1903,7 @@ async fn register_push(
             let Some(relay) = s.push.as_ref().and_then(|g| g.relay.as_ref()) else {
                 // Relay off: an opt-out still clears every stored
                 // registration; a switch is refused and changes nothing.
-                if h.message.is_empty() && h.call.is_empty() {
+                if opt_out {
                     drop_rows(&mut tx, "ss_push_tokens", &credential.account).await?;
                     drop_rows(&mut tx, "ss_push_handles", &credential.account).await?;
                 }
@@ -1900,6 +1911,9 @@ async fn register_push(
                 return Err(Failure(StatusCode::NOT_FOUND, "push_disabled"));
             };
             for (kind, handle) in [("message", &h.message), ("call", &h.call)] {
+                // A kind the request does not name stays as it is, with
+                // its wake key.
+                let Some(handle) = handle else { continue };
                 if handle.is_empty() {
                     sqlx::query("DELETE FROM ss_push_handles WHERE account=$1 AND kind=$2")
                         .bind(&credential.account)
@@ -1923,14 +1937,26 @@ async fn register_push(
             // The relay replaces a direct FCM token this phone registered before,
             // also one kept while direct FCM is switched off: otherwise one
             // message could wake it twice, and turning notifications off would
-            // leave the old path on once FCM comes back.
-            drop_rows(&mut tx, "ss_push_tokens", &credential.account).await?;
+            // leave the old path on once FCM comes back. A request that only
+            // takes one kind off registers nothing in its place and is no
+            // opt-out: the direct token stays.
+            let registers = [&h.message, &h.call]
+                .into_iter()
+                .flatten()
+                .any(|handle| !handle.is_empty());
+            if registers || opt_out {
+                drop_rows(&mut tx, "ss_push_tokens", &credential.account).await?;
+            }
+            // A kind that was left may still wake the phone.
+            let registered: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ss_push_handles WHERE account=$1)")
+                    .bind(&credential.account)
+                    .fetch_one(&mut *tx)
+                    .await?;
             tx.commit().await?;
             // A relay that refuses this server's address is not named: the
             // phone then keeps the delivery it has without push.
-            let mut answer = serde_json::json!({
-                "registered": !(h.message.is_empty() && h.call.is_empty()),
-            });
+            let mut answer = serde_json::json!({ "registered": registered });
             if relay.usable() {
                 answer["relay"] = relay.url.clone().into();
             }

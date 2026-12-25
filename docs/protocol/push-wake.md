@@ -41,6 +41,40 @@ version (1 byte, 1) | key id (4 bytes, big endian) | ephemeral X25519 public key
 The key is used once, so the zero nonce is safe. A handle is at most 6000
 characters. A low-order ephemeral or relay key is refused.
 
+## Registration
+
+A phone gives a server its handles with `POST /v2/push`
+([transport](transport.md#session-operations)), and says one of three things
+of each kind, `message` and `call`: a handle registers the kind and replaces
+the handle before, an empty handle unregisters it, and a kind the request
+does not name stays as the server has it. So a phone that knows only one of
+its platform tokens registers that one and takes nothing off: an iPhone gets
+its alert token from APNs and its VoIP token from PushKit, at different
+moments of a start, or only one of them.
+
+A server that takes such a request announces `"push_keep":"push-keep-v1"` in
+`GET /health`; an older one refuses a request that does not name both kinds.
+The engine takes each token from the app as given, empty or not known
+(`Servers::set_push_relay`; a `direct` channel is given whole, and a call with neither token is refused). A kind the app does not know keeps the token the
+app gave for it since it started, and what the engine holds so goes to every
+joined server, now and in every later session. With no token for a kind, the
+engine leaves it out for a server that announces `push-keep-v1`. Only a
+"yes" is kept for the connection: a server that does not announce it is
+asked again before every registration that leaves a kind. To one that does not it sends an empty handle for that
+kind when a token goes with the request, and sends nothing when the request
+only takes a kind off (it would take the other off too; it goes once the
+other token is known). A request
+that leaves a kind and is refused (`400`, a server taken back) makes the
+engine ask `/health` again before the next try. A request that gives no
+token and leaves a kind does not change the platform the engine says was
+answered (`Engine::push_answered`): the handle that was left may still
+wake the phone, and only a reply that nothing is registered (`registered`
+false) is taken as an empty registration. Whether the reply names the
+engine's relay is taken from it as for any other request
+(`Engine::push_served`, for the platform answered before). Tokens of another platform or
+environment than those given before since the engine started take the place
+of all of them: a kind they leave is unregistered.
+
 ## Call hints
 
 A 1:1 call's knock may come with a call hint

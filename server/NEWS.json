@@ -353,5 +353,24 @@
         "Без этого выпуска в группу на этом сервере нельзя отправить фото, видео, файлы и голосовые."
       ]
     }
+  },
+  {
+    "release": 48,
+    "new": {
+      "en": [
+        "A phone can renew its call or message address alone; a newer iPhone app keeps message notifications so."
+      ],
+      "ru": [
+        "Телефон обновляет адрес звонков или сообщений отдельно: новое приложение iPhone не теряет уведомления."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "A newer iPhone app may stop getting message notifications until it is opened again."
+      ],
+      "ru": [
+        "Новое приложение iPhone может перестать получать уведомления о сообщениях, пока его не откроют."
+      ]
+    }
   }
 ]
