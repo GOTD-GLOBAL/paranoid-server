@@ -231,9 +231,9 @@ position that phone was first given: the first key it was sent in its
 present membership marks where it may read from, every later session is
 given from its start, nothing earlier is given at all. An answer is not
 repeated while it is on its way. A request or an answer that cannot be
-queued (the outbox to that phone is full) changes nothing else: the frame
-stays kept, and the request is made, or the answer sent, at the next
-settling.
+queued (the outbox to that phone is full, or for all requests but the first of a reading the
+state has no room) changes nothing else: the frame stays kept, and the request is made, or the
+answer sent, at the next settling.
 
 When the registry names a new phone for a nickname, the
 earlier phone stops being a checked peer: its key shares and the changes it
@@ -293,21 +293,20 @@ records. A frame that was never submitted is dropped as soon as the head moves,
 a member's phone is replaced (learned in any group) or the roster changes, and
 only a submitted frame is signed for sending.
 
-A frame from the inbox whose key has not arrived waits and is opened when
-the key comes; so does a profile that names a head the phone has not read
-yet, until the chain is read. The server holds group messages for a phone
-until it has acknowledged its welcome
-([transport](transport.md#groups)) and hands them out only when the phone
-asks, so a phone knows a group before anything of it arrives. The phone
-asks from the position it has reached and takes a page in order: at a
-frame whose key it lacks, from a member of the group, it stops there and
-asks again when a key share has come, so nothing is passed over and
-nothing has to wait in the phone, however much was held. It takes no page
-before it has settled the roster after its acknowledgement, and stops as
-well at a frame for a head of the chain it has not read. Only a frame
-from somebody known to be gone is passed over, because nobody can give
-its key: no member any more, or a member whose phone is another now. A page asked for from another
-position is not taken.
+A frame from the inbox whose key has not arrived waits and is opened when the key comes; so does
+a profile that names a head the phone has not read yet, until the chain is read. The server
+holds group messages for a phone until it has acknowledged its welcome
+([transport](transport.md#groups)) and hands them out only when the phone asks, so a phone knows
+a group before anything of it arrives. The phone asks from the position it has reached and takes
+a page in order: at a frame whose key it lacks, from a member of the group, it stops there and
+asks again when a key share has come, so nothing is passed over and nothing has to wait in the
+phone, however much was held. It takes no page before it has settled the roster after its
+acknowledgement, and stops as well at a frame for a head of the chain it has not read. Only a
+frame from somebody known to be gone is passed over, because nobody can give its key: no member
+any more, or a member whose phone is another now. Only the starts of calls in the rest of the
+page are taken at once, since a ring does not last until then
+([calls](calls.md#group-calls-on-the-phone)). A page asked for from another position is not
+taken.
 
 Against a server that does not hold, and for a group the phone left and
 may be added back to, a frame of a group the phone has not started to

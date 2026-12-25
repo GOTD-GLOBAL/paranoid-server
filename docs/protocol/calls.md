@@ -299,24 +299,27 @@ the history adds nothing either. A start of the phone's own that
 the history gives back confirmed is `accepted`, at the server's place.
 Edits, deletions and reactions do not name a start.
 
-**The ring.** A line's `ring` says that the phone has still to ask
-whether it rings. It is set for a start of a confirmed author that the
-phone opened as it came through its inbox, at a moment of its own clock no
-later than 5 s after the ring's end and no earlier than 50 s before it,
-for a call it was not told is over. A start that was held for the phone,
-that waited for its key or that is read from the history never sets it;
-one known only from the history sets it when the inbox gives it, and
-what its author signed (the call's ID and both times) then stands in
-place of what an unconfirmed copy from the history said. When the
-server has answered that the call is open, the caller asks once with
-`group_call_ring_v1`, the `starter` and `ring_end_ms` of that answer and
-the phone's clock of that moment: the answer is yes only if the starter
-is the start's author and the ring's end the one it signed (the server
-cannot read which message opened the call), that clock is within the same
-bounds, the phone is in the group, and the start came from a phone that is still its author's, whose
-author is still a member, and that is not blocked. Whatever the answer,
-nothing rings for that start afterwards. The size of the group and a call
-the phone is already in are the caller's to check.
+**The ring.** A line's `ring` says that the phone has still to ask whether it rings. It is set
+for a start of a confirmed author that came through the phone's inbox or was held for it, when
+the phone opens it (at once, or when the key it waited for comes), at a moment of the phone's
+own clock no later than 5 s after the ring's end and no earlier than 50 s before it, for a call
+it was not told is over
+(ADR-0083). A start opened
+by a forwarded key that does not confirm its author ([groups](groups.md#frame)) shows and does
+not ring, also if the author's own key comes later; behind a held frame that stops the page it
+is not taken yet, and is judged when the page is read again. A start that is read from the
+history never sets it; one known only from the history sets it when it is delivered, and what
+its author signed (the call's ID and both times) then stands in place of what an unconfirmed
+copy from the history said. When the server has answered that the call is open, the caller asks
+once with `group_call_ring_v1`, the `starter` and `ring_end_ms` of that answer and the phone's
+clock of that moment: the answer is yes only if the starter is the start's author and the ring's
+end the one it signed (the server cannot read which message opened the call), that clock is
+within the same bounds, the phone is in the group, and the start came from a phone that is still
+its author's, whose author is still a member, and that is not blocked. Whatever the answer,
+nothing rings for that start afterwards. Only a start of the open call written under a change of
+the group the phone has not read yet keeps its `ring` until that is read, or the ring is over:
+the answer is no, and the caller asks again. The size of the group and a call the phone is
+already in are the caller's to check.
 
 **Sender keys.** A key is 32 random bytes. Keys travel only as controls
 inside the 1:1 Olm channels of the group ([groups](groups.md#controls)),
@@ -504,39 +507,38 @@ reason: `hangup`, `reject`, `cancel`, `timeout`, `ended`, `full`, `busy`,
   the call at once, with nothing more said to the server. A `call_view`
   answer whose call has no proper ID, `connection` (1 to 2^53 − 1, as in
   the answer to `call_join`) or `lines` counts as no answer.
-- **The message loop** (`crates/engine/src/realtime.rs`). A round of the
-  groups that came through is followed by what calls need of the server.
-  Only while an application listens to the group calls: without one a
-  ring would hold the phone's one call unseen; the first listener wakes
-  the loop. A final `401` met here ends the round as refused, before
-  the trouble of one recipient or group. Trouble of one recipient
-  or one group holds none of it back; a lost connection or session does.
-  Once per login and process, a server whose `/health` names
-  `group_calls` is told `call_capable`, and the core that it was
-  ([the start](#group-calls-on-the-phone)). For each group with a start
-  that may still ring the server is asked for its call, and the core,
-  with that answer, whether the phone rings: `group_calls_off` and a call
-  that is not the open one ring nothing, and what is no answer leaves
-  the start to be asked about again. The ring belongs to the run of the
-  loop that asked, and the server's answer counts as its sign of life. A
-  start refused with `429 call_rate` is not sent again. The upload of a start is
-  reported to the call with the run of the loop that made it: under
-  another run by then the start still counts, and the microphone waits
-  for that run's report. A change of the loop's run withdraws a
-  `call_join` not yet sent, whose offer goes out under the new run
-  within the time it had, and a relay request, which is made again. When
-  the stored state says that the phone is out of the group of its call,
-  the call ends as one of a group it left; another change of the group
-  asks the core for the keys anew. When the server's trust is lost, a
-  start that still waits is taken back in the core; one that had left
-  the queue is ended with `call_end` if its upload is answered as taken.
-  `call_leave` and `call_end` are not sent, also not again after a pause,
-  once the server refused the phone for good. A call the stored state
-  still holds as joined when the engine opens is one of a process that
-  was killed: the core is told that the phone left it before anything is
-  delivered. A start that process left unsent is taken back, and one
-  that may have left the phone is ended if its upload is answered as
-  taken.
+- **The message loop** (`crates/engine/src/realtime.rs`). A round of the groups that came
+  through is followed by what calls need of the server. Only while an application listens to the
+  group calls: without one a ring would hold the phone's one call unseen; the first listener
+  wakes the loop. A final `401` met here ends the round as refused, before the trouble of one
+  recipient or group. Trouble of one recipient or one group holds none of it back; a lost
+  connection or session does. Once per login and process, a server whose `/health` names
+  `group_calls` is told `call_capable`, and the core that it was ([the
+  start](#group-calls-on-the-phone)). For each group with a start that may still ring the server
+  is asked for its call, and the core, with that answer, whether the phone rings:
+  `group_calls_off` and a call that is not the open one ring nothing, and what is no answer
+  leaves the start to be asked about again. A call started under a change of the group the phone
+  has not read yet waits, while its ring lasts, until it is read: the ring is decided once, by
+  the members of then. What the server held is asked for right after the welcome is
+  acknowledged, whatever its list said before. The pages of a history a round reads come before
+  that look: while a phone reads a long history for the first time, a ring may come late or not
+  at all. A phone woken for a call has not finished looking while a start may still ring, or
+  while a message that came less than a ring ago waits for its key and no read of its group that
+  came through began with it. The ring belongs to the run of the loop that asked, and the
+  server's answer counts as its sign of life. A start refused with `429 call_rate` is not sent
+  again. The upload of a start is reported to the call with the run of the loop that made it:
+  under another run by then the start still counts, and the microphone waits for that run's
+  report. A change of the loop's run withdraws a `call_join` not yet sent, whose offer goes out
+  under the new run within the time it had, and a relay request, which is made again. When the
+  stored state says that the phone is out of the group of its call, the call ends as one of a
+  group it left; another change of the group asks the core for the keys anew. When the server's
+  trust is lost, a start that still waits is taken back in the core; one that had left the queue
+  is ended with `call_end` if its upload is answered as taken. `call_leave` and `call_end` are
+  not sent, also not again after a pause, once the server refused the phone for good. A call the
+  stored state still holds as joined when the engine opens is one of a process that was killed:
+  the core is told that the phone left it before anything is delivered. A start that process
+  left unsent is taken back, and one that may have left the phone is ended if its upload is
+  answered as taken.
 - **For the apps.** `Servers::set_group_call_listener` gives the
   listener to the engine of every server, with the server's ID in each
   report; an engine keeps the one it was given when it is attached
