@@ -80,7 +80,7 @@ on the administrator's phone, the list saved there.
   routes race: each gets `GET /health`, the first in the order at once and
   the next ones 250 ms apart, and the first to reach the server with the pin
   wins (an answer that refuses counts; a connection that breaks after its TLS
-  session does not). The request is then sent once, to the
+  session does not). The winner is remembered as the route that worked last, and the request is then sent once, to the
   winner, and the next ones go there; a request that reached the server is
   never sent on, and one no longer wanted is not sent at all. So a route that
   does not answer costs a quarter of a second, not its connect timeout, and a
@@ -102,6 +102,15 @@ on the administrator's phone, the list saved there.
   be kept too: made again, it shows the list the server took, and one more
   save signs it anew. Nothing is saved over a list the administrator did
   not see.
+  A list without the route this phone reached the server by last (other
+  than the realm's own address, tried whatever the list says) can cut the
+  phone off from the server: the engine sends it only when the app names
+  that route as the one the administrator was warned of, and otherwise
+  sends nothing (`Core { route_in_use }`). It weighs the route right before
+  the request is handed to the network, once the session stands and the
+  route it goes by is known; a list that can no longer be read, or is no
+  longer the one shown, stops the save the same way (`Storage`,
+  `409 routes_stale`).
   The page reads the list with `Engine::read_server_routes`: the server is
   asked at once, whatever was asked in the session, in a session opened for
   it if none stands; no list (`404`, whatever the phone holds) is told from
