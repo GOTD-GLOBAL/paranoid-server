@@ -21,6 +21,9 @@ engine).
   system trust store and no proxy, and follow no redirects. Implementations:
   `crates/engine/src/net.rs` (client engine, used by the Android and iOS
   apps). Other routes to a realm: [routes](routes.md#on-the-phone).
+  One exception: a compact invitation carries only the first 16 bytes of the pin, so the phone's first
+  `GET /health` accepts a key whose SHA-256 begins with them and takes the whole pin from it; every later
+  connection, the code of the invitation included, requires the whole pin ([invitations](identity.md)).
 - IPv6-only networks. Most servers have only an IPv4 address. Before it
   connects to an IPv4 host, the engine asks the system resolver for the
   address as a name: on a network with only IPv6 and NAT64, iOS and macOS

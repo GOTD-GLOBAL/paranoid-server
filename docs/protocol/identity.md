@@ -565,15 +565,15 @@ signed command `report` had the helper leave. The fields,
 the transcripts and the answers are in the
 [server API](../api/server.md#the-root-helper).
 
-The invitation link is
+The invitation link is, in the long form that the engine creates and in the compact one that it also reads,
 
 ```text
 https://paranoid.global/j#1/<host:port>/<pin>/<code>
+https://paranoid.global/j#<base58 of 0x02, IPv4 address (4), start of the pin (16), code (16)>
 ```
 
-with the server's `host:port` (its realm without `https://`), the 64 hex
-digits of its TLS key pin and the code. The fragment is not sent to the
-site. There is no `paranoid://` form of the link: another application can
+with the server's `host:port` (its realm without `https://`), the 64 hex digits of its TLS key pin and the code. The compact form (ADR-0090) always has 50 characters after `#` and means port 38444; `#6Rtm3hf5sGexx7Vgp6GZr1pwJCyAd9mzu5MAtvz1jsuUNhRLP4` is address `203.0.113.7`, pin start `a0a1f6579948c38632a0f73f07700b52` and code `e35101ecc9933894f1af21cfb2965bcb`. The phone first opens a TLS session that accepts only a key whose SHA-256 begins with that start, asks `GET /health` in it, and takes the whole pin it saw (`whole_invitation`); only the invitation with that pin is compared, kept, asked about and joined with.
+The fragment is not sent to the site. There is no `paranoid://` form of the link: another application can
 claim a custom scheme, and an invitation admits whoever presents it first. The client
 engine parses the link (`parse_invitation`), makes the QR code of a link the
 administrator's phone shows (`invitation_code`), asks the server about it and

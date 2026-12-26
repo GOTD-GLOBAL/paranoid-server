@@ -97,9 +97,15 @@ pub fn base58_encode(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Exactly 32 bytes, canonical Base58 (re-encoding must reproduce the input).
+/// Exactly 32 bytes, canonical Base58.
 pub fn base58_decode32(text: &str) -> crate::Result<[u8; 32]> {
-    if text.is_empty() || text.len() > 44 {
+    base58_decode(text)
+}
+
+/// Exactly `N` bytes, canonical Base58 (re-encoding must reproduce the input).
+pub fn base58_decode<const N: usize>(text: &str) -> crate::Result<[u8; N]> {
+    // A byte takes at most 1.37 characters.
+    if text.is_empty() || text.len() > N * 138 / 100 + 1 {
         return Err("invalid_base58");
     }
     let mut bytes: Vec<u8> = Vec::new();
@@ -121,7 +127,7 @@ pub fn base58_decode32(text: &str) -> crate::Result<[u8; 32]> {
     let zeros = text.bytes().take_while(|c| *c == b'1').count();
     bytes.extend(std::iter::repeat_n(0, zeros));
     bytes.reverse();
-    let out: [u8; 32] = bytes.try_into().map_err(|_| "invalid_base58")?;
+    let out: [u8; N] = bytes.try_into().map_err(|_| "invalid_base58")?;
     if base58_encode(&out) != text {
         return Err("invalid_base58");
     }
