@@ -550,7 +550,7 @@ one, and `finish_album` changes nothing.
 
 - The core encrypts, then the platform stores the new state and the exact
   frame before any network call. A retry sends the same bytes; a frame is
-  never re-encrypted or re-signed.
+  never re-encrypted or re-signed (a message [by device](devices.md#messages-in-the-client-core) that was set aside is).
 - An incoming message is applied atomically: either the whole result (Olm
   state, history, receipt, cursor) is stored, or none of it.
 - A contact has no trust level and there is no in-person key comparison

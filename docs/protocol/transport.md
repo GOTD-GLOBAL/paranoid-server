@@ -127,7 +127,7 @@ They grow with every message the server ever accepted, 1:1 and group, and
 clients accept any sequence up to 2^53 - 1.
 `(sender, id)` is idempotent: an exact retry returns the original sequence, and
 different bytes or recipient are `409` (both in a group only while the record is kept, below). Clients retry with the same
-ID and ciphertext and never re-encrypt for a transport retry.
+ID and ciphertext and never re-encrypt for a transport retry. The one exception is [`POST /v3/devices/message`](devices.md#messages), where other copies under the ID are the same message.
 
 A message waits on the server until its recipient acknowledges it. A
 request with `after` (on `GET /v2/messages` and `GET /v2/events`) says that
@@ -585,7 +585,7 @@ for typing and online, [signals](signals.md#the-engine)):
 
 `GET /health` returns `{status, protocol, realtime, admission, wake, push_keep, attachments, groups, group_calls, avatars, signals, devices, device_messages, repeats, stays}` ([devices](devices.md#on-a-server); `stays` is `stay-v1`, [identity](identity.md#closed-servers-and-invitations)), and `attachment_facts` and `group_attachments` ([attachments](#attachments)), `call_hint` and `turn_early` where they apply, for
 example
-`{"status":"ok","protocol":"paranoid-identity-v3","realtime":"signed-long-poll-v1","admission":"open","wake":"submission-wake-v1","push_keep":"push-keep-v1","attachments":"attachment-v1","attachment_facts":["transient"],"group_attachments":"group-attachment-v1","groups":"group-v1","group_calls":"off","avatars":"avatar-v1","signals":"signals-v1","devices":"devices-v1","device_messages":"device-messages-v1","repeats":"repeats-v1","stays":"stay-v1"}`.
+`{"status":"ok","protocol":"paranoid-identity-v3","realtime":"signed-long-poll-v1","admission":"open","wake":"submission-wake-v1","push_keep":"push-keep-v1","attachments":"attachment-v1","attachment_facts":["transient"],"group_attachments":"group-attachment-v1","groups":"group-v1","group_calls":"off","avatars":"avatar-v1","signals":"signals-v1","devices":"devices-v1","device_messages":"device-messages-v2","repeats":"repeats-v1","stays":"stay-v1"}`.
 `admission` is `closed` on a server that admits only invited people
 ([identity](identity.md#closed-servers-and-invitations)); `wake` says the
 server accepts the `wake` field of a submission; `"push_keep":"push-keep-v1"`, that a relay registration may leave a kind out ([registration](push-wake.md#registration)); `repeats`, that it takes `repeats=1` in a read ([session operations](#session-operations)). A server that wakes through the push relay adds `"call_hint":"call-hint-v1"`: it accepts `hint` in a submission and `wake_key` in a relay registration ([call hints](push-wake.md#call-hints)); one with a TURN relay adds `"turn_early":2`: it gives early credentials to a phone that rings, keeping two of the phone's four of the minute free ([calls](calls.md#turn-credentials)). A trial server adds `trial`, `{"until":<Unix seconds>}`, the time from which it admits nobody new ([identity](identity.md#closed-servers-and-invitations)).

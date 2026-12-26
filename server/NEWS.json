@@ -410,5 +410,24 @@
         "По приглашениям со сроком никто не войдёт; аккаунты с истёкшим сроком не удаляются."
       ]
     }
+  },
+  {
+    "release": 51,
+    "new": {
+      "en": [
+        "Groundwork for several devices: a message sent again is taken once and never twice; the apps do not use it yet."
+      ],
+      "ru": [
+        "Основа для нескольких устройств: повторно отправленное сообщение принимается один раз; в приложениях пока нет."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "Once the apps use several devices, messages for a person with several devices wait for this build."
+      ],
+      "ru": [
+        "Когда приложения научатся работать на нескольких устройствах, сообщения таким людям будут ждать этой сборки."
+      ]
+    }
   }
 ]

@@ -26,7 +26,7 @@ use sqlx::PgConnection;
 use std::sync::Arc;
 
 /// What `GET /health` says of a server that takes such messages.
-pub(crate) const ANNOUNCED: &str = "device-messages-v1";
+pub(crate) const ANNOUNCED: &str = "device-messages-v2";
 /// The main phone and four linked devices of the person written to, and the
 /// sender's four other devices.
 const COPIES: usize = 9;
@@ -143,15 +143,14 @@ fn checked(request: &mut Request) -> Result<Vec<Checked>, Failure> {
     Ok(copies)
 }
 
-/// What a retry has to repeat: whom the message is for, the accounts and
-/// their ciphertexts. Every part has a fixed length.
-fn digest_of(to: Option<&To>, copies: &[Checked]) -> Vec<u8> {
+/// What a repeat under the message's ID has to keep: whether it is for a
+/// contact or for the person's own devices only. The copies may be others
+/// (`device-messages-v2`). Whom it is for is no part of it: the record
+/// outlives the recipient's account, and nothing kept may tell who it was.
+fn digest_of(id: &str, to: Option<&To>) -> Vec<u8> {
     let mut digest = sha2::Sha256::new();
-    digest.update(sha2::Sha256::digest(to.map_or("", |to| &to.account)));
-    for copy in copies {
-        digest.update(copy.account.as_bytes());
-        digest.update(sha2::Sha256::digest(&copy.bytes));
-    }
+    digest.update(sha2::Sha256::digest(id));
+    digest.update([u8::from(to.is_some())]);
     digest.finalize().to_vec()
 }
 
@@ -178,7 +177,7 @@ pub(crate) async fn send(
     }
     let mut request: Request = serde_json::from_slice(&body).map_err(|_| invalid())?;
     let copies = checked(&mut request)?;
-    let digest = digest_of(request.to.as_ref(), &copies);
+    let digest = digest_of(&request.id, request.to.as_ref());
     let mut tx = crate::self_service_http::checked_transaction(&s, &context, &credential).await?;
     match accept(&mut tx, &credential.account, &request, &copies, digest).await? {
         Outcome::Stored(sequence, new) => {
@@ -207,7 +206,10 @@ async fn accept(
     copies: &[Checked],
     digest: Vec<u8>,
 ) -> Result<Outcome, Failure> {
-    // An exact retry gets its sequence, whatever changed since.
+    // A message taken before gets its sequence, whatever changed since, and
+    // also with other copies: a sender whose copies waited while its channels
+    // to the devices moved on encrypts them anew, not knowing whether the
+    // first ones arrived, and learns here that they did.
     let old: Option<(i64, Option<Vec<u8>>)> = sqlx::query_as(
         "SELECT sequence,request FROM ss_messages WHERE sender=$1 AND message_id=$2",
     )
@@ -216,10 +218,12 @@ async fn accept(
     .fetch_optional(&mut *conn)
     .await?;
     if let Some((sequence, stored)) = old {
-        return match stored == Some(digest) {
-            true => Ok(Outcome::Stored(sequence, false)),
-            false => Err(Failure(StatusCode::CONFLICT, "idempotency_conflict")),
-        };
+        // A plain message has the ID, or one for somebody else: that is
+        // another message, which the sender must not take for delivered.
+        if stored.as_ref() != Some(&digest) {
+            return Err(Failure(StatusCode::CONFLICT, "idempotency_conflict"));
+        }
+        return Ok(Outcome::Stored(sequence, false));
     }
     let own = devices::person(conn, sender)
         .await?

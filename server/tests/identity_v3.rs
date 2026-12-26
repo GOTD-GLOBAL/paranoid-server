@@ -13579,7 +13579,7 @@ async fn one_message_reaches_every_device_under_one_sequence() {
         .json()
         .await
         .unwrap();
-    assert_eq!(health["device_messages"], "device-messages-v1");
+    assert_eq!(health["device_messages"], "device-messages-v2");
     let anna = member(&s, "anna_fan").await;
     let boris = member(&s, "boris_fan").await;
     let (tablet, laptop) = (linked(), linked());
@@ -13672,15 +13672,27 @@ async fn one_message_reaches_every_device_under_one_sequence() {
     let newer = device_list(&anna, 2, &[&tablet], vec![]);
     assert_eq!(hand_in(&s, &anna, &newer).await.0, 200);
     let again = send_copies(&s, &tablet.device, &session, &body).await;
-    assert_eq!(again, (200, sent));
+    assert_eq!(again, (200, sent.clone()));
     let mut other = body.clone();
     other["copies"][0]["ciphertext"] = json!("AQID");
     let mut nobody = body.clone();
     nobody["to"] = Value::Null;
-    let nobody = send_copies(&s, &tablet.device, &session, &nobody).await;
-    assert_eq!(error(&nobody), (409, "idempotency_conflict"));
-    let other = send_copies(&s, &tablet.device, &session, &other).await;
-    assert_eq!(error(&other), (409, "idempotency_conflict"));
+    // Other copies under the ID of a message taken before are that message
+    // encrypted anew: its sequence, and nothing stored or sent again. For
+    // the person's own devices only it is another message.
+    let before = (stored(&s).await, waiting_for(&s, &boris_main).await.len());
+    let anew = send_copies(&s, &tablet.device, &session, &other).await;
+    assert_eq!(anew, (200, sent.clone()));
+    let (status, v) = send_copies(&s, &tablet.device, &session, &nobody).await;
+    assert_eq!((status, v), (409, json!({"error":"idempotency_conflict"})));
+    // The server keeps no mark of whom the message was for: named for
+    // another account, the ID is still the message it took.
+    let mut elsewhere = body.clone();
+    elsewhere["to"]["account"] = json!(anna_main);
+    let named = send_copies(&s, &tablet.device, &session, &elsewhere).await;
+    assert_eq!(named, (200, sent.clone()));
+    let after = (stored(&s).await, waiting_for(&s, &boris_main).await.len());
+    assert_eq!(after, before);
     // Also after the person written to is gone.
     let delete = paranoid_server::account_deletion::delete_by_name;
     assert!(delete(&s.db, "boris_fan").await.unwrap());

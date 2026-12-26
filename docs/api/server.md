@@ -36,7 +36,7 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 | `POST /v3/devices/list`, `POST /v3/devices/stop` | session of the main phone | Hand in the signed list of the nickname's devices, end one of them ([devices](../protocol/devices.md#on-a-server)) |
 | `POST /v3/devices/own` | session | The member's own devices, for each of them |
 | `POST /v3/devices/capable` | session | The caller's app reads device lists |
-| `POST /v3/devices/message` | session | A 1:1 message with a copy for each device ([devices](../protocol/devices.md#messages)) |
+| `POST /v3/devices/message` | session | A 1:1 message with a copy for each device; `{id, sequence}`, also for a repeat under the ID with other copies, `409 idempotency_conflict` where one is for a contact and the other for the own devices only ([devices](../protocol/devices.md#messages)) |
 | `POST /v3/devices/challenge` | none | Challenge for a device that enrols with its link key |
 | `POST /v3/devices/enrol` | link key + device | Enroll a linked device |
 | `POST /v3/devices/leave` | link key | A linked device removes itself |
