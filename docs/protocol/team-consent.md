@@ -75,6 +75,17 @@ phone's account.
 - `team_consent_taken_v1 {account, ids}` drops the kept taps and question
   whose IDs it names, so newer ones stay.
 
+A `team_consent` reaches the contact in the order in which the person wrote
+and tapped, also where the messages go to several devices
+([devices](devices.md#sending)): written while a message waits for the
+contact's devices, it waits its turn behind that message, and a message
+written after a tap goes after the tap. So the `after` of a tap names the
+messages the person had written by then, and no later one, with one
+exception: a file queued after a tap that still waits its turn goes before
+it where more than 32 envelopes would wait for the tap, or the tap would
+stand more than 32 positions past the oldest of them, since the contact's
+phone keeps 40 keys of messages it has not had.
+
 At most one question per conversation waits: while `asking` is set,
 `team_consent_ask_v1` queues nothing, until the contact's answer comes,
 the server refuses the question (`refused_v2`) or ten minutes of the
