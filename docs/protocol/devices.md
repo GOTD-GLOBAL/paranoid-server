@@ -13,9 +13,10 @@ The server's part exists and is announced in `GET /health` by
 `"devices":"devices-v1"` and, for [messages](#messages) to several devices,
 `"device_messages":"device-messages-v2"`. The client core checks and keeps
 lists ([below](#in-the-client-core)) and encrypts and reads
-[messages for several devices](#messages-in-the-client-core), but no app asks
-it to: none signs a list, links a device, reads the devices of another member
-or sends `capable`, so in practice a nickname has one device on a server
+[messages for several devices](#messages-in-the-client-core), and the client
+engine asks the server for lists and sends and receives such messages
+([below](#in-the-engine)). No app signs a list, links a device or sends
+`capable`, so in practice a nickname has one device on a server
 ([identity](identity.md#membership-on-a-server)).
 
 `LP(...)` is the length-prefixed transcript of [transport](transport.md).
@@ -480,7 +481,7 @@ phone, which tells the contact. This ends with a list or a message with
 
 A message for several devices waits in the state as it was written, in the
 order of its conversation, and is encrypted when its turn comes. The view
-lists what waits as `copies: [{id, account, apart, sealed}]`. A message whose
+lists what waits as `copies: [{id, account, apart, sealed, kind}]`, and as `behind` the outbox envelopes of the person's messages written after one of them: a file goes after the text before it (`earlier_first` when its `send` is signed), also once that text took the plain form, and unless more than 32 would wait, or that message, encrypted now, would stand more than 32 positions past the oldest of them (they go first then): the contact's phone keeps 40 keys of messages it has not had. A message whose
 copy would not fit a frame is refused when it is written
 (`introduction_limit`), and a deletion of more than ten messages goes in
 several. What may grow the state is measured with the largest message that
@@ -493,9 +494,10 @@ taken (`local_state_full`).
 | `copies_prepare_v1 {id}` | encrypts the first message of its conversation for the devices known now (`earlier_first` for a later one, or while a text, an attachment or a change queued before it, or the message itself of a copy apart, waits in the outbox); what the contact did waits also for a text, an edit or a deletion that is still to get its copy apart; one already encrypted stays byte for byte, so that a retry is exact, unless it was set aside (`copies_held_v1`); what waits in the outbox for the contact (an attachment, say) was encrypted for the contact's main phone before, and the phone keeps the keys of at most 40 messages it missed, so the answer is `earlier_first` too, and nothing changes, when the message would stand more than 32 positions past the oldest envelope that waits: that goes first; where the person has other devices only one message is encrypted at a time, whatever its conversation (`earlier_first` while another one is): the channels to the own devices are shared by all conversations, and what is encrypted first has to go first; of a deletion of more than ten messages the rest goes after it; a copy for own devices only is dropped when there are none; while the list allows a device that has not registered as far as the phone knows, the answer is `own_devices_wanted` first, and the caller asks for the own devices and comes again with `lists_asked: true` |
 | `copies_sent_v1 {id, sequence}` | the server took it |
 | `copies_held_v1 {id}` | the server took nothing of the message, which does not go now (the answer said so, as when the recipient has no room), and another is to go first: its copies are dropped, as by `copies_changed_v1`, since those for the person's own devices would come on their channels after what is encrypted next, and a device keeps few keys of what it missed. It is encrypted anew at its next `copies_prepare_v1`. A request whose answer did not come is not set aside but sent again as it is: the server may have taken it. What is encrypted for a contact who was blocked since cannot be sent again, so the core sets it aside itself when another message is prepared; the answer to its first request is still taken (`copies_sent_v1`), and if the server has it, it answers the new copies, once the contact is no longer blocked, with the sequence it gave (`device-messages-v2`). Each time copies are given up, here or by `copies_changed_v1`, leaves a position of the channels unused, and a device opens nothing more than 2000 positions after what it has: after 1000 times in a row without a message sent, in all conversations or for one contact (a copy apart counts for the first only), the answer is `held_limit`, the message stays encrypted and is tried again until the server takes one (`copies_changed_v1` is counted but never refused: the copies it drops are for devices that are no longer the ones). It is not refused for want of room |
+| `copies_parked_v1 {id}` | the message is encrypted for a contact whose conversation does not go now for a reason the caller knows (its route is held), and no answer says that the server took nothing: it is set aside as the core does for a blocked contact, within the same limit (`held_limit`), and the answer to its first request is still taken |
 | `accepted_v2 {id, sequence}` | the server took the plain message: `sequence` orders it on every device; a copy apart that was not queued with it is queued now, in that order |
-| `copies_changed_v1 {id}` | the answer was `devices_changed` and its lists were taken: the message is encrypted anew at its next turn |
-| `copies_plain_v1 {id}` | the answer was `recipient_unsupported`: the message takes the plain form, and what waits behind it does so at its own `copies_prepare_v1`, so that the order stays; on a linked device each is refused |
+| `copies_changed_v1 {id}` | the answer was `devices_changed` and its lists were taken: the message is encrypted anew at its next turn, unless the lists held name the very devices it was encrypted for (`devices_same`) |
+| `copies_plain_v1 {id}` | the answer was `recipient_unsupported`: the message takes the plain form, and what waits behind it does so at its own `copies_prepare_v1`, so that the order stays; on a linked device each is refused. |
 | `refused_v2 {id}` | it was refused for good: a text stays as not sent, a change or a reaction is undone, a change with the later ones of the same message, which are not sent in either form; the copy apart of a refused plain message goes with it |
 | `copies_retry_v1 {}` | at each start of the app: contacts with an older app may have a newer one |
 | `devices_declared_v1 {}` | the mark that this phone tells its server that it reads lists; a build from before it refuses the state |
@@ -535,7 +537,7 @@ the one with that device; its card has to be the one its proof had
 
 When the sender is not known, or names a newer list than the one held, nothing
 changes, the cursor included: `acceptance` is `waiting` and `wanted` is
-`{own, device}`. The caller asks the server for the own devices (`own: true`)
+`{own, device, known}`, `known` for a sender this phone has a channel with. The caller asks the server for the own devices (`own: true`)
 or for the entry of `device`, hands the answer to the core and receives the
 same message again with `lists_asked: true`. A sender still unknown is then
 refused (`unknown_device`). A list still missing is one the server holds
@@ -569,3 +571,30 @@ calls. A device names in its `read` the message it read that the server had
 last. What has no known `sequence` goes by its place in the
 history. Pins are ordered by their `stamp`, then by the
 account of the device that made them ([pins](pins.md)).
+
+## In the engine
+
+`crates/engine/src/devices.rs` is the core's caller. It asks `own` or, by the
+account, for the entry with the devices of whoever it needs, and passes the
+answer on with the record's generation, which it reads from the finalized
+registry; for the nickname this phone holds it takes what it last read there.
+
+- **Receiving.** For a message that is `waiting` it asks and receives again. A
+  message of a device the core knows is taken without the newer list too. One
+  of an unknown device stays on the server with all behind it
+  (`Received::held`) and is tried again after 1 to 16 seconds, the server
+  staying online (no longer than the sender's time lasts): while the registry does not answer (the server is then not
+  asked again), and for up to 10 seconds while no answer confirms the sender,
+  whose main phone may not have signed up to where a stopped device counts
+  yet. The notification reader asks nobody
+  and tells nothing of a page with such a message.
+- **Sending.** Each flush sends the outbox and what waits for several devices
+  in turn until neither has anything left to go; what is for several devices waits for a server with `device-messages-v2`. A message of which the server answered that it took nothing, and that does not go now, is set aside (`copies_held_v1`) so that those of other conversations go, and is encrypted anew at its next turn; after `held_limit` it stays as it is and is tried again. A request without an answer is sent again as it is; where the conversation does not go meanwhile (its route is held), the message is set aside with `copies_parked_v1`, as the core does for a blocked contact, and the answer to its first request is still taken. After `devices_changed` it
+  asks for both people's devices and sends once more if they are others. What still waits for a
+  list is tried again together after 1 second to 5 minutes, twice as long each
+  time, and at once when a list comes with a message received.
+- **Handing in a list** (`Device::hand_in_devices`): nothing is sent or taken
+  until the core has taken the server's answer, however many tries that takes
+  (on a server without `devices-v1`: `devices_unsupported`); before this phone's card and its signature are on the server it is refused (`card_unpublished`, `device_unattested`). A main phone that knows its devices asks at each start; questions for the own devices go one at a time.
+- **A linked device** asks nothing about groups and their calls.
+- **`capable`** is sent only by a build with `READS_DEVICE_LISTS`, which is off.
