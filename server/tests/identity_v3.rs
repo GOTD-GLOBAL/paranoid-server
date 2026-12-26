@@ -7277,6 +7277,131 @@ async fn the_record_of_a_group_message_goes_30_days_after_its_ciphertext() {
     assert_eq!(indexes, 2);
 }
 
+/// Issue #1256: a server at the bound of 1:1 records goes on once those of
+/// messages delivered 30 days ago may go (ADR-0077, points 1, 3 and 4).
+#[tokio::test]
+async fn the_record_of_a_1_1_message_goes_30_days_after_its_delivery() {
+    let s = server().await;
+    let anna = member(&s, "anna_sends").await;
+    // Boris' app passes a repeat over, Clara's says nothing of it, Dan's
+    // phone will serve no more.
+    let boris = member(&s, "boris_passes").await;
+    let clara = member(&s, "clara_older").await;
+    let dan = member(&s, "dan_leaves").await;
+    let account = |m: &Member| m.device.credential.account.clone();
+    let send = |to: &Member, id: String| {
+        let body = json!({"id": id, "recipient": account(to), "ciphertext": "AQID"});
+        let (s, anna) = (&s, &anna);
+        async move { session_json(s, &anna.device, &anna.session, "/v2/messages", &body).await }
+    };
+    let mut sent = Vec::new();
+    for to in [&boris, &clara, &dan] {
+        let id = op();
+        let (status, v) = send(to, id.clone()).await;
+        assert_eq!(status, 200, "{v}");
+        sent.push((id, v["sequence"].as_i64().unwrap()));
+    }
+    let last = sent[2].1;
+    for (m, says) in [(&boris, "&repeats=1"), (&clara, ""), (&dan, "")] {
+        let path = format!("/v2/messages?after={last}{says}");
+        assert_eq!(session_read(&s, &m.device, &m.session, &path).await.0, 200);
+    }
+    let (status, v) = send(&boris, op()).await;
+    assert_eq!(status, 200, "{v}");
+    let waiting = v["sequence"].as_i64().unwrap();
+    // The sweep must not depend on statistics.
+    sqlx::query("ALTER TABLE ss_messages SET (autovacuum_enabled=off)")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    // More delivered messages than one portion of the sweep, the record of a
+    // submission for several devices, and a sender and a server at the bound.
+    let more = "INSERT INTO ss_messages(sequence,sender,recipient,message_id,first_account,second_account,digest,size,delivered,request) SELECT $4+n,$1,$2,gen_random_uuid()::text,least($1,$2),greatest($1,$2),'x',1,1,$5 FROM generate_series(1,$3) n";
+    for (rows, from, request) in [
+        (10_001i64, 1_000_000i64, None),
+        (1, 2_000_000, Some("several")),
+    ] {
+        sqlx::query(more)
+            .bind(account(&anna))
+            .bind(account(&boris))
+            .bind(rows)
+            .bind(from)
+            .bind(request.map(str::as_bytes))
+            .execute(&s.db)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE ss_meta SET sequence=3000000")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE ss_message_totals SET records=CASE sender WHEN 'server' THEN 5000000 ELSE 200000 END")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (status, v) = send(&boris, op()).await;
+    assert_eq!((status, v["error"].as_str()), (507, Some("quota_exceeded")));
+
+    let sweep = || paranoid_server::sweep_message_records(&s.db);
+    let age = |seconds: i64| {
+        sqlx::query("UPDATE ss_messages SET delivered=extract(epoch FROM now())::bigint-$1 WHERE delivered IS NOT NULL")
+            .bind(seconds)
+            .execute(&s.db)
+    };
+    let records = || async {
+        sqlx::query_as::<_, (i64, i64, i64)>("SELECT (SELECT records FROM ss_message_totals WHERE sender='server'),(SELECT records FROM ss_message_totals WHERE sender=$1),(SELECT rows FROM ss_message_totals WHERE sender=$1)")
+            .bind(account(&anna))
+            .fetch_one(&s.db)
+            .await
+            .unwrap()
+    };
+    age(30 * 86400 - 600).await.unwrap();
+    assert_eq!(sweep().await.unwrap(), 0);
+    assert_eq!(records().await, (5_000_000, 200_000, 1));
+
+    // Past them only the records of Boris' plain messages go, and the
+    // counts with them; what waits for him stays. What his app said also
+    // counts while his account is set aside.
+    let mode = |of: String, mode: &'static str| {
+        sqlx::query("UPDATE ss_accounts SET mode=$2 WHERE account=$1")
+            .bind(of)
+            .bind(mode)
+            .execute(&s.db)
+    };
+    age(30 * 86400 + 60).await.unwrap();
+    mode(account(&boris), "pending").await.unwrap();
+    assert_eq!(sweep().await.unwrap(), 10_002);
+    mode(account(&boris), "active").await.unwrap();
+    assert_eq!(records().await, (5_000_000 - 10_002, 200_000 - 10_002, 1));
+    let left: Vec<i64> = sqlx::query_scalar("SELECT sequence FROM ss_messages ORDER BY sequence")
+        .fetch_all(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(left, [sent[1].1, sent[2].1, waiting, 2_000_001]);
+    // A repeat is stored once more where the record went, and gets its first
+    // sequence where it stayed.
+    let (status, v) = send(&boris, sent[0].0.clone()).await;
+    assert_eq!(
+        (status, v["sequence"].as_i64()),
+        (200, Some(3_000_001)),
+        "{v}"
+    );
+    let (status, v) = send(&clara, sent[1].0.clone()).await;
+    assert_eq!(
+        (status, v["sequence"].as_i64()),
+        (200, Some(sent[1].1)),
+        "{v}"
+    );
+
+    // An account that is set aside may serve again, with the same app: its
+    // records stay. Nobody reads for a revoked one: they go too.
+    for (to, gone) in [("pending", 0), ("active", 0), ("revoked", 1)] {
+        mode(account(&dan), to).await.unwrap();
+        assert_eq!(sweep().await.unwrap(), gone, "{to}");
+    }
+    assert_eq!(sweep().await.unwrap(), 0);
+}
+
 #[tokio::test]
 async fn a_group_follows_a_members_new_phone_and_a_deleted_account() {
     let s = server().await;

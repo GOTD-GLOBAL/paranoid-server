@@ -497,9 +497,9 @@ async fn acknowledged_messages_free_their_place_and_keep_answering_retries() {
     assert!(before.contains(&(a.credential.account.clone(), 4001, 4001, 10001)));
     assert!(before.contains(&("server".to_owned(), 4001, 4001, 10001)));
     task.abort();
-    // Everything is delivered, and long ago. No record goes, whatever its
-    // age and whatever was sent after it: nothing shows that the sender has
-    // its answer, and a retry must get the same sequence, never a second one.
+    // Everything is delivered, and long ago. The recipient's app never said
+    // that it passes a repeat over (ADR-0077), so no record goes, whatever
+    // its age: a retry must get the same sequence, never a second one.
     let (url, task) = serve(&db).await;
     assert_eq!(totals(db.clone()).await, before);
     let rest: Value = signed(

@@ -58,6 +58,13 @@ pub async fn sweep_signal_notes(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error>
 pub async fn sweep_group_records(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
     groups::sweep_records(pool).await
 }
+/// The hourly sweeps of the 1:1 message store, in their order; the answer is
+/// the acceptance records deleted. Public for the tests only.
+#[doc(hidden)]
+pub async fn sweep_message_records(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
+    message_store::sweep(pool).await?;
+    message_store::sweep_records(pool).await
+}
 /// The hourly sweep of the readings of a group's attachment objects and,
 /// after it, of the objects; the answer is the readings ended. Public for
 /// the tests only.

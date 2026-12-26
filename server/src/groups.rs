@@ -1572,7 +1572,7 @@ pub(crate) fn failure(error: &sqlx::Error) -> String {
 }
 
 /// A transaction that holds the `ss_meta` lock.
-async fn locked(
+pub(crate) async fn locked(
     pool: &sqlx::PgPool,
 ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
     let mut tx = pool.begin().await?;

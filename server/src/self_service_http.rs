@@ -452,6 +452,14 @@ pub(crate) async fn service(
             let _ = crate::attachments::sweep_readers(&expiring).await;
             let _ = crate::attachments::sweep(&expiring).await;
             let _ = crate::message_store::sweep(&expiring).await;
+            // Without it sending ends at the bound of records, so a failure
+            // must not go unseen.
+            if let Err(error) = crate::message_store::sweep_records(&expiring).await {
+                eprintln!(
+                    "message records are not swept, next try in an hour: {}",
+                    crate::groups::failure(&error)
+                );
+            }
             if grouped {
                 let _ = crate::groups::sweep(&expiring).await;
                 // Its indexes and the times of older records are made here

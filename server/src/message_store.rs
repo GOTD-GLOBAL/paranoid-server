@@ -8,16 +8,20 @@
 //! an exact retry of the sender is answered with its sequence whenever it
 //! comes.
 //!
-//! Records are not deleted. Nothing the server sees proves that a sender has
-//! the answer to a submission, and a retry stored as a new message would give
-//! the message a second sequence: a recipient's app that does not pass such a
-//! repeat over (#1256) receives nothing after it. A record goes only with the account of its sender or
-//! recipient. Records have a bound of their own instead (`SENDER_RECORDS`,
+//! A record goes 30 days after its ciphertext (`sweep_records`, ADR-0077)
+//! when its recipient's app passes over a message that comes again, or the
+//! recipient serves no more. Nothing the server sees proves that a sender has
+//! the answer to a submission, and a retry after that time is stored as a new
+//! message under a second sequence: an app that does not pass such a repeat
+//! over (#1256) receives nothing after it, so the records of what was sent to
+//! it stay until the account of the sender or recipient is deleted. So does
+//! the record of a submission for several devices, which says nothing of the
+//! other recipients. Records have a bound of their own (`SENDER_RECORDS`,
 //! `SERVER_RECORDS`), as the acceptance records of group messages have.
 //!
 //! `ss_repeat_clients` holds the accounts whose app said in a read
 //! (`repeats=1`, ADR-0077 point 3) that it passes such a repeat over. The row
-//! goes with the account, and when the account serves no more; no read takes
+//! goes with the account, and when the account is revoked; no read takes
 //! it back, so reads that overlap, or one that only looks for a notification,
 //! change nothing.
 //!
@@ -53,13 +57,19 @@ pub(crate) const SERVER_BYTES: i64 = 256 << 20;
 /// group messages.
 pub(crate) const SENDER_RECORDS: i64 = 200_000;
 pub(crate) const SERVER_RECORDS: i64 = 5_000_000;
+/// How long a record without ciphertext is kept at the least (ADR-0077).
+const RECORD_SECONDS: i64 = 30 * 24 * 3600;
+/// How many records are deleted under one hold of the `ss_meta` lock.
+const RECORD_PORTION: i64 = 10_000;
 
 /// Additive and idempotent, run at every start. A database of an older build
 /// gains the digest, size and delivery time of each message, a nullable
 /// ciphertext, the totals table, and keys that let copies share a sequence.
-/// The last statement drops the delivered copies that an older build, which
-/// does not know them, kept.
-const SCHEMA: &str = "ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS digest BYTEA, ADD COLUMN IF NOT EXISTS size INTEGER, ADD COLUMN IF NOT EXISTS delivered BIGINT, ALTER COLUMN ciphertext DROP NOT NULL; UPDATE ss_messages SET digest=sha256(ciphertext),size=octet_length(ciphertext) WHERE digest IS NULL AND ciphertext IS NOT NULL; CREATE INDEX IF NOT EXISTS ss_messages_waiting ON ss_messages(recipient,sequence) WHERE ciphertext IS NOT NULL; CREATE TABLE IF NOT EXISTS ss_message_totals(sender TEXT PRIMARY KEY,rows BIGINT NOT NULL CHECK(rows>=0),bytes BIGINT NOT NULL CHECK(bytes>=0),records BIGINT NOT NULL CHECK(records>=0)); ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS request BYTEA, ADD COLUMN IF NOT EXISTS record BOOLEAN NOT NULL DEFAULT true; DO $$BEGIN IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='ss_messages'::regclass AND contype='p' AND array_length(conkey,1)=1) THEN ALTER TABLE ss_messages DROP CONSTRAINT ss_messages_pkey, DROP CONSTRAINT ss_messages_sender_message_id_key, ADD PRIMARY KEY(sequence,recipient), ADD UNIQUE(sender,message_id,recipient); END IF; END$$; DELETE FROM ss_messages WHERE NOT record AND ciphertext IS NULL; CREATE TABLE IF NOT EXISTS ss_repeat_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account))";
+/// Delivered copies that an older build, which does not know them, kept are
+/// dropped. The index of `sweep_records` is made here once, in seconds also
+/// at the bound of records: made beside the server, its build and the
+/// `ALTER TABLE` of a start that meets it would wait for each other.
+const SCHEMA: &str = "ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS digest BYTEA, ADD COLUMN IF NOT EXISTS size INTEGER, ADD COLUMN IF NOT EXISTS delivered BIGINT, ALTER COLUMN ciphertext DROP NOT NULL; UPDATE ss_messages SET digest=sha256(ciphertext),size=octet_length(ciphertext) WHERE digest IS NULL AND ciphertext IS NOT NULL; CREATE INDEX IF NOT EXISTS ss_messages_waiting ON ss_messages(recipient,sequence) WHERE ciphertext IS NOT NULL; CREATE TABLE IF NOT EXISTS ss_message_totals(sender TEXT PRIMARY KEY,rows BIGINT NOT NULL CHECK(rows>=0),bytes BIGINT NOT NULL CHECK(bytes>=0),records BIGINT NOT NULL CHECK(records>=0)); ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS request BYTEA, ADD COLUMN IF NOT EXISTS record BOOLEAN NOT NULL DEFAULT true; DO $$BEGIN IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='ss_messages'::regclass AND contype='p' AND array_length(conkey,1)=1) THEN ALTER TABLE ss_messages DROP CONSTRAINT ss_messages_pkey, DROP CONSTRAINT ss_messages_sender_message_id_key, ADD PRIMARY KEY(sequence,recipient), ADD UNIQUE(sender,message_id,recipient); END IF; END$$; DELETE FROM ss_messages WHERE NOT record AND ciphertext IS NULL; CREATE TABLE IF NOT EXISTS ss_repeat_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account)); CREATE INDEX IF NOT EXISTS ss_messages_delivered ON ss_messages(recipient,delivered,sequence) WHERE ciphertext IS NULL AND request IS NULL";
 
 /// Messages and bytes that wait, and records kept.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,13 +124,58 @@ pub(crate) async fn forget_clients(
     Ok(())
 }
 
-/// At start and hourly: what an account that serves no more (a replaced
-/// phone, a banned member) said about its app is deleted.
+/// At start and hourly: what a revoked account (a replaced phone, a banned
+/// member) said about its app is deleted. One that is set aside (`pending`)
+/// may serve again and keeps it.
 pub(crate) async fn sweep(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM ss_repeat_clients c WHERE NOT EXISTS(SELECT 1 FROM ss_accounts s WHERE s.account=c.account AND s.mode='active')")
+    sqlx::query("DELETE FROM ss_repeat_clients c WHERE NOT EXISTS(SELECT 1 FROM ss_accounts s WHERE s.account=c.account AND s.mode<>'revoked')")
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// Every hour: the records of 1:1 messages delivered at least
+/// `RECORD_SECONDS` ago to an account that a message under a second sequence
+/// does no harm, because its app passes that over or nobody reads it
+/// (ADR-0077, points 1, 3 and 4). A record always has its time: ciphertext
+/// and `delivered` change in one statement in every build that frees one.
+///
+/// They are looked up account by account in `ss_messages_delivered`, so that
+/// records that stay are never walked over, and without the `ss_meta` lock:
+/// what may go once may go for good, since a revoked account never serves
+/// again. One that is only set aside (`pending`) does, so its records stay
+/// unless its app passes repeats over. They are
+/// deleted in portions under the lock together with their count, by the whole
+/// primary key: PostgreSQL knows a sequence alone for no unique one, and
+/// without statistics would scan the table for it.
+pub(crate) async fn sweep_records(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let (mut swept, mut from) = (0, String::new());
+    loop {
+        let found: Vec<(i64, String)> = sqlx::query_as("SELECT m.sequence,a.account FROM (SELECT account FROM ss_repeat_clients WHERE account>=$3 UNION SELECT account FROM ss_accounts WHERE mode='revoked' AND account>=$3 ORDER BY account) a CROSS JOIN LATERAL (SELECT sequence FROM ss_messages WHERE recipient=a.account AND ciphertext IS NULL AND request IS NULL AND delivered<=extract(epoch FROM now())::bigint-$1 ORDER BY recipient,delivered,sequence LIMIT $2) m ORDER BY a.account LIMIT $2")
+            .bind(RECORD_SECONDS)
+            .bind(RECORD_PORTION)
+            .bind(&from)
+            .fetch_all(pool)
+            .await?;
+        let last = (found.len() as i64) < RECORD_PORTION;
+        if let Some((_, account)) = found.last() {
+            // It may have more of them than the portion held.
+            from.clone_from(account);
+            let (sequences, recipients): (Vec<i64>, Vec<String>) = found.into_iter().unzip();
+            let mut tx = crate::groups::locked(pool).await?;
+            let gone: i64 = sqlx::query_scalar("WITH gone AS (DELETE FROM ss_messages m USING unnest($1::bigint[],$2::text[]) f(sequence,recipient) WHERE m.sequence=f.sequence AND m.recipient=f.recipient RETURNING m.sender), per AS (SELECT sender,count(*) AS n FROM gone GROUP BY sender UNION ALL SELECT $3,count(*) FROM gone), changed AS (UPDATE ss_message_totals t SET records=greatest(t.records-per.n,0) FROM per WHERE t.sender=per.sender) SELECT count(*) FROM gone")
+                .bind(sequences)
+                .bind(recipients)
+                .bind(SERVER)
+                .fetch_one(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            swept += gone as u64;
+        }
+        if last {
+            return Ok(swept);
+        }
+    }
 }
 
 /// Whether the table holds copies. An operator's command may run on a
@@ -268,7 +323,7 @@ const FREE_WITHOUT_COPIES: &str = "WITH freed AS (UPDATE ss_messages SET ciphert
 
 /// The recipient's phone has stored everything up to `after`: the ciphertext
 /// of what waited for it up to there is deleted and stops counting. The
-/// records stay; a copy that is not the record goes whole.
+/// records stay for now; a copy that is not the record goes whole.
 pub(crate) async fn acknowledge(
     conn: &mut PgConnection,
     recipient: &str,

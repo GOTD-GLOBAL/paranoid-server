@@ -429,5 +429,24 @@
         "Когда приложения научатся работать на нескольких устройствах, сообщения таким людям будут ждать этой сборки."
       ]
     }
+  },
+  {
+    "release": 52,
+    "new": {
+      "en": [
+        "Records of 1:1 messages go 30 days after delivery, once the recipient's app is new enough: sending does not stop."
+      ],
+      "ru": [
+        "Записи о личных сообщениях удаляются через 30 дней после доставки, если приложение получателя обновлено."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "Records of 1:1 messages are never deleted: at 200000 a member can send nothing more."
+      ],
+      "ru": [
+        "Записи о личных сообщениях не удаляются: после 200000 участник больше ничего не отправит."
+      ]
+    }
   }
 ]

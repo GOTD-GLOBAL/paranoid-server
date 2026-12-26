@@ -126,7 +126,7 @@ Sequences are global and commit-ordered, so a cursor never skips a message.
 They grow with every message the server ever accepted, 1:1 and group, and
 clients accept any sequence up to 2^53 - 1.
 `(sender, id)` is idempotent: an exact retry returns the original sequence, and
-different bytes or recipient are `409` (both in a group only while the record is kept, below). Clients retry with the same
+different bytes or recipient are `409` (both only while the record is kept, below). Clients retry with the same
 ID and ciphertext and never re-encrypt for a transport retry. The one exception is [`POST /v3/devices/message`](devices.md#messages), where other copies under the ID are the same message.
 
 A message waits on the server until its recipient acknowledges it. A
@@ -135,12 +135,16 @@ the phone has stored everything up to that sequence: the server deletes the
 ciphertext of the caller's messages up to there, and they are never served
 again. The record of each 1:1 message stays, with the SHA-256 digest and size
 of its ciphertext, so an exact retry still gets its sequence and a
-different one still gets `409`, whenever it comes. Records are not
-deleted: nothing the server sees proves that a sender has the answer to a
-submission, and a message must never get a second sequence (older apps stop
-receiving at the second copy; the core now [passes it over](messaging.md)). A record goes
-only with the account of its sender or recipient; records have a limit of
-their own. A read with `repeats=1` says that the caller's app passes such a repeat over (ADR-0077, point 3); any other value is `400`. The server keeps that for the account: it goes with the account, or at the next cleanup (at start and hourly) once the account is no longer active (a replaced phone, a banned member), and no read takes it back. No record is deleted for it yet. A message that is never acknowledged waits until
+different one still gets `409`. An hourly cleanup deletes a record 30 days
+after the delivery (ADR-0077)
+if the recipient's app said that it passes a repeat over, or the recipient's
+account is revoked (a replaced phone, a removed member). A retry that comes later is a new message with a
+new sequence, which that app [passes over](messaging.md), or is refused because
+the recipient is gone. An older app stops receiving at such a second copy, so
+the records of what was sent to it stay until the account of the sender or
+recipient is deleted, and so does the record of a
+[message for several devices](devices.md#messages). Records have a limit of
+their own. A read with `repeats=1` says that the caller's app passes such a repeat over (ADR-0077, point 3); any other value is `400`. The server keeps that for the account: it goes with the account, or at the next cleanup (at start and hourly) once the account is revoked (a replaced phone, a banned member), and no read takes it back. A message that is never acknowledged waits until
 the account of its sender or its recipient is deleted. A phone that returns with an older
 cursor than it once sent is not served the acknowledged messages again.
 
