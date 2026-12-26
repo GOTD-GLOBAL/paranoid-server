@@ -82,7 +82,7 @@ Found a bug, or something is missing - write there too. Please do not report vul
 
 ## Status
 
-ParanoID is a late alpha. It has had no independent security audit, so do
+ParanoID has had no independent security audit yet, so do
 not use it for truly sensitive communication.
 
 Development happens in the main (private) repository: changes of the
