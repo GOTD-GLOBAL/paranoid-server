@@ -528,7 +528,7 @@ revoked. At most 100 invitations are open at a time. An invitation may name a st
 | Request | Auth | Body | Answer |
 | --- | --- | --- | --- |
 | `POST /v3/invitation/inspect` | none | `{code}` | `{expires, administrator, stay}` for an open invitation, `stay` being the days of its stay or null, `administrator` being the administrator's nickname or null (the server's own statement: a client shows it as such, not as a verified inviter); otherwise `403 not_admitted` |
-| `POST /v3/admin/invitation/create` | session | `{}`, or `{people, days, stay}` with any of them: how many people it admits, for how many days, and for how many days a person it admits stays | `{invitation, code, created, expires, people, stay}`, `stay` null when not named; the only time the code is returned |
+| `POST /v3/admin/invitation/create` | session | `{}`, or `{people, days, stay}` with any of them: how many people it admits, for how many days, and for how many days a person it admits stays | `{invitation, code, created, expires, people, stay}`, `stay` null when not named; the only time the server returns the code |
 | `POST /v3/admin/invitation/list` | session | `{}` | `{invitations: [{invitation, created, expires, state, used, name, people, joined, stay}]}`, newest first: every invitation that can still be used and the newest 100 others; `people` is how many it admits and `joined` how many it has admitted; `name` and `used` are the nickname that used an invitation for one person and when, null for an invitation for many |
 | `POST /v3/admin/invitation/revoke` | session | `{invitation}` | `{invitation, state: "revoked"}`; the people it admitted stay; `409 invitation_closed` unless it could still be used (an expired one stays expired) |
 | `POST /v3/admin/member/list` | session | `{after}`: null, or the previous page's `next` | `{members: [{name, administrator, leaves}], next}`: the active members by nickname, 100 a page, `leaves` being the end of a membership that has one, else null; `next` is null on the last page |
@@ -573,7 +573,7 @@ https://paranoid.global/j#<base58 of 0x02, IPv4 address (4), start of the pin (1
 ```
 
 with the server's `host:port` (its realm without `https://`), the 64 hex digits of its TLS key pin and the code. The compact form (ADR-0090) always has 50 characters after `#` and means port 38444; `#6Rtm3hf5sGexx7Vgp6GZr1pwJCyAd9mzu5MAtvz1jsuUNhRLP4` is address `203.0.113.7`, pin start `a0a1f6579948c38632a0f73f07700b52` and code `e35101ecc9933894f1af21cfb2965bcb`. The phone first opens a TLS session that accepts only a key whose SHA-256 begins with that start, asks `GET /health` in it, and takes the whole pin it saw (`whole_invitation`); only the invitation with that pin is compared, kept, asked about and joined with.
-The fragment is not sent to the site. There is no `paranoid://` form of the link: another application can
+The engine keeps the link of an invitation it created in the slot `issued` of that server and gives it with the open invitation in the list (`InvitationRecord.link`), until the invitation is revoked there, the list says it is over or `403 not_administrator` answers (ADR-0091). The fragment is not sent to the site. There is no `paranoid://` form of the link: another application can
 claim a custom scheme, and an invitation admits whoever presents it first. The client
 engine parses the link (`parse_invitation`), makes the QR code of a link the
 administrator's phone shows (`invitation_code`), asks the server about it and
