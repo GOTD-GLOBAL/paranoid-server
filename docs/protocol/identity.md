@@ -461,7 +461,7 @@ The operator runs the same deletion for a request made without the app
 (by email) with `paranoid-server account-delete <nickname>`; it also
 deletes a banned membership, which can then enroll again.
 
-In the apps, «Delete account» in Profile works only after the nickname is
+In the apps, «Delete account» in Profile, «Account», works only after the nickname is
 typed and explains that the nickname stays in Solana. The engine notes the
 deletion before the request and keeps it pending until that server's data is erased from the phone,
 unless the server's answer shows the account still exists (the deletion

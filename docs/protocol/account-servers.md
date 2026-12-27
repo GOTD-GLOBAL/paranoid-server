@@ -127,7 +127,7 @@ no member.
   answer the list takes, so an app can keep the last
   `account_servers_administered` and read it again only when this count or
   its joined servers changed; a record that could not be read moves the
-  count too. Both apps show them in Profile under «Website account»; a sign-in
+  count too. Both apps show them in Profile, «Account», under «Website account»; a sign-in
   asked after a change of the switch finds the change saved.
 - **The order of a sign-in.** The engine asks `snapshot` only about a
   challenge it would sign, before it signs; whatever the answer, the signed
