@@ -28,6 +28,7 @@ mod protected_names;
 pub mod push_fcm;
 pub mod push_relay;
 pub mod registrar;
+pub mod registrar_relay;
 pub mod registrar_service;
 pub mod registry_feed;
 pub mod registry_service;

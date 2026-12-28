@@ -462,6 +462,21 @@ without a restart, so that renewing the certificate loses no blockhash it
 handed out: the journal says `registrar certificate reloaded`, or `registrar
 certificate not reloaded: keeping the one in use` when the files do not load.
 
+## paranoid-registrar-relay
+
+`paranoid-registrar-relay`, a binary of `server/`, is a relay on the way to the registrar (ADR-0093). It takes TCP connections and passes each, byte for byte, to
+`registrar.paranoid.global:38444`, whose IPv4 addresses it looks up every second until it knows one and every minute from then on, one lookup at a time (until it knows one it passes nothing; a lookup that fails leaves the addresses known in use). It ends no TLS, holds no key, certificate or data, and writes nothing down about a connection. It takes at most 32 connections at a time, 4
+of them from one address, and 30 new connections a minute from one address, the refused ones counted. It remembers the minute of at most 4096 addresses and forgets each within a second of its end, used or not: while it does, a connection from an address not among them is refused, uncounted, until a remembered minute has ended. A connection over a limit, or one whose registrar does not answer within 8 seconds, is closed with nothing sent. A connection
+is closed when the registrar ends its side, and at the latest 240 seconds after it was taken; a phone that sent something and ends its side first still gets the registrar's answer, and a connection whose phone breaks it, or ends its side having sent nothing, is closed at once. On `SIGTERM` it takes no new connection, forgets every remembered minute and gives the connections in progress up to 15 seconds. Run without arguments it is the relay; `paranoid-registrar-relay check <pin> [<ipv4:port>]` only says, by its exit code, whether the registrar with that pinned key answers a registrar route, directly or at a relay's address, checked as the apps check it. Its installer is
+[`server/deploy/registrar-relay/install.sh`](../../server/deploy/registrar-relay/README.md). No app uses a relay yet: the engine does not look up the relays' name.
+
+| Variable | Required | Meaning |
+| --- | --- | --- |
+| `PARANOID_MODE` | yes | `registrar-relay` (production) or `registrar-relay-local` (loopback tests) |
+| `PARANOID_BIND` | yes | `<ipv4>:38444`; any loopback address in `registrar-relay-local` |
+| `PARANOID_REVIEWED_IP` | yes, in `registrar-relay` | Must equal the bind IP |
+| `PARANOID_RELAY_TO` | only in `registrar-relay-local` | The loopback address and port connections are passed to in tests; refused in `registrar-relay`, which passes only to the registrar |
+
 ## paranoid-registry
 
 `paranoid-registry`, the third binary of `server/`, is the registry service

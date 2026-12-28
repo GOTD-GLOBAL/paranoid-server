@@ -108,6 +108,24 @@ impl ServerCertVerifier for PinVerifier {
 /// A client for one server whose TLS key is `pin` (64 lowercase hex
 /// digits); each request sets its own time, `timeout` bounds them all.
 pub fn client(pin: &str, timeout: Duration) -> Result<reqwest::Client, Box<dyn std::error::Error>> {
+    Ok(builder(pin, timeout)?.build()?)
+}
+
+/// `client`, reaching the host `name` at `address` instead of where the
+/// name leads (the port is the URL's): the same server by another way.
+pub fn client_at(
+    pin: &str,
+    timeout: Duration,
+    name: &str,
+    address: std::net::SocketAddr,
+) -> Result<reqwest::Client, Box<dyn std::error::Error>> {
+    Ok(builder(pin, timeout)?.resolve(name, address).build()?)
+}
+
+fn builder(
+    pin: &str,
+    timeout: Duration,
+) -> Result<reqwest::ClientBuilder, Box<dyn std::error::Error>> {
     let pin = parse_pin(pin).ok_or("a pin is 64 lowercase hex digits")?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = PinVerifier {
@@ -125,8 +143,7 @@ pub fn client(pin: &str, timeout: Duration) -> Result<reqwest::Client, Box<dyn s
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .http1_only()
-        .timeout(timeout)
-        .build()?)
+        .timeout(timeout))
 }
 
 #[cfg(test)]
