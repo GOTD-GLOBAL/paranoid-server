@@ -448,5 +448,24 @@
         "Записи о личных сообщениях не удаляются: после 200000 участник больше ничего не отправит."
       ]
     }
+  },
+  {
+    "release": 53,
+    "new": {
+      "en": [
+        "People still get in when Solana's public node gives no registry history: the server re-reads its members' records."
+      ],
+      "ru": [
+        "Сервер впускает людей, когда публичный узел Solana не отдаёт историю реестра: он перечитывает записи участников."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "When Solana's public node does not give the registry's history, nobody can connect until it does."
+      ],
+      "ru": [
+        "Когда публичный узел Solana не отдаёт историю реестра, никто не может подключиться, пока он не заработает."
+      ]
+    }
   }
 ]

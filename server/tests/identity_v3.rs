@@ -25,8 +25,10 @@ struct FakeRegistry {
     /// history: signatures with the accounts they touch, oldest first.
     following: bool,
     history: Mutex<Vec<(String, Vec<String>)>>,
-    /// The history cannot be read (the records still can).
-    history_outage: std::sync::atomic::AtomicBool,
+    /// The feed can read neither the history nor the records.
+    feed_outage: std::sync::atomic::AtomicBool,
+    /// The history cannot be read; the records still can (ADR-0092).
+    history_silent: std::sync::atomic::AtomicBool,
     /// Seconds the registry's clock is ahead of the wall clock.
     ahead: std::sync::atomic::AtomicI64,
     /// The oldest slot each proof was asked from.
@@ -54,7 +56,8 @@ impl paranoid_server::registry_feed::RegistryFeed for FakeRegistry {
     ) -> paranoid_server::registry_feed::Reading<'a, Vec<paranoid_server::registry_feed::Entry>>
     {
         Box::pin(async move {
-            if self.history_outage.load(Ordering::SeqCst) {
+            if self.feed_outage.load(Ordering::SeqCst) || self.history_silent.load(Ordering::SeqCst)
+            {
                 return Err(RegistryFailure::Unavailable);
             }
             let history = self.history.lock().unwrap();
@@ -106,6 +109,9 @@ impl paranoid_server::registry_feed::RegistryFeed for FakeRegistry {
         Vec<Result<paranoid_server::registry_feed::Current, RegistryFailure>>,
     > {
         Box::pin(async move {
+            if self.feed_outage.load(Ordering::SeqCst) {
+                return Err(RegistryFailure::Unavailable);
+            }
             let known = self.names.lock().unwrap();
             let current = |name: &&str| {
                 let (device, generation) = known.get(*name).ok_or(RegistryFailure::Invalid)?;
@@ -5616,7 +5622,7 @@ async fn following_server(outage: bool) -> Server {
     .unwrap();
     let registry = Arc::new(FakeRegistry {
         following: true,
-        history_outage: std::sync::atomic::AtomicBool::new(outage),
+        feed_outage: std::sync::atomic::AtomicBool::new(outage),
         ..FakeRegistry::default()
     });
     serve_using(db, None, registry).await
@@ -5690,7 +5696,9 @@ async fn no_session_opens_while_the_registry_cannot_be_followed() {
     // Login itself does not depend on the feed; it has its own registry proof.
     let (status, v) = call(&s, &alice, &d, Purpose::Enroll, "0", &op()).await;
     assert_eq!(status, 200, "{v}");
-    // No pass has completed since the server started.
+    // No pass has read a member since the server started: one that found
+    // none to read is long over on the registry's clock.
+    s.registry.ahead.fetch_add(121, Ordering::SeqCst);
     let (status, v) = session_challenge(&s, &d).await;
     assert_eq!(
         (status, v["error"].as_str()),
@@ -5718,6 +5726,34 @@ async fn sessions_open_once_a_pass_over_the_registry_is_complete() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert_eq!(opened, 200);
+}
+
+/// ADR-0092: the endpoint that serves the history is silent about it, and the
+/// records can still be read. The passes read every member and count, so
+/// sessions go on opening after the last look at the history has grown old.
+#[tokio::test]
+async fn sessions_open_while_only_the_history_is_silent() {
+    let s = following_server(false).await;
+    let alice = user("alice_silent");
+    s.registry.register(&alice);
+    let d = device();
+    let (status, v) = call(&s, &alice, &d, Purpose::Enroll, "0", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    let opens = || async {
+        for _ in 0..40 {
+            if session_challenge(&s, &d).await.0 == 200 {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        false
+    };
+    assert!(opens().await);
+    s.registry.history_silent.store(true, Ordering::SeqCst);
+    // A pass that was under way may still complete.
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    s.registry.ahead.fetch_add(121, Ordering::SeqCst);
+    assert!(opens().await, "a pass without the history counts");
 }
 
 /// One request authorized by a challenge: the challenge first, then, after
@@ -5811,11 +5847,11 @@ async fn nothing_is_authorized_once_the_registry_is_no_longer_followed() {
     let got = challenged(&s, &db_, "message", "GET", read, "", async {}).await;
     assert_eq!(got.1.as_ref().map(|a| a.0), Some(200), "{got:?}");
 
-    // The history can no longer be read, and the last complete pass grows
-    // old: two minutes and a second on the registry's clock. Challenges were
+    // Neither the history nor the records can be read any longer, and the
+    // last complete pass grows old: two minutes and a second on the registry's clock. Challenges were
     // given just before.
     let cut = || async {
-        s.registry.history_outage.store(true, Ordering::SeqCst);
+        s.registry.feed_outage.store(true, Ordering::SeqCst);
         // A pass that was under way may still complete.
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         s.registry.ahead.fetch_add(121, Ordering::SeqCst);
@@ -5872,7 +5908,7 @@ async fn nothing_is_authorized_once_the_registry_is_no_longer_followed() {
 
     // The history can be read again: after the next complete pass everything
     // resumes.
-    s.registry.history_outage.store(false, Ordering::SeqCst);
+    s.registry.feed_outage.store(false, Ordering::SeqCst);
     pause().await;
     let mut resumed = 0;
     for _ in 0..20 {
@@ -13527,13 +13563,13 @@ async fn new_words_hold_an_enrolment_up_only_until_the_feed_has_seen_them() {
     let list = device_list(&anna, 1, &[&tablet], vec![]);
     assert_eq!(hand_in(&s, &anna, &list).await.0, 200);
     // New words: the same phone at the next generation of the record.
-    // The feed cannot read the history yet.
-    s.registry.history_outage.store(true, Ordering::SeqCst);
+    // The feed cannot read the registry yet.
+    s.registry.feed_outage.store(true, Ordering::SeqCst);
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     s.registry.record(&anna.user, 2);
     let waits = enrol(&s, &anna, &tablet).await;
     assert_eq!(error(&waits), (503, "registry_unavailable"));
-    s.registry.history_outage.store(false, Ordering::SeqCst);
+    s.registry.feed_outage.store(false, Ordering::SeqCst);
     let touched = ("words".into(), vec![record_of("anna_words")]);
     s.registry.history.lock().unwrap().push(touched);
     seen(&s, "anna_words", 2).await;
@@ -13541,7 +13577,7 @@ async fn new_words_hold_an_enrolment_up_only_until_the_feed_has_seen_them() {
     assert_eq!(answer.0, 200, "{}", answer.1);
 
     // The words on another phone: this one is over, and so is its list.
-    s.registry.history_outage.store(true, Ordering::SeqCst);
+    s.registry.feed_outage.store(true, Ordering::SeqCst);
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     s.registry.record(&recovered(&anna.user), 3);
     let laptop = linked();
@@ -13549,7 +13585,7 @@ async fn new_words_hold_an_enrolment_up_only_until_the_feed_has_seen_them() {
     assert_eq!(hand_in(&s, &anna, &list).await.0, 200);
     let waits = enrol(&s, &anna, &laptop).await;
     assert_eq!(error(&waits), (503, "registry_unavailable"));
-    s.registry.history_outage.store(false, Ordering::SeqCst);
+    s.registry.feed_outage.store(false, Ordering::SeqCst);
     let touched = ("moved".into(), vec![record_of("anna_words")]);
     s.registry.history.lock().unwrap().push(touched);
     seen(&s, "anna_words", 3).await;

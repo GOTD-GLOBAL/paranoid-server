@@ -35,6 +35,12 @@
 //! else answers for it. A pass whose way fails goes the other at once, from
 //! the same look at the history: every member in place of a transaction or a page of
 //! the history, or up to `LONG` transactions in place of the members.
+//!
+//! The history is asked of one endpoint, and that endpoint may not serve it
+//! while two endpoints still agree on every record (ADR-0092). A pass that
+//! could read nothing of the history reads every member and is complete, so
+//! the server goes on opening sessions; its cursor stays, and the first pass
+//! that can read the history again reads what came after it.
 use crate::identity_v3::{RegistryFailure, FEED_RECORDS, FEED_REQUESTS};
 use sqlx::{PgConnection, PgPool};
 use std::collections::HashSet;
@@ -157,6 +163,9 @@ pub struct Pass {
     /// A transaction, or the history down to the cursor, could not be read:
     /// every member was read in its place.
     pub unread: bool,
+    /// Nothing of the history could be read: every member was read, and the
+    /// cursor stayed where it was (ADR-0092).
+    pub silent: bool,
 }
 
 /// When the last complete pass ended, Unix seconds; zero before the first.
@@ -598,11 +607,11 @@ async fn pass_as(
 ) -> Result<(Pass, i64), Incomplete> {
     // A pass is as fresh as the moment it began to read: one that took long
     // must not count as a recent look.
-    let began = feed.now();
+    let mut began = feed.now();
     // The reading is as old as its first look at the history: whatever the
     // registry does after that is the next pass's, however long this one
     // takes. That moment, not the end of the pass, is stored as its time.
-    let (cursor, applied, sampled): (Option<String>, Option<i64>, i64) = sqlx::query_as(
+    let (cursor, applied, mut sampled): (Option<String>, Option<i64>, i64) = sqlx::query_as(
         "SELECT cursor,slot,floor(extract(epoch FROM clock_timestamp()))::bigint FROM id_registry_feed WHERE id=1",
     )
     .fetch_one(pool)
@@ -624,7 +633,20 @@ async fn pass_as(
         // What was read of the history names the newest transaction, and
         // every member answers for the rest.
         Err(_) if history.newest.is_some() => done.unread = true,
-        walked => walked?,
+        // Not even the newest page (ADR-0092): every member answers alone,
+        // and nothing of this look at the history is used.
+        Err(_) => {
+            done.unread = true;
+            done.silent = true;
+            // The wait for the history proved nothing: the pass is as old
+            // as the moment it turns to the members.
+            began = feed.now();
+            sampled =
+                sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+                    .fetch_one(pool)
+                    .await?;
+        }
+        Ok(()) => {}
     }
     // The registry does not go back. A history whose newest transaction is
     // older than the one already applied comes from a node that lags behind:
@@ -636,7 +658,9 @@ async fn pass_as(
         None if history.found => applied,
         None => None,
     };
-    if shown < applied {
+    // Without the history nothing is shown, and nothing is stepped over:
+    // the members are read at a slot not older than the cursor's.
+    if shown < applied && !done.silent {
         return Err(Incomplete::Registry(RegistryFailure::Unavailable));
     }
     done.rebuilt = history.ended && !history.found;
@@ -733,7 +757,9 @@ pub(crate) async fn run<F>(
                             done.reread,
                             done.revoked.len(),
                             if done.rebuilt { ", cursor rebuilt" } else { "" },
-                            if done.unread {
+                            if done.silent {
+                                ", the history could not be read: every member read instead, cursor kept"
+                            } else if done.unread {
                                 ", a transaction could not be read: every member read instead"
                             } else {
                                 ""

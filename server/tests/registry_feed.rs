@@ -1038,10 +1038,14 @@ async fn transactions_are_read_when_the_members_cannot_be() {
     let done = pass(&db, &chain).await.unwrap();
     assert_eq!((done.unread, done.reread), (true, 1));
     assert_eq!(cursor(&db).await.0, Some(newest.clone()));
-    // The newest page is what names the cursor: without it there is none.
+    // Without the newest page the members answer alone, and the cursor stays.
+    chain.chain().fail_page = Some(0);
+    assert!(pass(&db, &chain).await.unwrap().silent);
+    assert_eq!(cursor(&db).await.0, Some(newest.clone()));
+    // Where they cannot be read either, the pass is incomplete.
+    chain.chain().lagging = records;
     chain.chain().fail_page = Some(0);
     assert!(pass(&db, &chain).await.is_err());
-    chain.chain().lagging = records;
 
     // A member's record still has to be proved: when it cannot be, the
     // others are not asked for in its place. And more than a minute of
@@ -1488,4 +1492,84 @@ async fn every_member_answers_for_a_transaction_that_cannot_be_read() {
     assert!(pass(&db, &chain).await.is_err());
     assert_eq!(mode(&db, "bobby").await.0, "active");
     assert_eq!(pass(&db, &chain).await.unwrap().revoked, ["bobby"]);
+}
+
+/// The endpoint that serves the history is silent about it, and the records
+/// can still be read (ADR-0092): every member is read at a slot not older
+/// than the cursor's, the pass is complete, and the cursor stays, so the pass
+/// that reads the history again steps over nothing.
+#[tokio::test]
+async fn a_pass_without_the_history_reads_every_member_and_keeps_its_cursor() {
+    let (db, chain) = (database().await, Fake::default());
+    let alice = member(&db, &chain, "alice", 1).await;
+    let bobby = member(&db, &chain, "bobby", 2).await;
+    let start = chain.push(&["genesis"]);
+    pass(&db, &chain).await.unwrap();
+    sqlx::query("UPDATE id_registry_feed SET read_at=read_at-1000")
+        .execute(&db)
+        .await
+        .unwrap();
+    let before = position(&db).await;
+    assert_eq!((before.0.clone(), before.1), (Some(start), Some(1001)));
+
+    // The words move alice's nickname while the history cannot be read.
+    recover(&mut chain.chain(), "alice");
+    chain.push(&[&alice]);
+    chain.chain().fail_page = Some(0);
+    chain.chain().reads.clear();
+    let done = pass(&db, &chain).await.unwrap();
+    assert!(done.silent && done.unread && !done.rebuilt && !done.many);
+    assert_eq!((done.transactions, done.reread), (0, 2));
+    assert_eq!(done.revoked, vec!["alice".to_string()]);
+    assert!(chain
+        .chain()
+        .reads
+        .iter()
+        .all(|(_, slot)| *slot == Some(1001)));
+    assert_eq!(mode(&db, "alice").await, ("revoked".into(), true));
+    assert_eq!(mode(&db, "bobby").await.0, "active");
+    // A complete pass: its time is stored, the cursor and its slot are not.
+    let silent = position(&db).await;
+    assert_eq!((silent.0.clone(), silent.1), (before.0.clone(), before.1));
+    assert!(silent.2 > before.2);
+
+    // A record that cannot be read proves nothing: the pass is incomplete.
+    chain.chain().fail_page = Some(0);
+    chain.chain().fail_current = Some(0);
+    assert!(matches!(
+        pass(&db, &chain).await,
+        Err(Incomplete::Registry(RegistryFailure::Unavailable))
+    ));
+    assert_eq!(position(&db).await.0, before.0);
+
+    // Another move, and the history answers again: the transactions since
+    // the cursor are read, and it moves to the newest of them.
+    recover(&mut chain.chain(), "bobby");
+    let newest = chain.push(&[&bobby]);
+    let done = pass(&db, &chain).await.unwrap();
+    assert!(!done.silent && !done.unread);
+    assert_eq!(done.transactions, 2);
+    assert_eq!(done.revoked, vec!["bobby".to_string()]);
+    let after = position(&db).await;
+    assert_eq!((after.0, after.1), (Some(newest), Some(1003)));
+}
+
+/// A server that has no cursor yet and cannot read the history serves its
+/// members all the same, and still has no cursor.
+#[tokio::test]
+async fn a_new_server_without_the_history_reads_its_members() {
+    let (db, chain) = (database().await, Fake::default());
+    member(&db, &chain, "alice", 1).await;
+    chain.push(&["genesis"]);
+    chain.chain().fail_page = Some(0);
+    let done = pass(&db, &chain).await.unwrap();
+    assert!(done.silent && !done.rebuilt);
+    assert_eq!(chain.chain().reads, [("alice".to_string(), None)]);
+    let stored = position(&db).await;
+    assert_eq!((stored.0, stored.1), (None, None));
+    assert!(stored.2 > 0);
+
+    // The history answers: the cursor is taken as at any first start.
+    assert!(pass(&db, &chain).await.unwrap().rebuilt);
+    assert_eq!(position(&db).await.1, Some(1001));
 }
