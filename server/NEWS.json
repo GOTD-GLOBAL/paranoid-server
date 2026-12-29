@@ -486,5 +486,28 @@
         "Где доходит только один публичный узел Solana, сервер может никого не впускать, когда ему надо перечитать записи."
       ]
     }
+  },
+  {
+    "release": 55,
+    "new": {
+      "en": [
+        "Messages wait 30 days in groups and 45 days in personal chats for a phone that does not fetch them.",
+        "Nothing waits any more for a phone that was replaced or removed.",
+        "A group that shows its history to new members still keeps its messages."
+      ],
+      "ru": [
+        "Телефон, который не забирает сообщения, групповые ждут 30 дней, личные 45 дней.",
+        "Заменённый или удалённый телефон сообщения больше не ждут.",
+        "Группа, которая показывает историю новым участникам, по-прежнему хранит свои сообщения."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "Messages nobody fetches stay for good, and in time the server refuses new ones."
+      ],
+      "ru": [
+        "Незабранные сообщения копятся навсегда, и со временем сервер перестаёт принимать новые."
+      ]
+    }
   }
 ]

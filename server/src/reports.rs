@@ -456,6 +456,7 @@ pub(crate) async fn admin_remove(
         return Err(Failure(StatusCode::CONFLICT, "member_gone"));
     }
     let mut retired = crate::devices::cut(conn, &account).await?;
+    crate::message_store::discard(conn, &account).await?;
     // The removal is the ban of identity-v3, as `/v3/admin/member/remove`
     // does it: its trigger revokes the member's transport account in this
     // transaction, and there is no way back.
@@ -580,6 +581,7 @@ pub async fn ban(pool: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
             .await?;
     if let Some(account) = account {
         crate::devices::cut(&mut tx, &account).await?;
+        crate::message_store::discard(&mut tx, &account).await?;
     }
     sqlx::query("UPDATE id_memberships SET state='banned' WHERE name=$1 AND state='active'")
         .bind(name)

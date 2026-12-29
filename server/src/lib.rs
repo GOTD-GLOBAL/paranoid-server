@@ -59,6 +59,12 @@ pub async fn sweep_signal_notes(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error>
 pub async fn sweep_group_records(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
     groups::sweep_records(pool).await
 }
+/// The hourly sweep of messages nobody fetched (ADR-0084), 1:1 and of groups;
+/// public for the tests only.
+#[doc(hidden)]
+pub async fn sweep_messages(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    message_store::sweep_unfetched(pool, true).await
+}
 /// The hourly sweeps of the 1:1 message store, in their order; the answer is
 /// the acceptance records deleted. Public for the tests only.
 #[doc(hidden)]

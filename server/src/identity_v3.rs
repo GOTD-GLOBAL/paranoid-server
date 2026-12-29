@@ -1553,34 +1553,7 @@ async fn commit(
         Some(m) => {
             // The devices the old phone linked go with it (ADR-0069).
             let mut retired = crate::devices::cut(&mut tx, &m.account).await?;
-            sqlx::query("UPDATE ss_accounts SET mode='revoked' WHERE account=$1")
-                .bind(&m.account)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("UPDATE id_bindings SET retired=true WHERE account=$1")
-                .bind(&m.account)
-                .execute(&mut *tx)
-                .await?;
-            let push: bool =
-                sqlx::query_scalar("SELECT to_regclass('public.ss_push_tokens') IS NOT NULL")
-                    .fetch_one(&mut *tx)
-                    .await?;
-            if push {
-                sqlx::query("DELETE FROM ss_push_tokens WHERE account=$1")
-                    .bind(&m.account)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            let handles: bool =
-                sqlx::query_scalar("SELECT to_regclass('public.ss_push_handles') IS NOT NULL")
-                    .fetch_one(&mut *tx)
-                    .await?;
-            if handles {
-                sqlx::query("DELETE FROM ss_push_handles WHERE account=$1")
-                    .bind(&m.account)
-                    .execute(&mut *tx)
-                    .await?;
-            }
+            crate::registry_feed::revoke(&mut tx, &m.account).await?;
             let replaced_at = db_now(&mut tx).await?;
             // The old contact card names the retired credential: drop it with the generation.
             sqlx::query("UPDATE id_memberships SET generation=$2,account=$3,operation=$4,intent=$5,result=$6,last_replace=$7,proof=$8,card=NULL,owner=$9,record_generation=$10,device_signature=$11,bound_seq=nextval('id_bound_seq') WHERE membership=$1")

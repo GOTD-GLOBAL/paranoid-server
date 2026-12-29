@@ -527,6 +527,7 @@ pub(crate) async fn handle(
             }
             // Its linked devices go with it (ADR-0069).
             retired = crate::devices::cut(conn, &account).await?;
+            crate::message_store::discard(conn, &account).await?;
             // The removal is the ban of identity-v3: its trigger revokes the member's
             // transport account in this transaction, and there is no way back.
             sqlx::query("UPDATE id_memberships SET state='banned' WHERE membership=$1")

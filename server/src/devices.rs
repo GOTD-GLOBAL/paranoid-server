@@ -276,7 +276,6 @@ async fn end(
                 .bind(account)
                 .fetch_one(&mut *conn)
                 .await?;
-        crate::message_store::discard(&mut *conn, account).await?;
         retired = crate::registry_feed::revoke(&mut *conn, account).await?;
     }
     sqlx::query("INSERT INTO id_devices(main,key,membership,ended,own) VALUES($1,$2,$3,$4,$5) ON CONFLICT(main,key) DO UPDATE SET ended=EXCLUDED.ended,own=EXCLUDED.own")

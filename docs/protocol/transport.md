@@ -147,8 +147,9 @@ the recipient is gone. An older app stops receiving at such a second copy, so
 the records of what was sent to it stay until the account of the sender or
 recipient is deleted, and so does the record of a
 [message for several devices](devices.md#messages). Records have a limit of
-their own. A read with `repeats=1` says that the caller's app passes such a repeat over (ADR-0077, point 3); any other value is `400`. The server keeps that for the account: it goes with the account, or at the next cleanup (at start and hourly) once the account is revoked (a replaced phone, a banned member), and no read takes it back. A message that is never acknowledged waits until
-the account of its sender or its recipient is deleted. A phone that returns with an older
+their own. A read with `repeats=1` says that the caller's app passes such a repeat over (ADR-0077, point 3); any other value is `400`. The server keeps that for the account: it goes with the account, or at the next cleanup (at start and hourly) once the account is revoked (a replaced phone, a banned member), and no read takes it back. A message nobody acknowledged is dropped, as if it had been, 45 days after the server accepted it (the server looks every hour),
+and at once when the recipient's account ends: the phone was replaced, its device removed, or the member removed
+(ADR-0084). The sender is not told. A phone that returns with an older
 cursor than it once sent is not served the acknowledged messages again.
 
 A report (ADR-0017)
@@ -252,7 +253,7 @@ has identities. `POST /v2/groups` takes one of:
 | `capable` | any member of the server | none | The caller's app takes group messages; recorded for the account; `{capable: true}` |
 | `create` | the signer | `change`: a signed `create` change | A new group; `{group, head}`. The exact retry by the signer, signature included, answers the same, with the creation as `head`, also after later changes; anything else for an existing group is `409 group_change_refused` |
 | `change` | a member of the group | `change`: the next signed change | Appended to the chain; `{group, head}`. The exact retry of a change already in the chain by its signer, signature included, answers with the current head, also after a `leave`, when the signer is no member any more; from another caller or under another signature it is `409 group_change_refused` |
-| `get` | a member of the group | `group`, `from` (a position, default 0), `limit` (1..32, default 32) | `{group, head, count, from, changes, next, members, roster}`: one page of the chain in order from that position, at most `limit` changes and about 256 KiB of them (always at least one). `next` is the position to ask for next, or `null` when the page reaches `head`; `count` is the length of the chain. `members` is `null` except on that last page, where it holds for every member `{identity, account, welcomed, entry}`: its current transport account (`null` if the server ended the membership or the phone was not replaced yet), whether that phone acknowledged a welcome, and its directory entry, also for a member hidden from search. That page of a server that drops messages nobody fetched also says `drops_unfetched: true`, and the administrator's phone then gives a [welcome](groups.md) nobody took again; no server does yet |
+| `get` | a member of the group | `group`, `from` (a position, default 0), `limit` (1..32, default 32) | `{group, head, count, from, changes, next, members, roster}`: one page of the chain in order from that position, at most `limit` changes and about 256 KiB of them (always at least one). `next` is the position to ask for next, or `null` when the page reaches `head`; `count` is the length of the chain. `members` is `null` except on that last page, where it holds for every member `{identity, account, welcomed, entry}`: its current transport account (`null` if the server ended the membership or the phone was not replaced yet), whether that phone acknowledged a welcome, and its directory entry, also for a member hidden from search. That page of a server that drops 1:1 messages nobody fetched, which a welcome is one of, also says `drops_unfetched: true` (from release 55), and the administrator's phone then gives a [welcome](groups.md) nobody took again |
 | `list` | any member of the server | none | `{groups: [{group, head, roster, held}], me}`: the caller's groups; `held` counts the messages held for the caller's phone. `me` is the caller's own directory entry as its co-members get it, also when it hides from search, or `null` while it has published no card |
 | `ack` | a member of the group | `group` | The caller's phone accepted its welcome; `{group, welcomed: true}` |
 | `send` | a member of the group | `group`, `id`, `ciphertext` (a group frame, at most 16384 bytes), `wake?` (`message` or `none`; `call` with `call`), `call?` (`{id, ring_end_ms}`: the message starts a [group call](#group-calls)), `attachment?` (`true`: the message announces a [group object](#group-objects)) | Stored once and referenced for every other member's current phone whose app sent `capable`: in its inbox if it has acknowledged its welcome, held for it otherwise; `{id, sequence}` |
@@ -305,7 +306,7 @@ phone knows the group. Held messages never enter the inbox: once the phone
 has acknowledged its welcome (or signed a `checkpoint`) it asks for them
 with `held`, a page at a time and at its own pace, so nothing reaches it
 before it has the keys to keep it. What is sent after the acknowledgement
-comes through the inbox as usual. A group's messages are ordered by
+comes through the inbox as usual. What a phone has not fetched, held or not, is dropped for it 30 days after the server accepted it (ADR-0084). A group's messages are ordered by
 `sequence`, whichever way they reach a phone.
 A held message counts as not fetched: a hidden history keeps it. A server
 updated from a build that did not hold yet holds, at its first start, what
@@ -326,8 +327,8 @@ messages: 100000 stored and 256 MiB per server, 10000 and 16 MiB per sender
 (`507 quota_exceeded`). Only messages whose ciphertext is still kept count,
 so a delivered message of a group that hides its history frees its place.
 The acceptance records have a bound of their own: 200000 per sender and
-5000000 per server; a record that goes frees its place. References of a phone that can never fetch (a
-replaced phone, a banned member) are removed at start and every hour.
+5000000 per server; a record that goes frees its place. What waits for a phone that can never fetch (a replaced or removed phone, a banned member) is
+given up in the transaction that ends its account; the start and every hour see to accounts ended by an earlier build.
 Account deletion removes, in its own transaction, what waited for the
 member, the content of what the member sent and, in a group that hides its
 history, every message that waited only for that member. `GET /health` announces `"groups":"group-v1"`.
@@ -465,8 +466,7 @@ its relay.
 Only messages that wait for their recipient count against the first two;
 an acknowledged message frees its place and keeps only its record. The
 totals are kept as running counts, counted again from the stored messages
-at start and after an account deletion. Limits reject;
-they never evict a message that waits.
+at start and after an account deletion. Limits reject; they never evict a message that waits (one goes only by its age or with its recipient's account, above).
 
 ### Capacity
 

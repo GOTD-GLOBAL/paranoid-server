@@ -452,6 +452,12 @@ pub(crate) async fn service(
             let _ = crate::attachments::sweep_readers(&expiring).await;
             let _ = crate::attachments::sweep(&expiring).await;
             let _ = crate::message_store::sweep(&expiring).await;
+            if let Err(error) = crate::message_store::sweep_unfetched(&expiring, grouped).await {
+                eprintln!(
+                    "messages nobody fetched are not swept, next try in an hour: {}",
+                    crate::groups::failure(&error)
+                );
+            }
             // Without it sending ends at the bound of records, so a failure
             // must not go unseen.
             if let Err(error) = crate::message_store::sweep_records(&expiring).await {

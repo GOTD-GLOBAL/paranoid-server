@@ -4678,9 +4678,14 @@ async fn the_administrator_removes_a_member_for_good() {
     let (status, v) = member_remove(&s, &admin, "nobody_rm").await;
     assert_eq!((status, v["error"].as_str()), (404, Some("member_unknown")));
 
-    // Removing Bob cuts his phone off at once.
+    // Removing Bob cuts his phone off at once, and what waited for it goes.
+    let bob_account = &bob_device.credential.account;
+    let (status, v) = send_message(&s, &admin.device, bob_account).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(waiting_for(&s, bob_account).await.len(), 1);
     let (status, v) = member_remove(&s, &admin, "bob_rm").await;
     assert_eq!(status, 200, "{v}");
+    assert_eq!(waiting_for(&s, bob_account).await, []);
     assert_eq!(v, json!({"name":"bob_rm","state":"removed"}));
     let (status, _) = search(&s, &bob_device, &bob_session, "", None).await;
     assert_eq!(status, 401, "the removed member's session is gone");
@@ -6788,6 +6793,7 @@ async fn a_group_orders_its_changes_and_fans_a_message_out_once() {
     // A member reads the chain and its co-members; a stranger learns nothing.
     let (status, v) = groups(&s, &boris, json!({"op":"get","group":id})).await;
     assert_eq!(status, 200, "{v}");
+    assert_eq!(v["drops_unfetched"], json!(true));
     assert_eq!(v["changes"].as_array().unwrap().len(), 1);
     assert_eq!(v["changes"][0], serde_json::to_value(&create).unwrap());
     let members = v["members"].as_array().unwrap();
@@ -14113,7 +14119,7 @@ async fn a_database_from_before_copies_gets_them_and_loses_nothing() {
     let to_laptop = send_message(&s, &boris.device, &laptop.account()).await;
     assert_eq!(to_laptop.0, 200);
     let (_, sent) = send_message(&s, &anna.device, &boris_main).await;
-    sqlx::raw_sql("ALTER TABLE ss_messages DROP COLUMN request, DROP COLUMN record, DROP CONSTRAINT ss_messages_pkey, DROP CONSTRAINT ss_messages_sender_message_id_recipient_key, ADD PRIMARY KEY(sequence), ADD UNIQUE(sender,message_id); DROP TABLE id_device_clients")
+    sqlx::raw_sql("ALTER TABLE ss_messages DROP COLUMN accepted, DROP COLUMN request, DROP COLUMN record, DROP CONSTRAINT ss_messages_pkey, DROP CONSTRAINT ss_messages_sender_message_id_recipient_key, ADD PRIMARY KEY(sequence), ADD UNIQUE(sender,message_id); DROP TABLE id_device_clients")
         .execute(&s.db)
         .await
         .unwrap();
@@ -14149,8 +14155,11 @@ async fn a_database_from_before_copies_gets_them_and_loses_nothing() {
     let list = device_list(&anna, 1, &[&tablet], vec![]);
     let to = json!({"account": boris_main, "list": null});
     let body = copies(Some(&list), to, &[&boris_main, &tablet.account()]);
+    slowed(&s, "ss_messages").await;
     let answer = send_copies(&s, &anna.device, &anna.session, &body).await;
     assert_eq!(answer.0, 200, "{}", answer.1);
+    let sequence = answer.1["sequence"].as_i64().unwrap();
+    assert_eq!(times_of(&s, "ss_messages", sequence).await, (2, 1));
     // A build without copies keeps the row of one it delivered.
     let delivered = sqlx::query("UPDATE ss_messages SET ciphertext=NULL WHERE NOT record")
         .execute(&s.db)
@@ -14187,4 +14196,351 @@ async fn a_report_stored_under_a_device_goes_with_its_deleted_member() {
         .await
         .unwrap();
     assert_eq!(reports, 0);
+}
+
+/// Ages what waits by `seconds`.
+async fn waited(s: &Server, seconds: i64) {
+    for shift in [
+        "UPDATE ss_messages SET accepted=accepted-$1 WHERE ciphertext IS NOT NULL",
+        "UPDATE gr_inbox SET accepted=accepted-$1",
+    ] {
+        let shift = sqlx::query(shift).bind(seconds);
+        shift.execute(&s.db).await.unwrap();
+    }
+}
+/// From here on every row of `table` takes over a second to store.
+async fn slowed(s: &Server, table: &str) {
+    let slow = format!("CREATE OR REPLACE FUNCTION test_slow() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN PERFORM pg_sleep(1.1); RETURN NEW; END$$; CREATE TRIGGER test_slow BEFORE INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION test_slow()");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(slow))
+        .execute(&s.db)
+        .await
+        .unwrap();
+}
+/// The rows of `table` with this sequence, and how many times of acceptance
+/// they have.
+async fn times_of(s: &Server, table: &str, sequence: i64) -> (i64, i64) {
+    let times = format!("SELECT count(*),count(DISTINCT accepted) FROM {table} WHERE sequence=$1");
+    sqlx::query_as(sqlx::AssertSqlSafe(times))
+        .bind(sequence)
+        .fetch_one(&s.db)
+        .await
+        .unwrap()
+}
+/// The totals of a sender: messages and bytes that wait, and records.
+async fn totals_of(s: &Server, sender: &str) -> (i64, i64, i64) {
+    sqlx::query_as("SELECT rows,bytes,records FROM ss_message_totals WHERE sender=$1")
+        .bind(sender)
+        .fetch_one(&s.db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_message_nobody_fetched_goes_after_45_days() {
+    let s = server().await;
+    let anna = member(&s, "anna_30").await;
+    let boris = member(&s, "boris_30").await;
+    let tablet = linked();
+    with_devices(&s, &anna, &[&tablet]).await;
+    reads_lists(&s, &boris).await;
+    let (main, account) = (
+        anna.device.credential.account.clone(),
+        boris.device.credential.account.clone(),
+    );
+    // The server sweeps by itself as well, right after its start among others,
+    // so only what is left says something, not what this call found.
+    let sweep = || paranoid_server::sweep_messages(&s.db);
+
+    // One plain message, and one with a copy for each device.
+    let plain = json!({"id": op(), "recipient": account, "ciphertext": "AQID"});
+    let (status, first) = as_member(&s, &anna, "/v2/messages", plain.clone()).await;
+    assert_eq!(status, 200, "{first}");
+    let list = device_list(&anna, 1, &[&tablet], vec![]);
+    let to = json!({"account": account, "list": null});
+    let several = copies(Some(&list), to, &[&account, &tablet.account()]);
+    let (status, second) = send_copies(&s, &anna.device, &anna.session, &several).await;
+    assert_eq!(status, 200, "{second}");
+    waited(&s, 45 * 86400 - 60).await;
+    sweep().await.unwrap();
+    assert_eq!(waiting_for(&s, &account).await.len(), 2);
+
+    // What came later has not waited long enough.
+    waited(&s, 120).await;
+    let (_, last) = send_message(&s, &anna.device, &account).await;
+    sweep().await.unwrap();
+    assert_eq!(waiting_for(&s, &tablet.account()).await, []);
+    let left = inbox(&s, &boris, 0).await;
+    assert_eq!(left["messages"].as_array().unwrap().len(), 1, "{left}");
+    assert_eq!(left["messages"][0]["sequence"], last["sequence"]);
+    // Only the last one takes a place; each submission keeps its record.
+    assert_eq!(totals_of(&s, &main).await, (1, 3, 3));
+    assert_eq!(totals_of(&s, "server").await, (1, 3, 3));
+    assert_eq!(stored(&s).await, 3);
+    // A retry still gets its acceptance and stores nothing anew.
+    let retry = as_member(&s, &anna, "/v2/messages", plain).await;
+    assert_eq!(retry, (200, first));
+    let retry = send_copies(&s, &anna.device, &anna.session, &several).await;
+    assert_eq!(retry, (200, second));
+    assert_eq!(waiting_for(&s, &account).await.len(), 1);
+
+    // What an earlier build stored has no time: its 45 days begin with the
+    // first start of this one.
+    sqlx::raw_sql("ALTER TABLE ss_messages DROP COLUMN accepted")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let s = restarted(s, None).await;
+    let sweep = || paranoid_server::sweep_messages(&s.db);
+    waited(&s, 45 * 86400 - 60).await;
+    sweep().await.unwrap();
+    assert_eq!(waiting_for(&s, &account).await.len(), 1);
+    waited(&s, 120).await;
+    sweep().await.unwrap();
+    assert_eq!(waiting_for(&s, &account).await, []);
+    assert_eq!(totals_of(&s, "server").await, (0, 0, 3));
+}
+
+#[tokio::test]
+async fn a_group_message_waits_30_days_and_its_key_outlives_it() {
+    const DAY: i64 = 86400;
+    let s = server().await;
+    let anna = member(&s, "anna_key").await;
+    let boris = member(&s, "boris_key").await;
+    let carl = member(&s, "carl_key").await;
+    capable(&s, &[&anna, &boris, &carl]).await;
+    let everyone = [&anna, &boris, &carl];
+    let mut ids = Vec::new();
+    for history in [History::Hidden, History::Shown] {
+        let create = group_create(&anna, group_state(&everyone, &anna, history));
+        ids.push(create.hash().unwrap());
+        let (status, v) = groups(&s, &anna, json!({"op":"create","change":create})).await;
+        assert_eq!(status, 200, "{v}");
+        // Boris is in; for Carl, who is not yet, messages are held.
+        let ack = json!({"op":"ack","group":ids.last()});
+        assert_eq!(groups(&s, &boris, ack).await.0, 200);
+    }
+    let account = &boris.device.credential.account;
+    let sweep = || paranoid_server::sweep_messages(&s.db);
+    let left = || async {
+        let page = inbox(&s, &boris, 0).await;
+        let messages = page["messages"].as_array().unwrap().iter();
+        messages
+            .map(|m| m["sequence"].as_i64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let write = |id: String| {
+        let (s, anna) = (&s, &anna);
+        async move {
+            let roster = roster_now(s, anna, &id).await;
+            let (frame, ciphertext) = group_frame(&id, &id, &roster, anna, b"text");
+            let send = json!({"op":"send","group":id,"id":frame,"ciphertext":ciphertext});
+            let (status, v) = groups(s, anna, send).await;
+            assert_eq!(status, 200, "{v}");
+            v["sequence"].as_i64().unwrap()
+        }
+    };
+    let stored = |sequence: i64| {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT ciphertext IS NOT NULL FROM gr_messages WHERE sequence=$1",
+        )
+        .bind(sequence)
+        .fetch_one(&s.db)
+    };
+    let held = |id: String| {
+        let (s, carl) = (&s, &carl);
+        async move {
+            let (status, v) = groups(s, carl, json!({"op":"list"})).await;
+            assert_eq!(status, 200, "{v}");
+            let listed = v["groups"].as_array().unwrap().iter();
+            let group = listed.clone().find(|g| g["group"] == json!(id)).unwrap();
+            group["held"].as_i64().unwrap()
+        }
+    };
+
+    // Anna's phone hands out a key, writes with it at once and seven days
+    // later, the last of which took another eight days to arrive.
+    let (_, key) = send_message(&s, &anna.device, account).await;
+    let key = key["sequence"].as_i64().unwrap();
+    let first = write(ids[0].clone()).await;
+    let shown = write(ids[1].clone()).await;
+    waited(&s, 15 * DAY - 60).await;
+    let late = write(ids[0].clone()).await;
+    waited(&s, 15 * DAY).await;
+    sweep().await.unwrap();
+    assert_eq!(left().await, [key, first, shown, late]);
+
+    // The first ones are past; the key waits for the late one.
+    waited(&s, 120).await;
+    sweep().await.unwrap();
+    assert_eq!(left().await, [key, late]);
+    assert_eq!(held(ids[0].clone()).await, 1);
+    assert_eq!(held(ids[1].clone()).await, 0);
+    assert!(!stored(first).await.unwrap());
+    assert!(stored(shown).await.unwrap(), "kept for the group's history");
+    waited(&s, 15 * DAY - 180).await;
+    sweep().await.unwrap();
+    assert_eq!(left().await, [key, late]);
+    waited(&s, 180).await;
+    sweep().await.unwrap();
+    assert!(left().await.is_empty());
+    assert!(!stored(late).await.unwrap());
+
+    // All claims on one message have one time, however long storing them took.
+    slowed(&s, "gr_inbox").await;
+    let old = write(ids[0].clone()).await;
+    assert_eq!(times_of(&s, "gr_inbox", old).await, (2, 1));
+    sqlx::raw_sql("DROP TRIGGER test_slow ON gr_inbox")
+        .execute(&s.db)
+        .await
+        .unwrap();
+
+    // A claim an earlier build stored gets its time with the next start.
+    sqlx::raw_sql("ALTER TABLE gr_inbox DROP COLUMN accepted")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let db = s.db.clone();
+    let waits = || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM gr_inbox WHERE sequence=$1")
+            .bind(old)
+            .fetch_one(&db)
+    };
+    let s = restarted(s, None).await;
+    let age = "SELECT extract(epoch FROM now())::bigint-accepted FROM gr_inbox WHERE sequence=$1";
+    let ages: Vec<i64> = sqlx::query_scalar(age)
+        .bind(old)
+        .fetch_all(&s.db)
+        .await
+        .unwrap();
+    assert!(ages.len() == 2 && ages.iter().all(|age| (0..600).contains(age)));
+    // So does one that an earlier build stores after a rollback.
+    sqlx::query("DELETE FROM gr_inbox WHERE sequence=$1")
+        .bind(old)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let again = "INSERT INTO gr_inbox(account,sequence,held) SELECT unnest($1::text[]),$2,false";
+    sqlx::query(again)
+        .bind([account, &carl.device.credential.account].map(String::clone))
+        .bind(old)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    waited(&s, 30 * DAY - 60).await;
+    paranoid_server::sweep_messages(&s.db).await.unwrap();
+    assert_eq!(waits().await.unwrap(), 2);
+    waited(&s, 120).await;
+    paranoid_server::sweep_messages(&s.db).await.unwrap();
+    assert_eq!(waits().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_message_waits_by_its_own_age_also_when_the_clock_stepped_back() {
+    let s = server().await;
+    let anna = member(&s, "anna_step").await;
+    let boris = member(&s, "boris_step").await;
+    let account = &boris.device.credential.account;
+    let (_, first) = send_message(&s, &anna.device, account).await;
+    let (_, second) = send_message(&s, &anna.device, account).await;
+    sqlx::query("UPDATE ss_messages SET accepted=accepted-$1 WHERE sequence=$2")
+        .bind(46i64 * 86400)
+        .bind(second["sequence"].as_i64().unwrap())
+        .execute(&s.db)
+        .await
+        .unwrap();
+    paranoid_server::sweep_messages(&s.db).await.unwrap();
+    let left = waiting_for(&s, account).await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(json!(left[0].1), first["sequence"]);
+    // The record does not keep the time a message was accepted, nor does one
+    // that an earlier build delivered after a rollback.
+    let timed = |db: PgPool| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM ss_messages WHERE ciphertext IS NULL AND accepted IS NOT NULL",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    assert_eq!(timed(s.db.clone()).await, 0);
+    sqlx::query("UPDATE ss_messages SET ciphertext=NULL")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(timed(s.db.clone()).await, 1);
+    let s = restarted(s, None).await;
+    assert_eq!(timed(s.db.clone()).await, 0);
+}
+
+#[tokio::test]
+async fn what_waits_for_an_ended_account_goes_at_once() {
+    let s = server().await;
+    let anna = member(&s, "anna_end").await;
+    let main = anna.device.credential.account.clone();
+
+    // The recovery words on a new phone. The last member a group message
+    // waited for takes its content along.
+    let boris = member(&s, "boris_end").await;
+    let account = &boris.device.credential.account;
+    assert_eq!(send_message(&s, &anna.device, account).await.0, 200);
+    capable(&s, &[&anna, &boris]).await;
+    let create = group_create(&anna, group_state(&[&anna, &boris], &anna, History::Hidden));
+    let id = create.hash().unwrap();
+    let (status, v) = groups(&s, &anna, json!({"op":"create","change":create})).await;
+    assert_eq!(status, 200, "{v}");
+    let roster = roster_now(&s, &anna, &id).await;
+    let (frame, ciphertext) = group_frame(&id, &id, &roster, &anna, b"text");
+    let send = json!({"op":"send","group":id,"id":frame,"ciphertext":ciphertext});
+    let (status, v) = groups(&s, &anna, send).await;
+    assert_eq!(status, 200, "{v}");
+    let kept = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM gr_messages WHERE ciphertext IS NOT NULL",
+        )
+        .fetch_one(&s.db)
+    };
+    assert_eq!(kept().await.unwrap(), 1);
+    let (phone, _) = card_device();
+    let (status, v) = call(&s, &boris.user, &phone, Purpose::Replace, "1", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(waiting_for(&s, account).await, []);
+    assert_eq!(totals_of(&s, &main).await, (0, 0, 1));
+    assert_eq!(kept().await.unwrap(), 0);
+
+    // The registry names another phone.
+    let clara = member(&s, "clara_end").await;
+    let account = &clara.device.credential.account;
+    assert_eq!(send_message(&s, &anna.device, account).await.0, 200);
+    let feed = history_of(&s);
+    paranoid_server::registry_feed::pass(&s.db, &*feed)
+        .await
+        .unwrap();
+    s.registry.record(&recovered(&clara.user), 2);
+    let touched = ("clara-moved".into(), vec![record_of("clara_end")]);
+    s.registry.history.lock().unwrap().push(touched);
+    paranoid_server::registry_feed::pass(&s.db, &*feed)
+        .await
+        .unwrap();
+    assert_eq!(waiting_for(&s, account).await, []);
+
+    // The operator's command.
+    let dora = member(&s, "dora_end").await;
+    let account = &dora.device.credential.account;
+    assert_eq!(send_message(&s, &anna.device, account).await.0, 200);
+    let ban = paranoid_server::reports::ban(&s.db, "dora_end").await;
+    assert!(ban.unwrap());
+    assert_eq!(waiting_for(&s, account).await, []);
+
+    // Application SQL, or a build before this one: the next sweep sees to it.
+    let egon = member(&s, "egon_end").await;
+    let account = &egon.device.credential.account;
+    assert_eq!(send_message(&s, &anna.device, account).await.0, 200);
+    sqlx::query("UPDATE id_memberships SET state='banned' WHERE name='egon_end'")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    paranoid_server::sweep_messages(&s.db).await.unwrap();
+    assert_eq!(waiting_for(&s, account).await, []);
+    assert_eq!(totals_of(&s, &main).await, (0, 0, 4));
+    assert_eq!(totals_of(&s, "server").await, (0, 0, 4));
 }

@@ -41,6 +41,11 @@ const SENDER_RECORDS: i64 = 200_000;
 const SERVER_RECORDS: i64 = 5_000_000;
 /// How long a record without ciphertext is kept at the least (ADR-0077).
 const RECORD_SECONDS: i64 = 30 * 24 * 3600;
+/// How long a message waits for a member's phone (ADR-0084).
+pub(crate) const WAITING_SECONDS: i64 = 30 * 24 * 3600;
+/// Messages whose claims go under one hold of the `ss_meta` lock: each may
+/// have one for every member of its group.
+const CLAIM_PORTION: usize = 200;
 /// Records stamped or deleted under one hold of the `ss_meta` lock.
 const RECORD_PORTION: i64 = 10_000;
 /// After this no request sent before is taken any more: over the five minutes
@@ -69,7 +74,10 @@ const RECORD_INDEX_LOCK: i64 = 0x7061_7261_6772_6978;
 // build on a reference that is not held belongs to a phone that had
 // acknowledged when the message was sent, so running it again changes
 // nothing.
-pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS gr_groups(id TEXT PRIMARY KEY,head TEXT NOT NULL,admin TEXT NOT NULL,history TEXT NOT NULL CHECK(history IN('shown','hidden')),changes INTEGER NOT NULL CHECK(changes>0),state TEXT NOT NULL,created BIGINT NOT NULL CHECK(created>0)); CREATE TABLE IF NOT EXISTS gr_changes(group_id TEXT NOT NULL REFERENCES gr_groups(id) ON DELETE CASCADE,position INTEGER NOT NULL CHECK(position>=0),hash TEXT NOT NULL,change TEXT NOT NULL,PRIMARY KEY(group_id,position),UNIQUE(group_id,hash)); CREATE TABLE IF NOT EXISTS gr_members(group_id TEXT NOT NULL REFERENCES gr_groups(id) ON DELETE CASCADE,identity TEXT NOT NULL,PRIMARY KEY(group_id,identity)); CREATE INDEX IF NOT EXISTS gr_members_identity ON gr_members(identity); CREATE TABLE IF NOT EXISTS gr_welcomed(group_id TEXT NOT NULL REFERENCES gr_groups(id) ON DELETE CASCADE,account TEXT NOT NULL,PRIMARY KEY(group_id,account)); CREATE TABLE IF NOT EXISTS gr_messages(sequence BIGINT PRIMARY KEY CHECK(sequence>0),group_id TEXT NOT NULL REFERENCES gr_groups(id) ON DELETE CASCADE,sender TEXT NOT NULL,account TEXT NOT NULL,message_id TEXT NOT NULL,digest TEXT NOT NULL,size INTEGER NOT NULL CHECK(size BETWEEN 1 AND 16384),ciphertext BYTEA,UNIQUE(group_id,sender,message_id)); CREATE INDEX IF NOT EXISTS gr_messages_group ON gr_messages(group_id,sequence); CREATE TABLE IF NOT EXISTS gr_inbox(account TEXT NOT NULL,sequence BIGINT NOT NULL REFERENCES gr_messages(sequence) ON DELETE CASCADE,PRIMARY KEY(account,sequence)); CREATE TABLE IF NOT EXISTS gr_clients(account TEXT PRIMARY KEY,since BIGINT NOT NULL CHECK(since>0)); CREATE INDEX IF NOT EXISTS gr_messages_sender ON gr_messages(sender); CREATE INDEX IF NOT EXISTS gr_messages_kept ON gr_messages(sender) WHERE ciphertext IS NOT NULL; CREATE TABLE IF NOT EXISTS gr_meta(id SMALLINT PRIMARY KEY CHECK(id=1),records BIGINT NOT NULL CHECK(records>=0)); INSERT INTO gr_meta VALUES(1,0) ON CONFLICT DO NOTHING; ALTER TABLE gr_inbox ADD COLUMN IF NOT EXISTS held BOOLEAN NOT NULL DEFAULT false; UPDATE gr_inbox i SET held=true FROM gr_messages m WHERE m.sequence=i.sequence AND NOT i.held AND NOT EXISTS(SELECT 1 FROM gr_welcomed w WHERE w.group_id=m.group_id AND w.account=i.account); ALTER TABLE gr_groups ADD COLUMN IF NOT EXISTS for_call BOOLEAN NOT NULL DEFAULT false; CREATE INDEX IF NOT EXISTS gr_groups_for_call ON gr_groups(created) WHERE for_call; CREATE INDEX IF NOT EXISTS gr_inbox_sequence ON gr_inbox(sequence); ALTER TABLE gr_messages ADD COLUMN IF NOT EXISTS freed BIGINT; ALTER TABLE gr_meta ADD COLUMN IF NOT EXISTS mark BIGINT NOT NULL DEFAULT 0; ALTER TABLE gr_meta ADD COLUMN IF NOT EXISTS marked BIGINT NOT NULL DEFAULT 0; ALTER TABLE gr_messages ADD COLUMN IF NOT EXISTS attachment BOOLEAN NOT NULL DEFAULT false; ALTER TABLE gr_members ADD COLUMN IF NOT EXISTS joined INTEGER NOT NULL DEFAULT 0";
+// The claims already there get the time of the first start with `accepted`,
+// without a rewrite of the table, since the default is the same for all of
+// them; what an older build stores after a rollback gets its own.
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS gr_groups(id TEXT PRIMARY KEY,head TEXT NOT NULL,admin TEXT NOT NULL,history TEXT NOT NULL CHECK(history IN('shown','hidden')),changes INTEGER NOT NULL CHECK(changes>0),state TEXT NOT NULL,created BIGINT NOT NULL CHECK(created>0)); CREATE TABLE IF NOT EXISTS gr_changes(group_id TEXT NOT NULL REFERENCES gr_groups(id) ON DELETE CASCADE,position INTEGER NOT NULL CHECK(position>=0),hash TEXT NOT NULL,change TEXT NOT NULL,PRIMARY KEY(group_id,position),UNIQUE(group_id,hash)); CREATE TABLE IF NOT EXISTS gr_members(group_id TEXT NOT NULL REFERENCES gr_groups(id) ON DELETE CASCADE,identity TEXT NOT NULL,PRIMARY KEY(group_id,identity)); CREATE INDEX IF NOT EXISTS gr_members_identity ON gr_members(identity); CREATE TABLE IF NOT EXISTS gr_welcomed(group_id TEXT NOT NULL REFERENCES gr_groups(id) ON DELETE CASCADE,account TEXT NOT NULL,PRIMARY KEY(group_id,account)); CREATE TABLE IF NOT EXISTS gr_messages(sequence BIGINT PRIMARY KEY CHECK(sequence>0),group_id TEXT NOT NULL REFERENCES gr_groups(id) ON DELETE CASCADE,sender TEXT NOT NULL,account TEXT NOT NULL,message_id TEXT NOT NULL,digest TEXT NOT NULL,size INTEGER NOT NULL CHECK(size BETWEEN 1 AND 16384),ciphertext BYTEA,UNIQUE(group_id,sender,message_id)); CREATE INDEX IF NOT EXISTS gr_messages_group ON gr_messages(group_id,sequence); CREATE TABLE IF NOT EXISTS gr_inbox(account TEXT NOT NULL,sequence BIGINT NOT NULL REFERENCES gr_messages(sequence) ON DELETE CASCADE,PRIMARY KEY(account,sequence)); CREATE TABLE IF NOT EXISTS gr_clients(account TEXT PRIMARY KEY,since BIGINT NOT NULL CHECK(since>0)); CREATE INDEX IF NOT EXISTS gr_messages_sender ON gr_messages(sender); CREATE INDEX IF NOT EXISTS gr_messages_kept ON gr_messages(sender) WHERE ciphertext IS NOT NULL; CREATE TABLE IF NOT EXISTS gr_meta(id SMALLINT PRIMARY KEY CHECK(id=1),records BIGINT NOT NULL CHECK(records>=0)); INSERT INTO gr_meta VALUES(1,0) ON CONFLICT DO NOTHING; ALTER TABLE gr_inbox ADD COLUMN IF NOT EXISTS held BOOLEAN NOT NULL DEFAULT false; UPDATE gr_inbox i SET held=true FROM gr_messages m WHERE m.sequence=i.sequence AND NOT i.held AND NOT EXISTS(SELECT 1 FROM gr_welcomed w WHERE w.group_id=m.group_id AND w.account=i.account); ALTER TABLE gr_groups ADD COLUMN IF NOT EXISTS for_call BOOLEAN NOT NULL DEFAULT false; CREATE INDEX IF NOT EXISTS gr_groups_for_call ON gr_groups(created) WHERE for_call; CREATE INDEX IF NOT EXISTS gr_inbox_sequence ON gr_inbox(sequence); ALTER TABLE gr_inbox ADD COLUMN IF NOT EXISTS accepted BIGINT NOT NULL DEFAULT extract(epoch FROM now())::bigint; ALTER TABLE gr_messages ADD COLUMN IF NOT EXISTS freed BIGINT; ALTER TABLE gr_meta ADD COLUMN IF NOT EXISTS mark BIGINT NOT NULL DEFAULT 0; ALTER TABLE gr_meta ADD COLUMN IF NOT EXISTS marked BIGINT NOT NULL DEFAULT 0; ALTER TABLE gr_messages ADD COLUMN IF NOT EXISTS attachment BOOLEAN NOT NULL DEFAULT false; ALTER TABLE gr_members ADD COLUMN IF NOT EXISTS joined INTEGER NOT NULL DEFAULT 0";
 
 fn now() -> i64 {
     std::time::SystemTime::now()
@@ -1009,7 +1017,8 @@ async fn get(
     }
     Ok(Outcome::of(
         json!({"group":id,"head":g.head,"count":g.changes,"from":from,
-        "changes":changes,"next":Value::Null,"members":members,"roster":digest}),
+        "changes":changes,"next":Value::Null,"members":members,"roster":digest,
+        "drops_unfetched":true}),
     ))
 }
 
@@ -1162,10 +1171,11 @@ async fn send(
     {
         return Err(Failure(StatusCode::INSUFFICIENT_STORAGE, "quota_exceeded"));
     }
-    let sequence: i64 =
-        sqlx::query_scalar("UPDATE ss_meta SET sequence=sequence+1 WHERE id=1 RETURNING sequence")
-            .fetch_one(&mut *conn)
-            .await?;
+    // One time for every member's claim: they also go together
+    // (`sweep_unfetched`).
+    let (sequence, accepted): (i64, i64) = sqlx::query_as("UPDATE ss_meta SET sequence=sequence+1 WHERE id=1 RETURNING sequence,extract(epoch FROM clock_timestamp())::bigint")
+        .fetch_one(&mut *conn)
+        .await?;
     sqlx::query("UPDATE gr_meta SET records=records+1 WHERE id=1")
         .execute(&mut *conn)
         .await?;
@@ -1244,10 +1254,11 @@ async fn send(
         .bind(&account)
         .fetch_one(&mut *conn)
         .await?;
-        sqlx::query("INSERT INTO gr_inbox(account,sequence,held) VALUES($1,$2,$3)")
+        sqlx::query("INSERT INTO gr_inbox(account,sequence,held,accepted) VALUES($1,$2,$3,$4)")
             .bind(&account)
             .bind(sequence)
             .bind(!welcomed)
+            .bind(accepted)
             .execute(&mut *conn)
             .await?;
         if welcomed {
@@ -1363,16 +1374,8 @@ pub(crate) async fn forget(
     .bind(identity)
     .execute(&mut *conn)
     .await?;
-    // This also runs on the tables of an older build: from the command line,
-    // and at start before `SCHEMA`.
-    let noted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.gr_messages') AND attname='freed' AND NOT attisdropped)")
-        .fetch_one(&mut *conn)
-        .await?;
-    if !noted {
-        sqlx::query("ALTER TABLE gr_messages ADD COLUMN IF NOT EXISTS freed BIGINT")
-            .execute(&mut *conn)
-            .await?;
-    }
+    // This also runs at start before `SCHEMA`.
+    note_freed(conn).await?;
     sqlx::query("UPDATE gr_messages SET ciphertext=NULL,freed=$2 WHERE sender=$1 AND ciphertext IS NOT NULL")
         .bind(identity)
         .bind(now())
@@ -1395,6 +1398,76 @@ pub(crate) async fn sweep(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
         .await?;
     drop_fetched(&mut tx, None).await?;
     tx.commit().await
+}
+
+/// The column `freed` of `gr_messages`, where an operator's command meets the
+/// tables of a build from before it.
+async fn note_freed(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    let noted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.gr_messages') AND attname='freed' AND NOT attisdropped)")
+        .fetch_one(&mut *conn)
+        .await?;
+    if !noted {
+        sqlx::query("ALTER TABLE gr_messages ADD COLUMN IF NOT EXISTS freed BIGINT")
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// As `drop_fetched`, only among the messages with these sequences.
+async fn drop_unclaimed(conn: &mut PgConnection, sequences: &[i64]) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE gr_messages m SET ciphertext=NULL,freed=$2 FROM gr_groups g WHERE m.sequence=ANY($1) AND g.id=m.group_id AND g.history='hidden' AND m.ciphertext IS NOT NULL AND NOT EXISTS(SELECT 1 FROM gr_inbox i WHERE i.sequence=m.sequence)")
+        .bind(sequences)
+        .bind(now())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// The account ended: no group message waits for it any more. Also on the
+/// tables of an older build, or without any.
+pub(crate) async fn discard(conn: &mut PgConnection, account: &str) -> Result<(), sqlx::Error> {
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass('public.gr_inbox') IS NOT NULL")
+        .fetch_one(&mut *conn)
+        .await?;
+    if !exists {
+        return Ok(());
+    }
+    let claimed: Vec<i64> =
+        sqlx::query_scalar("DELETE FROM gr_inbox WHERE account=$1 RETURNING sequence")
+            .bind(account)
+            .fetch_all(&mut *conn)
+            .await?;
+    if claimed.is_empty() {
+        return Ok(());
+    }
+    note_freed(conn).await?;
+    drop_unclaimed(conn, &claimed).await
+}
+
+/// Every hour (`message_store::sweep_unfetched`): what by `at` waited for a
+/// member's phone for `WAITING_SECONDS` waits for it no longer, and what nobody else waits for loses its ciphertext in a
+/// group that hides its history. Looked up without the `ss_meta` lock and
+/// done under it in portions, the oldest first.
+pub(crate) async fn sweep_unfetched(pool: &sqlx::PgPool, at: i64) -> Result<(), sqlx::Error> {
+    let cut = at - WAITING_SECONDS;
+    let found: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT sequence FROM gr_inbox WHERE accepted<=$1 ORDER BY sequence",
+    )
+    .bind(cut)
+    .fetch_all(pool)
+    .await?;
+    for portion in found.chunks(CLAIM_PORTION) {
+        let mut tx = locked(pool).await?;
+        sqlx::query("DELETE FROM gr_inbox WHERE sequence=ANY($1) AND accepted<=$2")
+            .bind(portion)
+            .bind(cut)
+            .execute(&mut *tx)
+            .await?;
+        drop_unclaimed(&mut tx, portion).await?;
+        tx.commit().await?;
+    }
+    Ok(())
 }
 
 /// A record that may go (ADR-0077): its ciphertext went by `$1`, and no

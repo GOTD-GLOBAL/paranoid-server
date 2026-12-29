@@ -8,6 +8,12 @@
 //! an exact retry of the sender is answered with its sequence whenever it
 //! comes.
 //!
+//! What nobody fetched does not wait for good (ADR-0084): its ciphertext goes
+//! `WAITING_SECONDS` after the message was accepted, and at once when the
+//! recipient's account ends (`discard`). `sweep_unfetched` sees to the first,
+//! and to the second where an account was ended by something else than this
+//! server.
+//!
 //! A record goes 30 days after its ciphertext (`sweep_records`, ADR-0077)
 //! when its recipient's app passes over a message that comes again, or the
 //! recipient serves no more. Nothing the server sees proves that a sender has
@@ -57,6 +63,14 @@ pub(crate) const SERVER_BYTES: i64 = 256 << 20;
 /// group messages.
 pub(crate) const SENDER_RECORDS: i64 = 200_000;
 pub(crate) const SERVER_RECORDS: i64 = 5_000_000;
+/// How long a message waits for its recipient's phone (ADR-0084): longer than
+/// a group message (`groups::WAITING_SECONDS`), whose key it may carry. The
+/// sender uses a group session for seven days after that; the other eight are
+/// for a group message that was long on its way.
+const WAITING_SECONDS: i64 = 45 * 24 * 3600;
+const _: () = assert!(WAITING_SECONDS >= crate::groups::WAITING_SECONDS + 15 * 24 * 3600);
+/// How many messages the sweep frees under the `ss_meta` lock at a time.
+const PORTION: usize = 1000;
 /// How long a record without ciphertext is kept at the least (ADR-0077).
 const RECORD_SECONDS: i64 = 30 * 24 * 3600;
 /// How many records are deleted under one hold of the `ss_meta` lock.
@@ -69,7 +83,11 @@ const RECORD_PORTION: i64 = 10_000;
 /// dropped. The index of `sweep_records` is made here once, in seconds also
 /// at the bound of records: made beside the server, its build and the
 /// `ALTER TABLE` of a start that meets it would wait for each other.
-const SCHEMA: &str = "ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS digest BYTEA, ADD COLUMN IF NOT EXISTS size INTEGER, ADD COLUMN IF NOT EXISTS delivered BIGINT, ALTER COLUMN ciphertext DROP NOT NULL; UPDATE ss_messages SET digest=sha256(ciphertext),size=octet_length(ciphertext) WHERE digest IS NULL AND ciphertext IS NOT NULL; CREATE INDEX IF NOT EXISTS ss_messages_waiting ON ss_messages(recipient,sequence) WHERE ciphertext IS NOT NULL; CREATE TABLE IF NOT EXISTS ss_message_totals(sender TEXT PRIMARY KEY,rows BIGINT NOT NULL CHECK(rows>=0),bytes BIGINT NOT NULL CHECK(bytes>=0),records BIGINT NOT NULL CHECK(records>=0)); ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS request BYTEA, ADD COLUMN IF NOT EXISTS record BOOLEAN NOT NULL DEFAULT true; DO $$BEGIN IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='ss_messages'::regclass AND contype='p' AND array_length(conkey,1)=1) THEN ALTER TABLE ss_messages DROP CONSTRAINT ss_messages_pkey, DROP CONSTRAINT ss_messages_sender_message_id_key, ADD PRIMARY KEY(sequence,recipient), ADD UNIQUE(sender,message_id,recipient); END IF; END$$; DELETE FROM ss_messages WHERE NOT record AND ciphertext IS NULL; CREATE TABLE IF NOT EXISTS ss_repeat_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account)); CREATE INDEX IF NOT EXISTS ss_messages_delivered ON ss_messages(recipient,delivered,sequence) WHERE ciphertext IS NULL AND request IS NULL";
+/// What comes after it is about the time of acceptance: what an older build
+/// stores gets it by default, what waits without one gets the time of this
+/// start, and what an older build delivered loses it. The claims on group messages (`groups::SCHEMA`) begin their time in the same
+/// transaction, so that no key among the 1:1 messages is older than they are.
+const SCHEMA: &str = "ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS digest BYTEA, ADD COLUMN IF NOT EXISTS size INTEGER, ADD COLUMN IF NOT EXISTS delivered BIGINT, ALTER COLUMN ciphertext DROP NOT NULL; UPDATE ss_messages SET digest=sha256(ciphertext),size=octet_length(ciphertext) WHERE digest IS NULL AND ciphertext IS NOT NULL; CREATE INDEX IF NOT EXISTS ss_messages_waiting ON ss_messages(recipient,sequence) WHERE ciphertext IS NOT NULL; CREATE TABLE IF NOT EXISTS ss_message_totals(sender TEXT PRIMARY KEY,rows BIGINT NOT NULL CHECK(rows>=0),bytes BIGINT NOT NULL CHECK(bytes>=0),records BIGINT NOT NULL CHECK(records>=0)); ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS request BYTEA, ADD COLUMN IF NOT EXISTS record BOOLEAN NOT NULL DEFAULT true; DO $$BEGIN IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='ss_messages'::regclass AND contype='p' AND array_length(conkey,1)=1) THEN ALTER TABLE ss_messages DROP CONSTRAINT ss_messages_pkey, DROP CONSTRAINT ss_messages_sender_message_id_key, ADD PRIMARY KEY(sequence,recipient), ADD UNIQUE(sender,message_id,recipient); END IF; END$$; DELETE FROM ss_messages WHERE NOT record AND ciphertext IS NULL; CREATE TABLE IF NOT EXISTS ss_repeat_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account)); CREATE INDEX IF NOT EXISTS ss_messages_delivered ON ss_messages(recipient,delivered,sequence) WHERE ciphertext IS NULL AND request IS NULL; ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS accepted BIGINT, ALTER COLUMN accepted SET DEFAULT extract(epoch FROM now())::bigint; UPDATE ss_messages SET accepted=CASE WHEN ciphertext IS NOT NULL THEN extract(epoch FROM now())::bigint END WHERE (ciphertext IS NULL)<>(accepted IS NULL); ALTER TABLE IF EXISTS gr_inbox ADD COLUMN IF NOT EXISTS accepted BIGINT NOT NULL DEFAULT extract(epoch FROM now())::bigint";
 
 /// Messages and bytes that wait, and records kept.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -274,10 +292,10 @@ pub(crate) async fn store(
             "quota_exceeded",
         ));
     }
-    let sequence: i64 =
-        sqlx::query_scalar("UPDATE ss_meta SET sequence=sequence+1 WHERE id=1 RETURNING sequence")
-            .fetch_one(&mut *conn)
-            .await?;
+    // One time for all copies: they also go together (`sweep_unfetched`).
+    let (sequence, accepted): (i64, i64) = sqlx::query_as("UPDATE ss_meta SET sequence=sequence+1 WHERE id=1 RETURNING sequence,extract(epoch FROM clock_timestamp())::bigint")
+        .fetch_one(&mut *conn)
+        .await?;
     for (index, (recipient, bytes)) in copies.iter().copied().enumerate() {
         let (a, b) = if sender < recipient {
             (sender, recipient)
@@ -289,7 +307,7 @@ pub(crate) async fn store(
             .bind(b)
             .execute(&mut *conn)
             .await?;
-        sqlx::query("INSERT INTO ss_messages(sequence,sender,recipient,message_id,ciphertext,first_account,second_account,digest,size,request,record) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
+        sqlx::query("INSERT INTO ss_messages(sequence,sender,recipient,message_id,ciphertext,first_account,second_account,digest,size,request,record,accepted) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
             .bind(sequence)
             .bind(sender)
             .bind(recipient)
@@ -301,6 +319,7 @@ pub(crate) async fn store(
             .bind(bytes.len() as i32)
             .bind(&request)
             .bind(index == 0)
+            .bind(accepted)
             .execute(&mut *conn)
             .await?;
     }
@@ -314,12 +333,33 @@ pub(crate) async fn store(
     Ok(sequence)
 }
 
-/// What waited for a recipient up to a sequence loses its ciphertext: the
-/// messages and bytes freed of each sender, and the sequences of the copies
-/// that are not records.
-const FREE: &str = "WITH freed AS (UPDATE ss_messages SET ciphertext=NULL,delivered=extract(epoch FROM clock_timestamp())::bigint WHERE recipient=$1 AND sequence<=$2 AND ciphertext IS NOT NULL RETURNING sender,size,sequence,record) SELECT sender,count(*),coalesce(sum(size),0)::bigint,coalesce(array_agg(sequence) FILTER(WHERE NOT record),'{}') FROM freed GROUP BY sender";
-/// The same in a table that holds no copies yet (`holds_copies`).
-const FREE_WITHOUT_COPIES: &str = "WITH freed AS (UPDATE ss_messages SET ciphertext=NULL,delivered=extract(epoch FROM clock_timestamp())::bigint WHERE recipient=$1 AND sequence<=$2 AND ciphertext IS NOT NULL RETURNING sender,size) SELECT sender,count(*),coalesce(sum(size),0)::bigint,'{}'::bigint[] FROM freed GROUP BY sender";
+/// What waited loses its ciphertext, and what else `$clear` names: the
+/// messages and bytes freed of each sender, and the recipients and sequences of the
+/// copies that are not records (`$copies`, from the column `$record`).
+macro_rules! freed {
+    ($which:literal, $clear:literal, $record:literal, $copies:literal) => {
+        concat!("WITH freed AS (UPDATE ss_messages SET ciphertext=NULL,", $clear, "delivered=extract(epoch FROM clock_timestamp())::bigint WHERE ", $which, " AND ciphertext IS NOT NULL RETURNING sender,recipient,size,sequence", $record, ") SELECT sender,count(*),coalesce(sum(size),0)::bigint,", $copies, " FROM freed GROUP BY sender")
+    };
+    ($which:literal, $clear:literal) => {
+        freed!($which, $clear, ",record", "coalesce(array_agg(recipient ORDER BY recipient,sequence) FILTER(WHERE NOT record),'{}'),coalesce(array_agg(sequence ORDER BY recipient,sequence) FILTER(WHERE NOT record),'{}')")
+    };
+}
+/// Everything for a recipient up to a sequence.
+const FREE: &str = freed!("recipient=$1 AND sequence<=$2", "accepted=NULL,");
+/// The messages for these recipients with these sequences, in pairs.
+const FREE_THESE: &str = freed!(
+    "(recipient,sequence) IN (SELECT * FROM unnest($1::text[],$2::bigint[]))",
+    "accepted=NULL,"
+);
+/// As `FREE`, in a table without times of acceptance (before release 55).
+const FREE_UNTIMED: &str = freed!("recipient=$1 AND sequence<=$2", "");
+/// As `FREE_UNTIMED`, in a table that holds no copies yet either.
+const FREE_WITHOUT_COPIES: &str = freed!(
+    "recipient=$1 AND sequence<=$2",
+    "",
+    "",
+    "'{}'::text[],'{}'::bigint[]"
+);
 
 /// The recipient's phone has stored everything up to `after`: the ciphertext
 /// of what waited for it up to there is deleted and stops counting. The
@@ -332,12 +372,24 @@ pub(crate) async fn acknowledge(
     free(conn, FREE, recipient, after).await
 }
 
-/// Nobody will read what waits for `recipient`: all of it is freed. Also for
-/// an operator's command on a database from before copies.
+/// Nobody will read what waits for `recipient`: all of it is freed, and it
+/// gives up its claims on group messages. Also for an operator's command on a
+/// database that no server of this release has opened yet. One from before
+/// this store has no totals; its first `sweep_unfetched` frees it.
 pub(crate) async fn discard(conn: &mut PgConnection, recipient: &str) -> Result<(), sqlx::Error> {
-    let query = match holds_copies(conn).await? {
-        true => FREE,
-        false => FREE_WITHOUT_COPIES,
+    let (counted, timed): (bool, bool) = sqlx::query_as("SELECT to_regclass('public.ss_message_totals') IS NOT NULL,EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.ss_messages') AND attname='accepted' AND NOT attisdropped)")
+        .fetch_one(&mut *conn)
+        .await?;
+    crate::groups::discard(conn, recipient).await?;
+    if !counted {
+        return Ok(());
+    }
+    let query = if timed {
+        FREE
+    } else if holds_copies(conn).await? {
+        FREE_UNTIMED
+    } else {
+        FREE_WITHOUT_COPIES
     };
     free(conn, query, recipient, i64::MAX).await
 }
@@ -348,40 +400,73 @@ async fn free(
     recipient: &str,
     after: i64,
 ) -> Result<(), sqlx::Error> {
-    let freed: Vec<(String, i64, i64, Vec<i64>)> = sqlx::query_as(query)
-        .bind(recipient)
-        .bind(after)
-        .fetch_all(&mut *conn)
+    let freed = sqlx::query_as(query).bind(recipient).bind(after);
+    let freed = freed.fetch_all(&mut *conn).await?;
+    settle(conn, freed).await
+}
+
+/// Every hour: frees what has waited for `WAITING_SECONDS`, and what waits for
+/// an account that ended without `discard`. With `grouped`, group messages past
+/// their time go first, by the same moment, and if that fails nothing goes: a
+/// key they need may be among the 1:1 messages. Which messages go is looked up
+/// without the `ss_meta` lock, and they are freed under it in portions, the
+/// oldest first, so that requests go on in between.
+pub(crate) async fn sweep_unfetched(pool: &PgPool, grouped: bool) -> Result<(), sqlx::Error> {
+    // One moment for every message: two of the same age go together.
+    let now: i64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
+        .fetch_one(pool)
         .await?;
+    if grouped {
+        crate::groups::sweep_unfetched(pool, now).await?;
+    }
+    let found: Vec<(String, i64)> = sqlx::query_as("SELECT m.recipient,m.sequence FROM ss_messages m JOIN ss_accounts a ON a.account=m.recipient WHERE m.ciphertext IS NOT NULL AND (a.mode='revoked' OR m.accepted<=$1) ORDER BY m.sequence")
+        .bind(now - WAITING_SECONDS)
+        .fetch_all(pool)
+        .await?;
+    for portion in found.chunks(PORTION) {
+        let (recipients, sequences): (Vec<&str>, Vec<i64>) =
+            portion.iter().map(|(who, at)| (who.as_str(), *at)).unzip();
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT id FROM ss_meta WHERE id=1 FOR UPDATE")
+            .execute(&mut *tx)
+            .await?;
+        let freed = sqlx::query_as(FREE_THESE).bind(recipients).bind(sequences);
+        let freed = freed.fetch_all(&mut *tx).await?;
+        settle(&mut tx, freed).await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+/// What one sender's freed messages come to (`freed!`).
+type Freed = (String, i64, i64, Vec<String>, Vec<i64>);
+
+/// What was freed stops counting, and the copies that are not records go.
+async fn settle(conn: &mut PgConnection, freed: Vec<Freed>) -> Result<(), sqlx::Error> {
     if freed.is_empty() {
         return Ok(());
     }
-    let (mut rows, mut bytes, mut copies) = (0i64, 0i64, Vec::new());
-    for (sender, count, size, sequences) in freed {
-        rows += count;
-        bytes += size;
+    let (mut senders, mut rows, mut bytes) = (vec![SERVER.to_owned()], vec![0i64], vec![0i64]);
+    let (mut recipients, mut copies) = (Vec::new(), Vec::new());
+    for (sender, count, size, to, sequences) in freed {
+        rows[0] += count;
+        bytes[0] += size;
+        senders.push(sender);
+        rows.push(count);
+        bytes.push(size);
+        recipients.extend(to);
         copies.extend(sequences);
-        forget(conn, &sender, count, size).await?;
     }
     if !copies.is_empty() {
-        sqlx::query("DELETE FROM ss_messages WHERE recipient=$1 AND sequence=ANY($2)")
-            .bind(recipient)
+        sqlx::query("DELETE FROM ss_messages WHERE (recipient,sequence) IN (SELECT * FROM unnest($1::text[],$2::bigint[]))")
+            .bind(recipients)
             .bind(copies)
             .execute(&mut *conn)
             .await?;
     }
-    forget(conn, SERVER, rows, bytes).await
-}
-
-async fn forget(
-    conn: &mut PgConnection,
-    sender: &str,
-    rows: i64,
-    bytes: i64,
-) -> Result<(), sqlx::Error> {
     // The totals never go below zero, even if they were counted wrong.
-    sqlx::query("UPDATE ss_message_totals SET rows=greatest(rows-$2,0),bytes=greatest(bytes-$3,0) WHERE sender=$1")
-        .bind(sender)
+    sqlx::query("UPDATE ss_message_totals t SET rows=greatest(t.rows-f.rows,0),bytes=greatest(t.bytes-f.bytes,0) FROM unnest($1::text[],$2::bigint[],$3::bigint[]) AS f(sender,rows,bytes) WHERE t.sender=f.sender")
+        .bind(senders)
         .bind(rows)
         .bind(bytes)
         .execute(&mut *conn)

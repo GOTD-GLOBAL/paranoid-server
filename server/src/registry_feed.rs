@@ -308,7 +308,8 @@ async fn locked(pool: &PgPool) -> Result<Locked, sqlx::Error> {
 }
 
 /// Ends a transport account: it authenticates nothing and receives nothing
-/// any more. Returns whether it was still active.
+/// any more, and what waited for it is deleted (ADR-0084). Returns whether it
+/// was still active.
 pub(crate) async fn revoke(conn: &mut PgConnection, account: &str) -> Result<bool, sqlx::Error> {
     let changed =
         sqlx::query("UPDATE ss_accounts SET mode='revoked' WHERE account=$1 AND mode<>'revoked'")
@@ -320,6 +321,7 @@ pub(crate) async fn revoke(conn: &mut PgConnection, account: &str) -> Result<boo
         .bind(account)
         .execute(&mut *conn)
         .await?;
+    crate::message_store::discard(&mut *conn, account).await?;
     for (table, delete) in [
         (
             "public.ss_push_tokens",
