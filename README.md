@@ -85,7 +85,7 @@ Requires Rust 1.98, and PostgreSQL 16 to run. Configuration is described in
 I would be very grateful for your help with testing.
 
 - **Android.** The app is in Google Play, and the APK is in Releases: [how to install](#install-the-app-android).
-- **iPhone.** Testing in TestFlight is invite-only for now. You can leave a request at [paranoid.global](https://paranoid.global/en/#signup).
+- **iPhone.** The app is in the [App Store](https://apps.apple.com/app/id6833500837).
 - **Server.** You need a clean x86-64 VPS with Debian 13 or Ubuntu 24.04 and a public IPv4 address (more in the section on your own server above). The app installs the server on it by itself, with one button. Or join our test server in Germany: open this [invitation](https://paranoid.global/j#1/77.216.209.62:38444/a5c9c49df82401407105815b4eb29da06ccc7c0835be1cdecd78d72cfade487a/a19475a46e475c421494e3d87789617a) on a phone with the app. You can find me there under the nickname @advixer.
 
 If you have a team of 20-30 people, try discussing one ordinary work task in ParanoID for a week. Start with something that has no confidential data. And if on the second day everyone goes back to their usual messenger, tell us in [Issues](https://github.com/GOTD-GLOBAL/paranoid-server/issues) what you were trying to do in ParanoID at that moment. That helps me a lot.
