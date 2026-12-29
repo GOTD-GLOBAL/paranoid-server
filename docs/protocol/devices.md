@@ -445,8 +445,8 @@ before its own went out does not repeat it.
 ### Which form a message takes
 
 A message goes to all devices when the phone's person or the contact has a
-list, also one of the contact that is only known to exist, and always from a
-linked device. Otherwise it stays the plain message
+list, also one of the contact that is only known to exist, always from a
+linked device, and from every phone that told its server that it reads lists (`devices_declared_v1`): where neither person has a list that is one copy for the contact's main phone, and the server's answer to it (`devices_changed`) is how the phone learns of a device the contact linked since. Otherwise it stays the plain message
 that every app reads.
 
 While the contact's app reads no lists (`recipient_unsupported`), the main
@@ -499,8 +499,8 @@ taken (`local_state_full`).
 | `copies_changed_v1 {id}` | the answer was `devices_changed` and its lists were taken: the message is encrypted anew at its next turn, unless the lists held name the very devices it was encrypted for (`devices_same`) |
 | `copies_plain_v1 {id}` | the answer was `recipient_unsupported`: the message takes the plain form, and what waits behind it or is written later does so at its own `copies_prepare_v1`, so that the order stays, also behind copies for the person's own devices alone while the conversation has a place for its copy apart (the places for deletions stay free); on a linked device each that waits is refused. |
 | `refused_v2 {id}` | it was refused for good: a text stays as not sent, a change or a reaction is undone, a change with the later ones of the same message, which are not sent in either form; the copy apart of a refused plain message goes with it |
-| `copies_retry_v1 {}` | at each start of the app: contacts with an older app may have a newer one |
-| `devices_declared_v1 {}` | the mark that this phone tells its server that it reads lists; a build from before it refuses the state |
+| `copies_retry_v1 {}` | at each start of the app, and each hour after it when the engine sends: contacts with an older app may have a newer one; the view's `older_apps` says whether any conversation, also one that is not shown, has such a contact |
+| `devices_declared_v1 {}` | the mark that this phone tells its server that it reads lists, taken also when the store is full; a build from before it refuses the state |
 
 `sign_session_v2` signs `devices_message` for a message prepared
 (`not_prepared`) and `devices_capable` only after the mark
