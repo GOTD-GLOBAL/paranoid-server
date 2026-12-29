@@ -42,8 +42,8 @@ engine).
   the name cannot be reached (no address, no connection, or no TLS session
   with the pin under the name) does the engine send the request to the
   registrar's old address, its IP address, with the same pin
-  (`net::Http::registrar`); a request that reached a server, also one it
-  turned away with `429 ingress_limit`, is never sent to the other address.
+  (`net::Http::registrar`). Only when neither can be reached does it go through a relay (ADR-0093): the engine looks up the IPv4 addresses (A records) of `registrar-relay.paranoid.global`, takes the first two, reaches each as it reaches any IPv4 host (IPv6-only networks, above), and opens the registrar's own TLS session there, under the registrar's name and pin. It tries the second only while no such session stands through the first; the relay that last left a request of this run unanswered is the second. The way that answered goes first for the later requests of the same registration, recovery or change; the next one starts at the name. A request that reached a server, also one it
+  turned away with `429 ingress_limit`, is never sent another way.
 - JSON bodies are strict: unknown or duplicate fields are rejected.
 - `LP(...)` is the concatenation of UTF-8 fields, each prefixed with its byte
   length as a 32-bit big-endian integer. Every signed transcript is an `LP`.

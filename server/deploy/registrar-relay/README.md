@@ -56,10 +56,11 @@ paranoid-registrar-relay check <hex> <ipv4>:38444
 
 ## Adding, moving and removing a relay
 
-By ADR-0093 (decision 2) phones are to find relays by the records of
-`registrar-relay.paranoid.global`, one address or two. No app does so yet:
-the engine does not look that name up, so its records change nothing for
-any phone until a build that does is out. The steps below are for then.
+By ADR-0093 (decision 2) phones find relays by the records of
+`registrar-relay.paranoid.global`, one IPv4 address (A record) or two and
+no IPv6 address: a relay listens on IPv4 alone. Builds with that
+decision look the name up when they cannot reach the registrar directly;
+earlier builds do not know it, and its records change nothing for them.
 
 - **Adding or moving:** install and start the relay on the new host, then
   put its address into the name's records. When moving, take the old address
