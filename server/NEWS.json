@@ -467,5 +467,24 @@
         "Когда публичный узел Solana не отдаёт историю реестра, никто не может подключиться, пока он не заработает."
       ]
     }
+  },
+  {
+    "release": 54,
+    "new": {
+      "en": [
+        "Where only one public Solana node gets through, the server still checks nicknames: it also asks the project's copies."
+      ],
+      "ru": [
+        "Сервер проверяет ники и там, где отвечает только один публичный узел Solana: он спрашивает ещё и копии реестра проекта."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "Where only one public Solana node gets through, the server may let nobody in when it has to re-read records."
+      ],
+      "ru": [
+        "Где доходит только один публичный узел Solana, сервер может никого не впускать, когда ему надо перечитать записи."
+      ]
+    }
   }
 ]

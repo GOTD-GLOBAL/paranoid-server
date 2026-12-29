@@ -1909,9 +1909,9 @@ impl SolanaRegistry {
     /// (`registry_service::as_answered`), and the public endpoint's own
     /// answer is the one checked and used. Two public endpoints still
     /// suffice without it; the service alone never does, and with a single
-    /// public endpoint, which is taken alone, it adds nothing. Only a
-    /// login's reader asks it: the feed follows the endpoints as before.
-    /// After `with_mirrors`, before `paced`.
+    /// public endpoint, which is taken alone, it adds nothing. The feed's
+    /// reader asks it too, for the records it reads (ADR-0094); the history
+    /// is the first endpoint's alone. After `with_mirrors`, before `paced`.
     pub fn with_service(
         mut self,
         instances: &[paranoid_key_protocol::network::RegistryService],
@@ -1930,6 +1930,10 @@ impl SolanaRegistry {
             self.clients
                 .push(crate::pinned_tls::client(instance.pin, FEED_BUDGET)?);
             self.urls.push(instance.url.into());
+        }
+        if let Some(feeder) = self.feeder.as_mut() {
+            feeder.urls = self.urls.clone();
+            feeder.clients = self.clients.clone();
         }
         Ok(self)
     }
@@ -2027,7 +2031,9 @@ impl SolanaRegistry {
     /// public endpoint is done and none was kept: no outcome can rest on
     /// them alone. `Busy`
     /// when there is none and pacing held back a request, `Unavailable`
-    /// otherwise.
+    /// otherwise. An instance of the service is asked for a reading of
+    /// accounts in parts where it names more than the service takes
+    /// (`in_parts`).
     async fn ask_all<T>(
         &self,
         method: &str,
@@ -2039,12 +2045,19 @@ impl SolanaRegistry {
         let voice = self.voice;
         let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
         let request = &request;
+        let parts = match method {
+            "getMultipleAccounts" => self.parts(&params),
+            _ => None,
+        };
+        let parts = parts.as_deref();
         // Whether pacing let a request to a public endpoint go. Where the
         // service cannot decide alone, its instances spend nothing of
-        // their own pacing until one did.
+        // their own pacing until one did. The feed's reader waits for its
+        // turn at every endpoint, so there nothing holds an instance back.
         let public_sent = std::sync::atomic::AtomicBool::new(false);
         let public_sent = &public_sent;
-        let gated = public_kept.is_some();
+        let gated = public_kept.is_some() && !self.waits;
+        let params = &params;
         let mut calls: Vec<(usize, RegistryCall<'_>)> = (0..self.urls.len())
             .map(|endpoint| {
                 let call = Box::pin(async move {
@@ -2060,7 +2073,15 @@ impl SolanaRegistry {
                     if endpoint < voice {
                         public_sent.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
-                    tokio::time::timeout(self.budget, self.ask(endpoint, request, cap))
+                    let asked = async {
+                        match parts {
+                            Some(parts) if endpoint >= voice => {
+                                self.in_parts(endpoint, params, parts, cap).await
+                            }
+                            _ => self.ask(endpoint, request, cap).await,
+                        }
+                    };
+                    tokio::time::timeout(self.budget, asked)
                         .await
                         .map_err(|_| RegistryFailure::Unavailable)?
                 }) as RegistryCall<'_>;
@@ -2103,6 +2124,105 @@ impl SolanaRegistry {
             }
         })
         .await
+    }
+
+    /// The readings an instance of the service is asked for in place of a
+    /// reading of the accounts `params` names, where there are more of them
+    /// than it takes at once (`registry_service::ADDRESSES`; a batch of the
+    /// feed, ADR-0094): each a list of addresses that ends with those of
+    /// the network's programs among the ones asked for, so every part is a
+    /// reading of records with their program, as a login's is. The feed's
+    /// reader asks an instance in this way for any reading that names a
+    /// bank, in one part where one will do: an instance is not told the
+    /// bank (`in_parts`). `None` where the reading itself is what an
+    /// instance is asked, or the service is not asked.
+    fn parts(&self, params: &Value) -> Option<Vec<Vec<Value>>> {
+        let limit = crate::registry_service::ADDRESSES;
+        let keys = params[0].as_array()?;
+        if self.voice == self.urls.len() {
+            return None;
+        }
+        if keys.len() <= limit {
+            let named = self.waits && params[1].get("minContextSlot").is_some();
+            return named.then(|| vec![keys.clone()]);
+        }
+        let programs = crate::registry_service::programs(self.net);
+        let (pinned, records): (Vec<Value>, Vec<Value>) = keys.iter().cloned().partition(|key| {
+            programs
+                .iter()
+                .any(|pins| key == pins.program || key == pins.programdata)
+        });
+        if pinned.len() >= limit {
+            return None;
+        }
+        Some(
+            records
+                .chunks(limit - pinned.len())
+                .map(|part| part.iter().chain(&pinned).cloned().collect())
+                .collect(),
+        )
+    }
+
+    /// One instance's answer to a reading of accounts asked in `parts`, in
+    /// the form of an answer to the whole: every account as its part shows
+    /// it, an account that two parts name as both show it alike, and the
+    /// oldest of the parts' banks. The parts may be of different banks; the
+    /// answer is only ever compared with a public endpoint's, which is of
+    /// one. All parts within the time of one request, counted as one: the
+    /// pacing is a public endpoint's, and an instance takes far more. The
+    /// feed's reader names no bank to an instance, which would pass a
+    /// reading of a bank newer than its copy upstream, within a limit all
+    /// who ask it share (ADR-0094): what the copy holds is answered, and an
+    /// answer older than asked for is left out by the one who compares.
+    async fn in_parts(
+        &self,
+        endpoint: usize,
+        params: &Value,
+        parts: &[Vec<Value>],
+        cap: usize,
+    ) -> Result<Value, RegistryFailure> {
+        use RegistryFailure::Unavailable;
+        let mut shown: HashMap<&str, Value> = HashMap::new();
+        let mut how = params[1].clone();
+        let asked = how["minContextSlot"].as_u64();
+        if self.waits {
+            if let Some(how) = how.as_object_mut() {
+                how.remove("minContextSlot");
+            }
+        }
+        let mut slot = u64::MAX;
+        // One part after another: a part that cannot count ends the
+        // reading before the next is sent.
+        for part in parts {
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"getMultipleAccounts",
+                "params":[part, how]});
+            let mut answer = self.ask(endpoint, &request, cap).await?;
+            let bank = answer["context"]["slot"].as_u64().ok_or(Unavailable)?;
+            if asked.is_some_and(|asked| bank < asked) {
+                return Err(Unavailable);
+            }
+            slot = slot.min(bank);
+            let values = answer["value"]
+                .as_array_mut()
+                .filter(|values| values.len() == part.len())
+                .ok_or(Unavailable)?;
+            for (key, value) in part.iter().zip(values.drain(..)) {
+                let key = key.as_str().ok_or(Unavailable)?;
+                match shown.get(key) {
+                    Some(other) if *other != value => return Err(Unavailable),
+                    Some(_) => {}
+                    None => drop(shown.insert(key, value)),
+                }
+            }
+        }
+        let value = params[0]
+            .as_array()
+            .ok_or(Unavailable)?
+            .iter()
+            .map(|key| key.as_str().and_then(|key| shown.get(key)).cloned())
+            .collect::<Option<Vec<Value>>>()
+            .ok_or(Unavailable)?;
+        Ok(json!({"context":{"slot":slot},"value":value}))
     }
 
     async fn ask(

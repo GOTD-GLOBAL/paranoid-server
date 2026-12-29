@@ -891,6 +891,12 @@ async fn service_rpc(State(chain): State<Chain>, Json(request): Json<Value>) -> 
     let answer: Value =
         serde_json::from_str(&rpc(State(chain.clone()), Json(request)).await).unwrap();
     let mut result = answer["result"].clone();
+    service_form(&chain, &mut result);
+    json!({"jsonrpc": "2.0", "id": answer["id"], "result": result}).to_string()
+}
+
+/// Puts an endpoint's `result` in the service's form.
+fn service_form(chain: &Chain, result: &mut Value) {
     // The genesis is answered as it is.
     if let Some(values) = result.get_mut("value").and_then(Value::as_array_mut) {
         let last = values.len() - 1;
@@ -916,13 +922,26 @@ async fn service_rpc(State(chain): State<Chain>, Json(request): Json<Value>) -> 
             };
         }
     }
-    json!({"jsonrpc": "2.0", "id": answer["id"], "result": result}).to_string()
 }
 
 /// Serves `chain` as the registry service on a loopback port over TLS with
 /// a throwaway self-signed key: its instance (URL and pin) and its task.
 async fn serve_service(
     chain: Chain,
+) -> (
+    paranoid_key_protocol::network::RegistryService,
+    tokio::task::JoinHandle<()>,
+) {
+    let router = Router::new()
+        .route("/", post(service_rpc))
+        .with_state(chain);
+    serve_tls(router).await
+}
+
+/// Serves `router` on a loopback port over TLS with a throwaway self-signed
+/// key: the instance (URL and pin) and its task.
+async fn serve_tls(
+    router: Router,
 ) -> (
     paranoid_key_protocol::network::RegistryService,
     tokio::task::JoinHandle<()>,
@@ -954,9 +973,6 @@ async fn serve_service(
     )
     .unwrap();
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let router = Router::new()
-        .route("/", post(service_rpc))
-        .with_state(chain);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("https://{}", listener.local_addr().unwrap());
@@ -1099,6 +1115,160 @@ async fn the_registry_service_is_one_voice_beside_the_endpoints() {
         read(vec![patched], vec![honest()], false).await.0,
         Err(Unavailable)
     );
+}
+
+/// ADR-0094: the feed's batch is taken when one public endpoint shows what
+/// an instance of the service shows. The endpoint is asked for the whole
+/// batch, the instance for parts within its 64 addresses, each with the
+/// program and its ProgramData, and it has a voice only when every part
+/// agrees. The instance is not told the bank the feed asks for, so that it
+/// answers from its copy, and a copy older than that bank has no voice.
+#[tokio::test]
+async fn the_feed_asks_the_service_for_a_batch_in_parts() {
+    use RegistryFailure::{Invalid, Unavailable};
+    /// The accounts `chain` holds at `keys`: the record of `NAME`, and of
+    /// `also` where it names one, the program and its ProgramData.
+    fn held(chain: &Chain, also: Option<&str>, keys: &[Value]) -> Vec<Value> {
+        let v2 = chain.net.v2.as_ref().unwrap();
+        let program = base58_decode32(v2.program).unwrap();
+        let at = |name: &str| base58_encode(&name_address(&program, name).unwrap().0);
+        keys.iter()
+            .map(|key| match key.as_str().unwrap() {
+                k if k == v2.program => chain.program.clone(),
+                k if k == v2.programdata => chain.programdata.clone(),
+                k if k == at(NAME) || also.is_some_and(|name| k == at(name)) => {
+                    chain.record.clone()
+                }
+                _ => Value::Null,
+            })
+            .collect()
+    }
+    type Asked = Arc<Mutex<Vec<usize>>>;
+    async fn public(
+        State((chain, asked)): State<(Chain, Asked)>,
+        Json(request): Json<Value>,
+    ) -> String {
+        let result = if request["method"] == "getGenesisHash" {
+            json!(chain.genesis)
+        } else {
+            let keys = request["params"][0].as_array().unwrap();
+            asked.lock().unwrap().push(keys.len());
+            json!({"context": {"slot": 7}, "value": held(&chain, None, keys)})
+        };
+        json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string()
+    }
+    /// The service: no more than its 64 addresses, the program last in
+    /// every reading, and a record of its own for `also`.
+    async fn service(
+        State((chain, asked, also, slot)): State<(Chain, Asked, Option<&'static str>, u64)>,
+        Json(request): Json<Value>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        if request["method"] == "getGenesisHash" {
+            return json!({"jsonrpc": "2.0", "id": 1, "result": chain.genesis})
+                .to_string()
+                .into_response();
+        }
+        let v2 = chain.net.v2.as_ref().unwrap();
+        let keys = request["params"][0].as_array().unwrap();
+        asked.lock().unwrap().push(keys.len());
+        if keys.len() > 64 {
+            return axum::http::StatusCode::BAD_REQUEST.into_response();
+        }
+        assert_eq!(
+            request["params"][1],
+            json!({"encoding": "base64", "commitment": "finalized"}),
+            "no bank is named to the service"
+        );
+        assert_eq!(
+            keys[keys.len() - 2..],
+            [json!(v2.program), json!(v2.programdata)]
+        );
+        let mut result = json!({"context": {"slot": slot, "time": 1},
+            "value": held(&chain, also, keys)});
+        service_form(&chain, &mut result);
+        json!({"jsonrpc": "2.0", "id": 1, "result": result})
+            .to_string()
+            .into_response()
+    }
+    // One public endpoint answers, the other is not there.
+    let read = |publics: usize, instance: Option<(Option<&'static str>, u64)>| async move {
+        let net = honest().net;
+        let (seen, parts): (Asked, Asked) = Default::default();
+        let mut tasks = Vec::new();
+        let mut urls = Vec::new();
+        for _ in 0..publics {
+            let router = Router::new()
+                .route("/", post(public))
+                .with_state((honest(), seen.clone()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            urls.push(format!("http://{}/", listener.local_addr().unwrap()));
+            tasks.push(tokio::spawn(async move {
+                axum::serve(listener, router).await.unwrap()
+            }));
+        }
+        while urls.len() < 2 {
+            urls.push("http://127.0.0.1:9/".into());
+        }
+        let mut instances = Vec::new();
+        if let Some((also, slot)) = instance {
+            let router = Router::new().route("/", post(service)).with_state((
+                honest(),
+                parts.clone(),
+                also,
+                slot,
+            ));
+            let (instance, task) = serve_tls(router).await;
+            instances.push(instance);
+            tasks.push(task);
+        }
+        let mirrors: Vec<&str> = urls[1..].iter().map(String::as_str).collect();
+        let registry = SolanaRegistry::new_loopback_fixture(net, &urls[0])
+            .unwrap()
+            .with_mirrors(&mirrors)
+            .unwrap()
+            .with_service(&instances)
+            .unwrap()
+            .feed_pause(std::time::Duration::from_millis(1));
+        let names = batch_names();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let feed = registry.feed().expect("a followed registry has a feed");
+        let records = feed.current(&names, Some(7)).await.map(|records| {
+            records
+                .into_iter()
+                .map(|record| record.map(|r| r.generation))
+                .collect::<Vec<_>>()
+        });
+        for task in tasks {
+            task.abort();
+        }
+        let (seen, parts) = (seen.lock().unwrap().clone(), parts.lock().unwrap().clone());
+        (records, seen, parts)
+    };
+    // One public endpoint and the service, asked in two parts.
+    let (records, seen, parts) = read(1, Some((None, 9))).await;
+    for (i, record) in records.unwrap().into_iter().enumerate() {
+        let expected = if i == 50 { Ok(3) } else { Err(Invalid) };
+        assert_eq!(record, expected, "name {i}");
+    }
+    assert_eq!(seen, [100], "the public endpoint: the whole batch");
+    assert_eq!(parts, [64, 38], "the service: 62 and 36 records");
+    // One public endpoint alone proves nothing, as before.
+    assert_eq!(read(1, None).await.0, Err(Unavailable));
+    // An instance that shows another record in either part has no voice.
+    assert_eq!(
+        read(1, Some((Some("member007"), 9))).await.0,
+        Err(Unavailable)
+    );
+    assert_eq!(
+        read(1, Some((Some("member090"), 9))).await.0,
+        Err(Unavailable)
+    );
+    // Nor has one whose copy is of an older bank than the feed asks for.
+    assert_eq!(read(1, Some((None, 6))).await.0, Err(Unavailable));
+    assert!(read(1, Some((None, 7))).await.0.is_ok());
+    // Two public endpoints need no instance, whatever it shows.
+    assert!(read(2, Some((Some("member090"), 9))).await.0.is_ok());
 }
 
 #[tokio::test]

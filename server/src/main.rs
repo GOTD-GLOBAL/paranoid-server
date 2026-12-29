@@ -367,9 +367,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     // An endpoint the operator names is read alone; the network's public
     // endpoint is read with its public mirrors, two agreeing (ADR-0045).
-    // With them, a login also asks the project's registry service as one
-    // voice (ADR-0053, step 6 of #1093), unless `PARANOID_REGISTRY_SERVICE`
-    // is `off`.
+    // With them, a login and the feed's readings of records also ask the
+    // project's registry service as one voice (ADR-0053, ADR-0094), unless
+    // `PARANOID_REGISTRY_SERVICE` is `off`.
     let services = match env::var("PARANOID_REGISTRY_SERVICE").as_deref() {
         Err(env::VarError::NotPresent) => paranoid_key_protocol::network::services(network),
         Ok("off") => &[][..],
