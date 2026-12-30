@@ -1,0 +1,48 @@
+{
+ "description": "Sealed copies of the servers and the contacts, version 1 (docs/protocol/address-book.md). Byte strings in hex. `contents` is the JSON the padded plaintext holds; `header` is the copy up to the nonce of the contents, `sha256` the digest of the whole copy of `size` bytes.",
+ "cases": [
+  {
+   "name": "one set of words",
+   "network": "mainnet",
+   "identity": "9qpcv7VK6t8W9t3pHeNWLzyc9sTuErb4rEmbwcyz7aj5",
+   "contents": "{\"made\":1800000000,\"servers\":[{\"realm\":\"https://203.0.113.7:38443\",\"pin\":\"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\",\"name\":\"Family\",\"routes\":{\"realm\":\"https://203.0.113.7:38443\",\"pin\":\"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\",\"version\":3,\"expires\":1900000000,\"routes\":[\"203.0.113.7:443\",\"[2001:db8::7]:443\"],\"key\":\"bnoc3Smwt4/ROvTFWY/v9O8qlxZuPKby5Pv8zYBQW/E\",\"signature\":\"FSlz7xZfIfG5FX6ijHGEnEf1zjxCa1Y2wLjXkgZCSKw/I3DYkA9b3LeqaYt0wg6knen2um/rDJtKXOuvrj1UAA\"}},{\"realm\":\"https://203.0.113.9:38443\",\"pin\":\"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\",\"name\":\"Работа\",\"routes\":null}],\"people\":[{\"nickname\":\"bob_1\",\"name\":\"Боб\",\"accounts\":[{\"server\":0,\"account\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"},{\"server\":1,\"account\":\"0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b\"}],\"chosen\":1,\"blocked\":false,\"mute\":{\"until\":null,\"at\":1799999000000}},{\"nickname\":\"mallory\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":true,\"mute\":null},{\"nickname\":null,\"name\":\"Courier\",\"accounts\":[{\"server\":1,\"account\":\"0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c\"}],\"chosen\":null,\"blocked\":false,\"mute\":{\"until\":1800003600000,\"at\":1800000000000}}],\"switches\":{\"found\":false,\"online\":true,\"typing\":true,\"exact\":false}}",
+   "present": {
+    "entropy": "00000000000000000000000000000000",
+    "wrapping_key": "600356d0f3157b619fa529f11f10502b81afca2e0967f0fd92ed46913976d50e"
+   },
+   "requested": null,
+   "key": "0843af9f435f4bcbc39993ca69d233921828bdb652332c13b13ad5821d6d80bf",
+   "key_nonces": [
+    "75f540427e37b3980e1cd71460a78a27d75747880aa0b0f5"
+   ],
+   "filler": "23ac75d516a5b5c4026e05aa72f076e4f2d7600b0b95a3d3376bc40b01075cf0ebfdb67d7dc13ffac2ead4fe2890802d0b6fc73b028ffbb0f6777932b33f804623ac75d516a5b5c4026e05aa72f076e4f2d7600b0b95a3d3376bc40b01075cf0ebfdb67d7dc13ffac2ead4fe2890802d0b6fc73b028ffbb0f6777932b33f804623ac75d516a5b5c4026e05aa72f076e4f2d7600b0b95a3d3376bc40b01075cf0ebfdb67d7dc13ffa",
+   "nonce": "0cace5d8b214ce4719476b9f54856aab4d4586fdab431d68",
+   "header": "504e41420175f540427e37b3980e1cd71460a78a27d75747880aa0b0f5e53a59b08a96d874d880c33b63e3cf4fcf75ca4ca4a0c998572beab875857da084861c1147c0086307804e31e1a49850e28a2ca48f20fd1c78b2e58b2a48b5250455dede4f032b44ebbe8f32218abdbc45b37711d90e770507316ff7205049395262af0378e19a993ad86d83421f9a183952e8f0f080cb0222e0cd58319f0963c344c64d6525552920a95b55552bd45323ac75d516a5b5c4026e05aa72f076e4f2d7600b0b95a3d3376bc40b01075cf0ebfdb67d7dc13ffac2ead4fe2890802d0b6fc73b028ffbb0f6777932b33f804623ac75d516a5b5c4026e05aa72f076e4f2d7600b0b95a3d3376bc40b01075cf0ebfdb67d7dc13ffac2ead4fe2890802d0b6fc73b028ffbb0f6777932b33f804623ac75d516a5b5c4026e05aa72f076e4f2d7600b0b95a3d3376bc40b01075cf0ebfdb67d7dc13ffa",
+   "size": 4096,
+   "sha256": "8105ebc8ce522b9822cb1684ba46b766f5529448f220c80a5d646080ea97fa12"
+  },
+  {
+   "name": "new words are requested",
+   "network": "mainnet",
+   "identity": "9qpcv7VK6t8W9t3pHeNWLzyc9sTuErb4rEmbwcyz7aj5",
+   "contents": "{\"made\":1800000001,\"servers\":[],\"people\":[{\"nickname\":\"person_0\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_1\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_2\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_3\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_4\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_5\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_6\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_7\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_8\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_9\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_10\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_11\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_12\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_13\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_14\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_15\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_16\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_17\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_18\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_19\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_20\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_21\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_22\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_23\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_24\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_25\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_26\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_27\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_28\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_29\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_30\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_31\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_32\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_33\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_34\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_35\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_36\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_37\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_38\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null},{\"nickname\":\"person_39\",\"name\":null,\"accounts\":[],\"chosen\":null,\"blocked\":false,\"mute\":null}],\"switches\":{\"found\":true,\"online\":false,\"typing\":false,\"exact\":false}}",
+   "present": {
+    "entropy": "00000000000000000000000000000000",
+    "wrapping_key": "600356d0f3157b619fa529f11f10502b81afca2e0967f0fd92ed46913976d50e"
+   },
+   "requested": {
+    "entropy": "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f",
+    "wrapping_key": "b72a9ed41cb7940d3cc8a6b9121c9c26bd966f12c9b36eb467859751a38eccb2"
+   },
+   "key": "c5db4c15519e9d1aa72b24eceb7e4106d0bd3947b1ba8bd7856561a27ccc9cc0",
+   "key_nonces": [
+    "65a5665b25022588a8d960dab96beacd07f126034cd13687",
+    "b118af9a1a348e8672013adcd61d0912ced7b1e98f484242"
+   ],
+   "nonce": "14e6cd57a13b18f4de02950badab1c7cf6927c39b69858c5",
+   "header": "504e41420165a5665b25022588a8d960dab96beacd07f126034cd1368714145390b5b4a8c27b0453fca2cc1bab85bb466bc9dad2e2d17452278302e66669e6914affd263c10d76ddb9f47759bdc907eb27cf078f6be84eaec19109a68018954c809806dd0aed0dda70a6250cdac2dbb63585211f92e2cdee72fe661f57185ee8c2756d869f17b554eb86da02d6a005edef62a8fb8c0978020bf4d4026b1cc85d794f5c36fce16a0c0d39b93805b118af9a1a348e8672013adcd61d0912ced7b1e98f484242a139f8e154c70b517de1cc22d068d447d29109ff679f2920e9bfcff1f941899773bd2c2e6c56c64f0ec49f8e0acc31f50df4671719b1deaea1f6793aa82efcd247a57ea0de17a68eb127f274a1025795326d2d73870daceee18e04b39d3a747cad12894a31e9bf33410c3a9869f57bfff7c05907eeeb28e30e0482732476d6d46683dbfdfdae8cd1dcd9ed4e5e2bcdca",
+   "size": 8192,
+   "sha256": "8525a652d10d8909c8b2a46cb9c2fa6b800396cb545ce05473d93b337e7b71f4"
+  }
+ ]
+}
