@@ -150,6 +150,16 @@ counter comes from blocks of 1024 reserved in the engine's `signals` slot
 before use, so none is sealed twice, also across a crash. A signal that
 fails to go is not repeated before its next repeat.
 
+The lane that sends them keeps no clock of its own: it looks when
+something changed (the foreground, the screen, a keystroke, a setting, a
+block, a signal or a note taken) and at the next time something is due (a
+repeat, the end of a gap, of the person's typing or of a contact's asking,
+a retry, what the screens show lapsing or a last seen turning a day
+older), and sleeps in between; with nothing live it sleeps until
+something changes. After a request that failed it looks again a second
+later; notes it could not make or send now, for which no time is set, it
+tries after 1 second, twice as long each time, up to a minute.
+
 It opens a live signal with the contact's key, from a contact that is not
 blocked (also not since the view it read) and is a route, and drops one whose counter is not above the last taken from that
 key, whose clock is more than two minutes off, or beyond 30 a minute from
@@ -233,7 +243,7 @@ the minute told when exact time is turned off. The outbox holds at most
 one note per contact, the newer replacing the older; a note goes, before
 the live signals and also in the background, with the same version and
 bytes until the server answers `ok`, `stale` (taken before) or `gone`, and
-again after 3 seconds, twice as long each time it did not (or the
+again 3 seconds after it did not, twice as long each time (or the
 server's `/health` could not be read), up to 10 minutes; a request
 withdrawn because a note was replaced goes again at once; one untaken for 25 days is sealed again with a new version and
 what the contact was told; one whose contact no longer holds this phone's
