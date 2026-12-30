@@ -181,9 +181,8 @@ pub(crate) async fn send(
     let mut tx = crate::self_service_http::checked_transaction(&s, &context, &credential).await?;
     match accept(&mut tx, &credential.account, &request, &copies, digest).await? {
         Outcome::Stored(sequence, new) => {
-            tx.commit().await?;
-            if new {
-                for copy in copies {
+            crate::self_service_http::commit_then(tx, move || {
+                for copy in copies.into_iter().filter(|_| new) {
                     crate::self_service_http::wake_copy(
                         &s,
                         copy.account,
@@ -192,7 +191,8 @@ pub(crate) async fn send(
                         Some(sequence),
                     );
                 }
-            }
+            })
+            .await?;
             Ok(Json(json!({"id": request.id, "sequence": sequence})).into_response())
         }
         Outcome::Outdated(answer) => Ok((StatusCode::CONFLICT, Json(answer)).into_response()),

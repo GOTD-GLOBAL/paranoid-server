@@ -1106,9 +1106,11 @@ async fn operation(
         )
         .await?;
         with_signals(&s, &mut tx, &ch.account, &method, &uri, &mut result).await?;
-        tx.commit().await?;
         if method == Method::POST {
-            wake_for(&s, &bytes, stored, result["sequence"].as_i64());
+            let (s, sequence) = (s.clone(), result["sequence"].as_i64());
+            commit_then(tx, move || wake_for(&s, &bytes, stored, sequence)).await?;
+        } else {
+            tx.commit().await?;
         }
         return Ok(Json(result));
     }
@@ -1550,23 +1552,36 @@ async fn session_query(
         let mut done =
             crate::groups::control(&mut tx, &s.realm, credential, s.calls.as_ref(), body).await?;
         let held = std::mem::take(&mut done.expelled);
-        match s.calls.clone().filter(|_| !held.is_empty()) {
-            // The members the change took out are out of the group's
-            // call before the answer: the forwarder alone is asked, with
-            // the connections named while the change was made. The
-            // commit and the closing are one task, which a request given
-            // up at any moment does not stop: no change is stored with
-            // those connections left open.
-            Some(calls) => {
-                let stored = tokio::spawn(async move {
-                    tx.commit().await?;
-                    calls.close_held(held).await;
-                    Ok::<_, sqlx::Error>(())
-                });
-                stored.await.unwrap_or(Err(sqlx::Error::WorkerCrashed))?;
+        // A refusal has nothing to tell anybody.
+        let woken = match done.refused {
+            Some(_) => Vec::new(),
+            None => std::mem::take(&mut done.wake),
+        };
+        let kind = done.wake_kind;
+        let sequence = done.answer["sequence"].as_i64().map(Stored::Group);
+        let service = s.clone();
+        // The members the change took out are out of the group's call before
+        // the answer: the forwarder alone is asked, with the connections
+        // named while the change was made. The commit, the wakes and the
+        // closing are one task, which a request given up at any moment does
+        // not stop: no change is stored with those connections left open or
+        // its recipients not woken.
+        let stored = tokio::spawn(async move {
+            tx.commit().await?;
+            let woken = woken
+                .into_iter()
+                .map(|account| {
+                    let waited = service.waiters.wake(&account);
+                    (account, waited)
+                })
+                .collect();
+            wake_stored(&service, woken, kind, None, sequence);
+            if let Some(calls) = service.calls.clone().filter(|_| !held.is_empty()) {
+                calls.close_held(held).await;
             }
-            None => tx.commit().await?,
-        }
+            Ok::<_, sqlx::Error>(())
+        });
+        stored.await.unwrap_or(Err(sqlx::Error::WorkerCrashed))?;
         if let Some(entered) = done.entered.take() {
             entered.keep();
         }
@@ -1575,16 +1590,6 @@ async fn session_query(
         if let Some(refused) = done.refused.take() {
             return Err(refused);
         }
-        let woken = done
-            .wake
-            .into_iter()
-            .map(|account| {
-                let waited = s.waiters.wake(&account);
-                (account, waited)
-            })
-            .collect();
-        let stored = done.answer["sequence"].as_i64().map(Stored::Group);
-        wake_stored(s, woken, done.wake_kind, None, stored);
         return Ok(done.answer);
     }
     let mut tx = s.pool.begin().await?;
@@ -1815,9 +1820,12 @@ async fn session_query(
     )
     .await?;
     with_signals(s, &mut tx, &credential.account, method, uri, &mut result).await?;
-    tx.commit().await?;
     if method == Method::POST {
-        wake_for(s, body, stored, result["sequence"].as_i64());
+        let (s, body) = (s.clone(), body.to_vec());
+        let sequence = result["sequence"].as_i64();
+        commit_then(tx, move || wake_for(&s, &body, stored, sequence)).await?;
+    } else {
+        tx.commit().await?;
     }
     Ok(result)
 }
@@ -2025,6 +2033,23 @@ async fn drop_rows(
         sqlx::query(delete).bind(account).execute(&mut **tx).await?;
     }
     Ok(())
+}
+
+/// Commits `tx` and then runs `then`, in one task that the caller waits for
+/// and that goes on when the caller's request is given up. A sender whose
+/// connection breaks while its message is being stored leaves it stored: its
+/// exact retry stores nothing and wakes nobody, so the wake is sent here or
+/// never.
+pub(crate) async fn commit_then(
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    then: impl FnOnce() + Send + 'static,
+) -> Result<(), sqlx::Error> {
+    let stored = tokio::spawn(async move {
+        tx.commit().await?;
+        then();
+        Ok(())
+    });
+    stored.await.unwrap_or(Err(sqlx::Error::WorkerCrashed))
 }
 
 /// After a newly stored submission (session or one-request proof alike):

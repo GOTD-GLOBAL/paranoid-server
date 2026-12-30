@@ -528,5 +528,24 @@
         "Установщик сервера не ставит защиту от подбора пароля SSH."
       ]
     }
+  },
+  {
+    "release": 57,
+    "new": {
+      "en": [
+        "A phone is woken for a message also when the sender's connection broke while it was being sent."
+      ],
+      "ru": [
+        "Телефон получает уведомление, даже если у отправителя оборвалась связь во время отправки."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "A message whose sender lost the connection while sending may come without a notification."
+      ],
+      "ru": [
+        "Если у отправителя оборвалась связь при отправке, сообщение может прийти без уведомления."
+      ]
+    }
   }
 ]

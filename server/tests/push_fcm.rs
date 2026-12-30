@@ -1307,6 +1307,80 @@ async fn relay_wakes_once_per_stored_message_for_sessions_and_proofs() {
     );
 }
 
+/// The sender's connection breaks while its message is being committed: the
+/// message is stored, so its recipient is woken. Nothing else would do it: an
+/// exact retry stores nothing and wakes nobody.
+#[tokio::test]
+async fn a_sender_that_goes_away_during_the_commit_still_wakes_the_recipient() {
+    use paranoid_server::self_service::RelayConfig;
+    let db = database().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let relay_url = fake_relay(seen.clone()).await;
+    let relay = RelayConfig::from_option(Some(&relay_url), true).unwrap();
+    let url = serve(&db, PushConfig::with_relay(None, relay)).await;
+    let http = reqwest::Client::new();
+    let alice = seed(&db).await;
+    let sa = session(&http, &url, &alice).await;
+    let mut phones = Vec::new();
+    for tail in ["by-session", "by-proof"] {
+        let phone = seed(&db).await;
+        let s = session(&http, &url, &phone).await;
+        let body = json!({"relay":{"message":handle(tail)}}).to_string();
+        let r = call(&http, &url, &phone, &s, "POST", "/v2/push", &body).await;
+        assert_eq!(r.status(), 200);
+        phones.push(phone);
+    }
+    // A deferred trigger runs inside the commit, which so takes two seconds.
+    for statement in [
+        "CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(2); RETURN NULL; END $$",
+        "CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON ss_messages DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow_commit()",
+    ] {
+        sqlx::query(statement).execute(&db).await.unwrap();
+    }
+    for (n, phone) in phones.iter().enumerate() {
+        let text = json!({"id":uuid::Uuid::new_v4().to_string(),
+            "recipient":phone.credential.account,"ciphertext":"AQID"})
+        .to_string();
+        let sending = async {
+            if n == 0 {
+                call(&http, &url, &alice, &sa, "POST", "/v2/messages", &text).await;
+            } else {
+                proof_send(&http, &url, &alice, &text).await;
+            }
+        };
+        // The commit is under way when the sender goes.
+        let committing = async {
+            for _ in 0..100 {
+                let sleeping: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep')",
+                )
+                .fetch_one(&db)
+                .await
+                .unwrap();
+                if sleeping {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("no commit was seen");
+        };
+        tokio::select! {
+            () = sending => panic!("the commit was not slow"),
+            () = committing => {}
+        }
+        let tail = ["by-session", "by-proof"][n];
+        let woken = relay_seen(&seen, n + 1).await;
+        assert_eq!(woken.len(), n + 1, "nobody was woken {tail}");
+        let stored: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ss_messages WHERE recipient=$1)")
+                .bind(&phone.credential.account)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert!(stored);
+    }
+}
+
 /// A long poll that waits is not yet a phone that hears: one that left its
 /// network keeps its request open on the server. A phone that fetched the
 /// knock says so with the cursor of its next request and is not woken by

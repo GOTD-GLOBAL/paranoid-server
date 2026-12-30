@@ -187,8 +187,7 @@ or that has no waiter, is woken by the server with the kind the sender chose: no
 `{"t":"wake"}` if FCM is configured and a token is registered, and the
 recipient's handle of that kind (for `call` without a call handle, the
 message handle) posted to the push relay
-(ADR-0023). `message` wakes are sent at most
-once per 10 seconds per account, and a message inside that interval gets one
+(ADR-0023). The commit and the wake are one task that goes on when the sender's connection breaks: what is stored wakes its recipient. `message` wakes are sent at most once per 10 seconds per account, and a message inside that interval gets one
 trailing wake when it ends, unless the phone holds a waiter and has fetched everything or was woken since; the legacy FCM and the relay wakes run
 independently; `call` wakes are limited by the relay and may carry a [call hint](push-wake.md#call-hints). A
 handle the relay reports `gone` is deleted. The server notes what each phone is to be woken for through the relay (ADR-0067). While the relay has taken no `message` wake since the newest of it came (`limited`, `failed`, no answer), one is sent again after about 10, 20, 40 and then every 80 seconds. When it took one, and 15 minutes after the newest message any of these messages still waits, the phone is woken once more; the next message starts this anew. It ends when none of these messages waits (another stored thing, such as a receipt, does not count) and the alert to the administrator is read, when the member or the `message` handle is gone (a replaced handle is woken instead), when the relay answers `refused`, or an hour after the newest of it. This is kept in memory only, for at most 4096 accounts. Once an hour the server prints how many relay wakes ended how, by kind and outcome, naming no account, and nothing in an hour without wakes.
