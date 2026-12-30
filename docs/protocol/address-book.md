@@ -114,12 +114,17 @@ words withdrawn since may open, never lands over a newer one.
   in memory only, so after a start the phone makes no copy until it has read
   the registry once. That first reading is not older than the state says; two
   nodes that both lag behind a reading the phone did not write down can still
-  show what it had replaced, until the next check. A phone that let its words
+  show what it had replaced, until the next check. An answer that came while
+  the phone could not read whose nickname it holds stops the copies too, until
+  the registry is read from a newer bank. A phone that let its words
   go before it kept a key asks for them once: they must be the words of the
   nickname's master key, give the key and are not kept. While a request is open and the phone has no key
   of the requested words, it makes no copy. Nor does it while the registry is
-  asked, or once a server said that the nickname is another phone's; when that
-  server leaves the list, the registry has to be read again first.
+  asked, or once a server said that the nickname is another phone's; when any
+  server leaves the list, the registry has to be read again first, from a
+  newer bank than before, since what the server said goes with it. The state
+  of the ParanoID Team bot has no such key: `team-bot prepare` drops it, and
+  `serve` does not start with one.
 - **Servers.** Those the person is a member of on this phone, also where a
   login was finished and the list does not say so yet: not one being
   joined or left, one whose membership ended, or one where the person asked
@@ -137,13 +142,16 @@ words withdrawn since may open, never lands over a newer one.
   no nickname is linked to stands as an entry without a nickname; so does one
   that is blocked or that the app keeps something for, also when it has no
   chat (a group's co-member, a chat deleted unanswered); a chat set aside
-  that the person wrote in before counts as their own. A contact added and
-  never written to, whose deleted chat got a new message while every place
-  was taken, counts as a sender never answered. A sender never
-  answered, of whom nothing is kept, is not in the copy. The server chosen
-  for sending is copied while the choice holds: not after the person wrote or
+  that the person wrote in before counts as their own. A contact added or
+  answered in any way, whose deleted chat got a new message while every place
+  was taken, waits among the unanswered senders and still counts as the
+  person's: the core keeps a mark of it (`answered` in its view). A sender
+  never answered, of whom nothing is kept, is not in the copy. The server
+  chosen for sending is copied while the choice holds: not once the account
+  there was refused for good or replaced, nor after the person wrote or
   called through another one since
-  (ADR-0033).
+  (ADR-0033); a pause
+  of the person's confirmation does not end it.
 - **From the app.** The names the person gave and the choices about
   notifications, by nickname or by conversation, and whether the person is
   found by search. A name longer than 256 bytes is cut at a character. Of two
