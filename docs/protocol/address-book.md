@@ -3,10 +3,11 @@
 What a phone keeps outside the app so that the servers and the contacts
 survive a reinstallation, and how it is sealed
 (ADR-0098).
-Code: the engine, `crates/engine/src/address_book.rs`. Test vectors:
-`address-book-v1-vectors.json`. The engine has the format alone: it makes no
-copy of a phone's own lists and restores none yet, and no app offers either.
-No server ever gets a copy.
+Code: the engine, `crates/engine/src/address_book.rs` (the format) and
+`src/own_book.rs` (the copy of a phone). Test vectors:
+`address-book-v1-vectors.json`. The engine makes the copy of a phone's own
+lists; it restores none yet, and no app keeps a copy or offers either. No
+server ever gets a copy.
 
 `LP(...)` is the length-prefixed transcript of
 [identity](identity.md): each field as a big-endian `u32` of its length and
@@ -91,3 +92,75 @@ needs a new version of the copy too.
 Nothing in a copy is a key to trust: accounts and nicknames in it are names
 to check again, and the servers in it are a list to show the person before
 any of them is asked.
+
+## The copy of a phone
+
+The engine makes the copy; the app keeps it where the person agreed to. The
+app writes one copy at a time: it asks for another only once the write of the
+last one ended, kept or failed, or can change nothing any more (a write to a
+cloud replaces only the version the app saw there). So an older copy, which
+words withdrawn since may open, never lands over a newer one.
+
+- **Keys.** The phone keeps the wrapping key of every set of recovery words
+  it holds, from the moment it has them, with the owner's keys, under the
+  address of the master key of those words. A copy is sealed under the key of
+  the master key the registry showed for the nickname and, while the registry
+  shows a request for new words, under the key of the requested master key
+  too. The master key shown is the one of the registry's last reading, kept
+  together with the request and the device of that reading; a reading that
+  names another device stops the copies, and so does one that the phone's
+  state does not say yet (it could not be written down, or was not read to
+  be kept), until a check of the nickname writes it. Such a reading is kept
+  in memory only, so after a start the phone makes no copy until it has read
+  the registry once. That first reading is not older than the state says; two
+  nodes that both lag behind a reading the phone did not write down can still
+  show what it had replaced, until the next check. A phone that let its words
+  go before it kept a key asks for them once: they must be the words of the
+  nickname's master key, give the key and are not kept. While a request is open and the phone has no key
+  of the requested words, it makes no copy. Nor does it while the registry is
+  asked, or once a server said that the nickname is another phone's; when that
+  server leaves the list, the registry has to be read again first.
+- **Servers.** Those the person is a member of on this phone, also where a
+  login was finished and the list does not say so yet: not one being
+  joined or left, one whose membership ended, or one where the person asked
+  for the account to be deleted. A server whose address cannot stand in a
+  copy (Contents) is left out with its accounts. Whom the person keeps on a
+  server where the membership ended or the account is being deleted still
+  counts for the people.
+- **People.** A person linked to a nickname who is blocked, or for whom the
+  app keeps a name or a choice about notifications, or with whom the person
+  has a conversation of their own: a contact added, written to or answered,
+  also after its chat was deleted or lost its place. A person is blocked whom
+  the phone blocks as a person, or a conversation of whom is blocked while no
+  change of the person's block is under way. Its accounts are the conversations linked
+  to it on the servers of the copy. A conversation of the person's own that
+  no nickname is linked to stands as an entry without a nickname; so does one
+  that is blocked or that the app keeps something for, also when it has no
+  chat (a group's co-member, a chat deleted unanswered); a chat set aside
+  that the person wrote in before counts as their own. A contact added and
+  never written to, whose deleted chat got a new message while every place
+  was taken, counts as a sender never answered. A sender never
+  answered, of whom nothing is kept, is not in the copy. The server chosen
+  for sending is copied while the choice holds: not after the person wrote or
+  called through another one since
+  (ADR-0033).
+- **From the app.** The names the person gave and the choices about
+  notifications, by nickname or by conversation, and whether the person is
+  found by search. A name longer than 256 bytes is cut at a character. Of two
+  choices about notifications made at the same time the longer one counts.
+- **When.** The first copy is due at once. A later one is due when what it
+  says changed, at most once a minute, and at once when the words that open
+  it changed: a request for new words opened, took effect or was withdrawn.
+  The engine numbers the copies and remembers, as two SHA-256 digests and a
+  time, what the last copy said that the app reported kept, and the words
+  of the copies handed out after it; a copy the app did not report is due
+  again, and so is any copy while one handed out later is not reported. A
+  copy is noted before it is handed out, since the app may keep it and
+  stop: while the app may hold a copy that other words open than the
+  present ones, every answer is a copy that replaces the earlier one
+  wherever it is kept, also when the words are the reported ones again. The
+  report of an older copy does not settle that; one that comes after a
+  newer copy was reported makes another copy due, since the app may have
+  written the older one over it.
+- A copy is not made while the state of a server cannot be read: it never
+  leaves out what the phone only could not read.
