@@ -165,9 +165,35 @@ pub fn recover(
     blockhash: &[u8; 32],
 ) -> crate::Result<Vec<u8>> {
     let (record, _) = name_address(program, name)?;
-    let mut accounts = vec![signer(master, false), writable(&record)];
-    if let Some(new_master) = pending {
-        accounts.push(writable(&master_address(program, new_master)?.0));
+    let reserved = match pending {
+        Some(new_master) => Some(master_address(program, new_master)?.0),
+        None => None,
+    };
+    recover_at(
+        program,
+        payer,
+        master,
+        &record,
+        device,
+        reserved.as_ref(),
+        blockhash,
+    )
+}
+
+/// `recover` by the addresses of its accounts: the name record, and the
+/// reserved index of a pending request.
+fn recover_at(
+    program: &[u8; 32],
+    payer: &[u8; 32],
+    master: &[u8; 32],
+    record: &[u8; 32],
+    device: &[u8; 32],
+    reserved: Option<&[u8; 32]>,
+    blockhash: &[u8; 32],
+) -> crate::Result<Vec<u8>> {
+    let mut accounts = vec![signer(master, false), writable(record)];
+    if let Some(index) = reserved {
+        accounts.push(writable(index));
         accounts.push(writable(payer));
     }
     let mut data = vec![2];
@@ -237,19 +263,127 @@ pub fn finish_master(
     name: &str,
     blockhash: &[u8; 32],
 ) -> crate::Result<Vec<u8>> {
-    let (record, _) = name_address(program, name)?;
-    compile(
-        payer,
+    finish_at(
         program,
-        &[
-            signer(payer, true),
-            writable(&record),
-            writable(&master_address(program, old_master)?.0),
-            writable(&master_address(program, new_master)?.0),
-        ],
-        &[5],
+        payer,
+        &name_address(program, name)?.0,
+        &master_address(program, old_master)?.0,
+        &master_address(program, new_master)?.0,
         blockhash,
     )
+}
+
+/// `finish_master` by the addresses of its accounts: the name record, and
+/// the indexes of the old and the new master.
+fn finish_at(
+    program: &[u8; 32],
+    payer: &[u8; 32],
+    record: &[u8; 32],
+    old_index: &[u8; 32],
+    new_index: &[u8; 32],
+    blockhash: &[u8; 32],
+) -> crate::Result<Vec<u8>> {
+    let accounts = [
+        signer(payer, true),
+        writable(record),
+        writable(old_index),
+        writable(new_index),
+    ];
+    compile(payer, program, &accounts, &[5], blockhash)
+}
+
+/// A step of a nickname's record, as the transaction that made it says. Each
+/// one but the registration raises the record's generation by one, and
+/// nothing else does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordStep {
+    /// `Register`: the nickname began, with this device key; or the same
+    /// registration repeated, which changes nothing.
+    Registered([u8; 32]),
+    /// `Recover`: the recovery words named this device key, which may be
+    /// the one the record had.
+    Recovered([u8; 32]),
+    /// `FinishMaster`: new recovery words, with the device key as it was.
+    NewWords,
+}
+
+/// Who pays for the wire transaction `bytes`, legacy or versioned, and the
+/// signature that names it, with the message it is over. The signature is
+/// the caller's to check: with a valid one the message is that transaction's.
+pub fn named_by(bytes: &[u8]) -> Option<([u8; 32], [u8; 64], &[u8])> {
+    let count = usize::from(*bytes.first()?);
+    let signature = bytes.get(1..65).filter(|_| count > 0)?;
+    let message = bytes.get(1 + 64 * count..)?;
+    // A versioned message has a byte of its own before the header; the
+    // number of keys, never above 127 in a packet, takes one byte.
+    let keys = 4 + usize::from(message.first()? >> 7);
+    let payer = message.get(keys..keys + 32)?;
+    Some((payer.try_into().ok()?, signature.try_into().ok()?, message))
+}
+
+/// The step of the nickname `name` that `message` asks for. `None` for
+/// everything that is not exactly a message of [`register`], [`recover`] or
+/// [`finish_master`] for that name, as this library builds it: what is read
+/// from the bytes is built again and compared. Whether the transaction was
+/// executed, and its signatures, are the caller's to check.
+pub fn step_of(
+    program: &[u8; 32],
+    registrar: &[u8; 32],
+    name: &str,
+    message: &[u8],
+) -> Option<RecordStep> {
+    signers(message).ok()?;
+    let total = usize::from(message[3]);
+    let key = |i: usize| -> Option<[u8; 32]> {
+        (i < total).then(|| {
+            message[4 + 32 * i..36 + 32 * i]
+                .try_into()
+                .expect("32 bytes")
+        })
+    };
+    let mut rest = message.get(4 + 32 * total..)?;
+    let mut take = |n: usize| -> Option<&[u8]> {
+        let (head, tail) = rest.split_at_checked(n)?;
+        rest = tail;
+        Some(head)
+    };
+    let blockhash: [u8; 32] = take(32)?.try_into().ok()?;
+    // One instruction, and which program it is of: compared below, like
+    // everything else that is not read here.
+    let accounts = usize::from(take(3)?[2]);
+    let accounts: Vec<[u8; 32]> = take(accounts)?
+        .iter()
+        .map(|i| key(usize::from(*i)))
+        .collect::<Option<_>>()?;
+    let length = usize::from(take(1)?[0]);
+    let data = take(length)?;
+    let (record, _) = name_address(program, name).ok()?;
+    let (step, built) = match (data.first()?, accounts.as_slice()) {
+        (1, [_, master, ..]) => {
+            let device: [u8; 32] = data.get(data.len().checked_sub(32)?..)?.try_into().ok()?;
+            let built = register(program, registrar, master, name, &device, &blockhash);
+            (RecordStep::Registered(device), built)
+        }
+        (2, [master, _, rest @ ..]) => {
+            let device: [u8; 32] = data.get(1..)?.try_into().ok()?;
+            let built = recover_at(
+                program,
+                &key(0)?,
+                master,
+                &record,
+                &device,
+                rest.first(),
+                &blockhash,
+            );
+            (RecordStep::Recovered(device), built)
+        }
+        (5, [_, _, old, new]) => {
+            let built = finish_at(program, &key(0)?, &record, old, new, &blockhash);
+            (RecordStep::NewWords, built)
+        }
+        _ => return None,
+    };
+    (built.ok()? == message).then_some(step)
 }
 
 #[cfg(test)]
@@ -284,5 +418,63 @@ mod tests {
         let t = transaction(&m, &sigs).unwrap();
         assert_eq!(t.len(), 1 + 128 + m.len());
         assert!(transaction(&m, &sigs[..1]).is_err());
+    }
+
+    #[test]
+    fn a_transaction_tells_the_device_key_it_gave_the_nickname() {
+        let (program, registrar, master) = ([7u8; 32], [1u8; 32], [2u8; 32]);
+        let (device, payer, hash) = ([3u8; 32], [5u8; 32], [9u8; 32]);
+        let wire = |message: &[u8]| {
+            let signatures = vec![[6u8; 64]; signers(message).unwrap().len()];
+            transaction(message, &signatures).unwrap()
+        };
+        let told = |name: &str, message: &[u8]| step_of(&program, &registrar, name, message);
+        let begun = register(&program, &registrar, &master, "alice", &device, &hash).unwrap();
+        assert_eq!(told("alice", &begun), Some(RecordStep::Registered(device)));
+        let sent = wire(&begun);
+        assert_eq!(told("alice2", &begun), None);
+        assert_eq!(
+            named_by(&sent),
+            Some((registrar, [6; 64], begun.as_slice()))
+        );
+        let versioned = [&[0x80], begun.as_slice()].concat();
+        let bytes = [&sent[..129], versioned.as_slice()].concat();
+        assert_eq!(
+            named_by(&bytes),
+            Some((registrar, [6; 64], versioned.as_slice()))
+        );
+        assert_eq!(named_by(&sent[..140]), None);
+        assert_eq!(named_by(&[0; 200]), None);
+        assert_eq!(told("bob", &begun), None);
+        // Of another registrar, or of another program.
+        assert!(step_of(&program, &payer, "alice", &begun).is_none());
+        assert!(step_of(&payer, &registrar, "alice", &begun).is_none());
+
+        for pending in [None, Some(&[4u8; 32])] {
+            for payer in [&payer, &master] {
+                let moved =
+                    recover(&program, payer, &master, "alice", &device, pending, &hash).unwrap();
+                assert_eq!(told("alice", &moved), Some(RecordStep::Recovered(device)));
+                assert_eq!(told("bob", &moved), None);
+                // Nothing more and nothing less than that message.
+                let mut longer = moved.clone();
+                longer.push(0);
+                assert_eq!(told("alice", &longer), None);
+                for end in 0..moved.len() {
+                    assert_eq!(told("alice", &moved[..end]), None);
+                }
+            }
+        }
+        let other = [4u8; 32];
+        let words = finish_master(&program, &payer, &master, &other, "alice", &hash).unwrap();
+        assert_eq!(told("alice", &words), Some(RecordStep::NewWords));
+        assert_eq!(told("bob", &words), None);
+        // What leaves the generation as it is.
+        for message in [
+            request_master(&program, &payer, &device, &other, "alice", &hash),
+            cancel(&program, &payer, &master, &other, "alice", &hash),
+        ] {
+            assert_eq!(told("alice", &message.unwrap()), None);
+        }
     }
 }

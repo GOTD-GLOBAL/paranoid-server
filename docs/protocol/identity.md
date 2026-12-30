@@ -118,20 +118,7 @@ of the matching builder with the registrar as payer:
 | `cancel` | `master`, `new_master`, `master_signature` | master |
 | `finish` | `old_master`, `new_master` | none: anyone may finish a request whose delay has passed. The registrar first reads the finalized record and pays only when it holds `old_master` and a request for `new_master` that is due (`409 request_not_due` otherwise); what it pays is charged to the record, not to a master key. Its own signature is all a completion needs, so the registrar also sends the transaction itself, one attempt for a message, five seconds after its answer, whatever the asker did with the signature: a node that already sees the request carried out does not send it. For that it signs a completion only for a blockhash that has 40 blocks of life left (`400 blockhash_expired` otherwise, nothing charged). That a completion landed is known only from the finalized record |
 
-The registrar refuses (`error`): a name that is not canonical
-(`invalid_name`) or, for a registration, is protected (`name_protected`,
-403; the list is `server/protected-names.txt`, matched also through `_`,
-trailing digits and digits written for letters), a blockhash it did not hand
-out in the last 150 seconds (`unknown_blockhash`), an RPC that is not on the
-pinned cluster (`wrong_cluster`, 503), a wallet below 0.02 SOL
-(`registrar_empty`, 503), a master or device key that is not a key the
-program accepts, or a device equal to the master (`invalid_master`,
-`invalid_device`), a signature that does not fit the message it built
-(`invalid_master_signature`, `invalid_signature`), fields that do not
-belong to the kind (`invalid_request`), more than its hourly or daily
-number of signed transactions (`registrar_limit`, 429) and a seventh
-distinct transaction for one master key in a day (`registrar_used`, 409).
-The same request again returns the same signature and is not counted. What
+The registrar refuses (`error`): a name that is not canonical (`invalid_name`) or, for a registration, is protected (`name_protected`, 403; the list is `server/protected-names.txt`, matched also through `_`, trailing digits and digits written for letters), a blockhash it did not hand out in the last 150 seconds (`unknown_blockhash`), an RPC that is not on the pinned cluster (`wrong_cluster`, 503), a wallet below 0.02 SOL (`registrar_empty`, 503), a master or device key that is not a key the program accepts, or a device equal to the master (`invalid_master`, `invalid_device`), a signature that does not fit the message it built (`invalid_master_signature`, `invalid_signature`), fields that do not belong to the kind (`invalid_request`), more than its hourly or daily number of signed transactions (`registrar_limit`, 429) and a seventh distinct transaction for one master key in a day (`registrar_used`, 409). The same request again returns the same signature and is not counted. What
 is signed is charged in a ledger in the registrar's database before the
 signature is returned, so the limits hold across restarts. A registrar that drains before a stop answers `prepare`, and once nothing it handed out can be signed any more every route, with `503 registrar_draining` ([drain](../api/server.md#paranoid-registrar)): the apps do not retry a registration or a change of words by themselves, while a chosen photo stays chosen and is tried again later.
 
@@ -186,23 +173,18 @@ when the move landed, and a move that can no longer land is dropped. While
 whether to move. A phone whose nickname went
 elsewhere and that has no words answers `Revoked`.
 
-A phone that reads the record of its own nickname and finds another device
-there records that the nickname moved, whatever operation read the record
-and whatever that operation then answers. With it the phone keeps the
-generation of that record. The nickname is this phone's again only by a
-record of that nickname at a later generation: an answer that names this
-phone at that generation or an earlier one comes from a node that lags
-behind, changes nothing and is reported as a network failure. The same
-holds the other way: a phone that holds the nickname at some generation is
-not told that it moved by a record that is not later. A state written
-before the generation of a move was kept counts the generation at which
-the phone last held the nickname instead.
+A phone that reads the record of its own nickname and finds another device there records that the nickname moved, whatever operation read the record and whatever that operation then answers. With it the phone keeps the generation of that record. The nickname is this phone's again only by a record of that nickname at a later generation: an answer that names this phone at that generation or an earlier one comes from a node that lags behind, changes nothing and is reported as a network failure. The same holds the other way: a phone that holds the nickname at some generation is not told that it moved by a record that is not later. A state written before the generation of a move was kept counts the generation at which the phone last held the nickname instead.
 
 A registration transaction is stored before it is sent, an unexpired one is
 sent again unchanged (three times at most), and another name can be chosen
 only after the earlier transaction has expired, or at once when somebody
 else got the name: the phone then drops the lost attempt and keeps its words
 and device key.
+
+### Age of a nickname
+
+The record holds no time, the transactions that wrote it do. `Servers.nickname_age` tells of a contact's nickname when it was registered and when its device key last became another one (`PhoneChange`: `Never`, `Moved` with the time, `Unknown`); new recovery words, or a move to the key that was there, are no change of phone. It reads the finalized record, from no older bank than the last time it did; the answer is of that record. It only tells: what the phone keeps of a contact, its confirmation, routes and links, is neither used nor changed. When another call has told of a newer record meanwhile, the call fails and is to be repeated. Then it asks the public endpoints, all at once (never the registry service), for the transactions that name the record's address, pages of 50 up to 500, from no older bank than the record's: an endpoint that has not come to it is asked again. The lists are gone through while others are still coming, the longest there is at each moment, since some endpoints keep the last days only; a slow endpoint holds nobody up, and a transaction that cannot be had is passed over. Each transaction is asked only of as many endpoints as must agree, those that list it first, then those that give no list, those that list it not, and those whose list has not come, since public endpoints refuse questions that come too fast; one that takes longer than a second is asked last from then on and another one in its place, and one that refuses for now is left alone for 2 seconds, then 4 and 8; while all are, nothing is taken up. A transaction that could not be proved because an endpoint refused or did not answer is asked for again, while there is time. So is one that an endpoint did not have and then names in its list. An endpoint that does not serve the question is asked no more. The whole, the reading of the record included, takes 30 seconds at most, which does not reach through dozens of moves. For the nickname this phone holds or held it answers `own_nickname`.
+Such a list proves nothing. An answer that is not the transaction asked for, by the signature that names it, is no answer, and a step later than the bank the record was read from is left out. What counts is a transaction that is byte for byte the `register`, `recover` or `finish_master` message of this library for that nickname, with the pinned registrar as the payer of a `register`, whose signatures verify, and that two endpoints show executed in the same block at the same time; the time is the block's. A `register` counts when it made the accounts (it has inner instructions): the program accepts the same one again and does nothing. Every later step raises the record's generation by one, so the change of phone is told only when the registration and as many steps as the generation says are found, and they end at the record's present key: then none is missing. The order of steps within one block is not known: where it matters, the change is unknown. At generation 1 there was no step, so the phone never changed, also when the registration is not found. What is not found so, also because somebody buried it under transactions that name the record, or because the words signed a transaction of another form, is unknown in the answer, never guessed. A complete answer is kept in memory for that device key and generation while the app runs; nothing of the history is stored, and no route, link or login depends on it.
 
 ### New recovery words
 
