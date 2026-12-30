@@ -109,6 +109,15 @@ pub struct Timing {
     /// How long a phone stays in a group call without a live session: the
     /// time it may take to open the next one when one has ended.
     pub call_session: Duration,
+    /// The used share of the database's disk from which no archive takes a
+    /// new record (ADR-0099): the share the administrator is alerted at. A
+    /// value above 1, which no disk reaches, leaves the disk unread: for
+    /// tests, whose database may not name its directory to them.
+    pub archive_disk: f64,
+    /// Whether the server sweeps archives by itself (`archive::sweep`), as
+    /// every server does. Off only where a test must see what a request
+    /// does without it.
+    pub archive_sweeps: bool,
 }
 impl Default for Timing {
     fn default() -> Self {
@@ -141,6 +150,8 @@ impl Default for Timing {
             forwarder: crate::call_media::Timing::default(),
             call_sweep: Duration::from_secs(10),
             call_session: Duration::from_secs(60),
+            archive_disk: crate::status::DISK_LOW,
+            archive_sweeps: true,
         }
     }
 }
@@ -223,8 +234,42 @@ pub(crate) struct Service {
     pub(crate) calls: Option<crate::call_media::Forwarder>,
     /// Live signals between contacts (ADR-0039), on an identity-v3 server.
     live: crate::signals::Live,
+    /// Signalled when an archive was deleted (ADR-0099): its records go
+    /// without waiting for the hour (`archive::sweep`).
+    pub(crate) archives: Arc<tokio::sync::Notify>,
 }
+/// Wakes the sweep of archives when it is dropped: made before a commit that
+/// deletes an archive, it also wakes when the request is given up while the
+/// commit is under way. The sweep begins by waiting for the `ss_meta` lock
+/// the committing transaction holds, so it sees what was committed.
+pub(crate) struct SweepArchives(Arc<tokio::sync::Notify>);
+impl Drop for SweepArchives {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
 impl Service {
+    /// See `SweepArchives`.
+    pub(crate) fn sweep_archives(&self) -> SweepArchives {
+        SweepArchives(self.archives.clone())
+    }
+
+    /// Whether the disk of the database is too full for an archive to take
+    /// a new record (ADR-0099). A server that cannot tell takes none: one
+    /// that does not watch its host (it has no administrator, who alone
+    /// turns keeping on and off), or whose disk cannot be read now.
+    pub(crate) fn archive_disk_full(&self) -> bool {
+        let Some(monitor) = self.v3.as_ref().and_then(|v3| v3.status.as_ref()) else {
+            return true;
+        };
+        // A share above the whole disk is never reached: nothing to read.
+        self.timing.archive_disk <= 1.0
+            && monitor
+                .disk_used()
+                .is_none_or(|used| used >= self.timing.archive_disk)
+    }
+
     /// What `GET /health` says of calls prepared while they ring (ADR-0056):
     /// `call_hint`, on a server that wakes through the push relay, and
     /// `turn_early`, on one that gives relay credentials.
@@ -439,6 +484,9 @@ pub(crate) async fn service(
         // start and then every hour.
         sqlx::raw_sql(crate::signals::SCHEMA).execute(&pool).await?;
         crate::signals::sweep(&pool).await?;
+        // ADR-0099: the archives of members' chats, additive like the
+        // tables above; nothing is kept until the administrator says so.
+        crate::archive::prepare(&pool).await?;
     }
     let grouped = v3.is_some();
     let expiring = pool.clone();
@@ -550,9 +598,33 @@ pub(crate) async fn service(
         avatars,
         calls,
         live: crate::signals::Live::default(),
+        archives: Arc::default(),
     });
     alert_administrator(&s);
     if s.v3.is_some() {
+        // ADR-0099: archives past their time and the records of archives
+        // that are gone are deleted at start, every hour, and at once when
+        // an archive was deleted.
+        let (service, wanted) = (Arc::downgrade(&s), s.archives.clone());
+        let sweeps = s.timing.archive_sweeps;
+        tokio::spawn(async move {
+            if !sweeps {
+                return;
+            }
+            loop {
+                let Some(pool) = service.upgrade().map(|s| s.pool.clone()) else {
+                    return;
+                };
+                if let Err(error) = crate::archive::sweep(&pool).await {
+                    eprintln!(
+                        "archives are not swept, next try within the hour: {}",
+                        crate::groups::failure(&error)
+                    );
+                }
+                drop(pool);
+                let _ = tokio::time::timeout(Duration::from_secs(3600), wanted.notified()).await;
+            }
+        });
         // ADR-0089: the accounts of members whose stay has ended are deleted
         // at start and then every ten minutes, and their live sessions end
         // with it: a pass that fails is tried again well within the hour.
@@ -566,7 +638,10 @@ pub(crate) async fn service(
                 };
                 loop {
                     match crate::account_deletion::end_stays(&s.pool).await {
-                        Ok(Some(retired)) => s.retire_all(&retired).await,
+                        Ok(Some(retired)) => {
+                            s.retire_all(&retired).await;
+                            s.archives.notify_one();
+                        }
                         Ok(None) => break,
                         Err(_) => {
                             eprintln!("ended stays are not removed, next try in ten minutes");
@@ -724,6 +799,7 @@ pub(crate) fn uses_login_bucket(path: &str) -> bool {
             && !matches!(
                 path,
                 "/v3/routes"
+                    | "/v3/archive"
                     | "/v3/devices/list"
                     | "/v3/devices/stop"
                     | "/v3/devices/own"
@@ -813,13 +889,23 @@ pub(crate) fn routes(
                 // now; its administrator may have changed it since the start.
                 // A failed read is not «no trial»: the answer is an error.
                 if live.v3.is_some() {
+                    // ADR-0099: and what it keeps of its members' chats now.
                     let read = match live.pool.acquire().await {
-                        Ok(mut conn) => crate::trial::current(&mut conn).await,
+                        Ok(mut conn) => match crate::trial::current(&mut conn).await {
+                            Ok(trial) => crate::archive::mode(&mut conn)
+                                .await
+                                .map(|mode| (trial, mode)),
+                            Err(error) => Err(error),
+                        },
                         Err(error) => Err(error),
                     };
                     match read {
-                        Ok(Some(until)) => health["trial"] = serde_json::json!({"until": until}),
-                        Ok(None) => {}
+                        Ok((trial, mode)) => {
+                            if let Some(until) = trial {
+                                health["trial"] = serde_json::json!({"until": until});
+                            }
+                            health["archive_mode"] = mode.into();
+                        }
                         Err(_) => {
                             return Failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
                                 .into_response()
@@ -1308,6 +1394,8 @@ pub(crate) fn session_proof(
                         | "/v3/admin/member/list"
                         | "/v3/admin/member/remove"
                         | "/v3/admin/trial"
+                        | "/v3/admin/archive"
+                        | "/v3/archive"
                         | "/v3/routes"
                         | "/v3/admin/routes"
                         | "/v3/admin/server/status"
@@ -1540,6 +1628,24 @@ async fn session_query(
         tx.commit().await?;
         return Ok(answer);
     }
+    if uri.path() == "/v3/archive" {
+        // ADR-0099: identity-v3 only; refused by the session proof otherwise.
+        let mut tx = checked_transaction(s, context, credential).await?;
+        // Archives whose time is over go first and for good, whatever this
+        // request then answers: a refusal rolls back only its own work.
+        if crate::archive::lapse(&mut tx).await? {
+            let _sweep = s.sweep_archives();
+            tx.commit().await?;
+            tx = checked_transaction(s, context, credential).await?;
+        }
+        let place = (s.realm.as_str(), s.pin.as_str());
+        let (answer, deleted) =
+            crate::archive::control(&mut tx, place, s.archive_disk_full(), credential, body)
+                .await?;
+        let _sweep = deleted.then(|| s.sweep_archives());
+        tx.commit().await?;
+        return Ok(answer);
+    }
     if uri.path().starts_with("/v3/devices/") {
         // ADR-0069: identity-v3 only; refused by the session proof otherwise.
         return crate::devices::session(s, context, credential, uri.path(), body).await;
@@ -1626,6 +1732,8 @@ async fn session_query(
             return Err(denied());
         }
         let (result, accounts) = crate::account_deletion::delete(&mut tx, credential, body).await?;
+        // ADR-0099: the records of the member's archive go now.
+        let _sweep = s.sweep_archives();
         s.commit_retiring(tx, accounts).await?;
         return Ok(result);
     }
@@ -1664,6 +1772,21 @@ async fn session_query(
             // ADR-0055: the administrator names the server's routes.
             crate::admission::caller(&mut tx, v3.admin.as_deref(), credential).await?;
             let answer = crate::route_list::change(&mut tx, &s.realm, &s.pin, body).await?;
+            tx.commit().await?;
+            return Ok(answer);
+        }
+        if uri.path() == "/v3/admin/archive" {
+            // ADR-0099: what the server keeps of its members' chats.
+            crate::admission::caller(&mut tx, v3.admin.as_deref(), credential).await?;
+            // As for a member's request: what is over is gone before the
+            // mode can change, also when the change is refused.
+            if crate::archive::lapse(&mut tx).await? {
+                let _sweep = s.sweep_archives();
+                tx.commit().await?;
+                tx = checked_transaction(s, context, credential).await?;
+                crate::admission::caller(&mut tx, v3.admin.as_deref(), credential).await?;
+            }
+            let answer = crate::archive::admin(&mut tx, s.archive_disk_full(), body).await?;
             tx.commit().await?;
             return Ok(answer);
         }
@@ -2896,6 +3019,8 @@ mod tests {
             "/v3/admin/server/update/abababababababababababababababababababababababababababababababab/0",
             "/v2/messages",
             "/v2/events",
+            "/v3/archive",
+            "/v3/admin/archive",
             "/health",
         ] {
             assert!(!uses_login_bucket(path), "{path}");

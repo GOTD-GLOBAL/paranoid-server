@@ -285,7 +285,17 @@ pub async fn delete_cli(name: &str) -> Result<(), Box<dyn std::error::Error>> {
         .connect_with(options)
         .await?;
     let deleted = delete_by_name(&pool, name).await?;
+    // The deletion is committed: its result is told whatever follows.
     println!("{}", json!({"name": name, "deleted": deleted}));
+    // ADR-0099: the records of the member's archive go with it; no running
+    // server is told of a deletion made here. What fails here is left to
+    // the server's next cleanup and is no failure of the deletion.
+    if let Err(error) = crate::archive::purge(&pool).await {
+        eprintln!(
+            "the account is deleted; records of deleted archives are left to the server's next cleanup: {}",
+            crate::groups::failure(&error)
+        );
+    }
     Ok(())
 }
 

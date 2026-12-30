@@ -606,17 +606,21 @@ pub async fn app_with_trial(
             // The filesystem that holds the database: its data directory, as the
             // database names it. A role that may not read the setting, or a
             // database on another machine, leaves the socket's directory, then `/`.
-            let data = sqlx::query_scalar::<_, String>("SELECT current_setting('data_directory')")
+            let named = sqlx::query_scalar::<_, String>("SELECT current_setting('data_directory')")
                 .fetch_one(&pool)
                 .await
                 .ok()
                 .map(std::path::PathBuf::from)
-                .filter(|path| path.is_absolute() && path.exists())
-                .or_else(|| pool.connect_options().get_socket().map(|p| p.to_path_buf()));
+                .filter(|path| path.is_absolute() && path.exists());
+            // ADR-0099: only the directory the database named says how full
+            // its disk is for keeping archives.
+            let known = named.is_some();
+            let data =
+                named.or_else(|| pool.connect_options().get_socket().map(|p| p.to_path_buf()));
             let (read, every) = match &host {
                 Some((root, every)) => (crate::status::Host::at(root), *every),
                 None => (
-                    crate::status::Host::system(data.as_deref()),
+                    crate::status::Host::system(data.as_deref(), known),
                     crate::status::TICK,
                 ),
             };
@@ -728,6 +732,13 @@ pub async fn app_with_trial(
         .route("/v3/admin/member/list", post(session_operation))
         .route("/v3/admin/member/remove", post(session_operation))
         .route("/v3/admin/trial", post(session_operation))
+        .route("/v3/admin/archive", post(session_operation))
+        .route(
+            "/v3/archive",
+            post(session_operation).layer(axum::extract::DefaultBodyLimit::max(
+                crate::archive::BODY_LIMIT,
+            )),
+        )
         .route("/v3/routes", post(session_operation))
         .route("/v3/admin/routes", post(session_operation));
     let mut health = json!({"status":"ok","protocol":"paranoid-identity-v3","realtime":"signed-long-poll-v1","admission":admission,
@@ -737,7 +748,8 @@ pub async fn app_with_trial(
         "avatars": if s.avatars.server > 0 { "avatar-v1" } else { "off" },
         "signals": "signals-v1", "devices": crate::devices::ANNOUNCED,
         "device_messages": crate::device_messages::ANNOUNCED,
-        "repeats": "repeats-v1", "stays": crate::admission::STAYS});
+        "repeats": "repeats-v1", "stays": crate::admission::STAYS,
+        "archive": crate::archive::ANNOUNCED});
     // ADR-0056: hints in call wakes, and early relay credentials for a ring.
     // ADR-0065: the facts a reservation may carry, while attachments are on.
     if attachments != "off" {

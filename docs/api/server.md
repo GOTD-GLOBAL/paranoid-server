@@ -8,7 +8,7 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 
 | Route | Auth | Purpose |
 | --- | --- | --- |
-| `GET /health` | none | Liveness, protocol name, admission mode, for a trial server until when it admits new members ([identity](../protocol/identity.md)), whether it takes call hints and gives early TURN credentials, and the facts an attachment reservation may carry (`attachment_facts`), and that it takes linked devices (`devices`) and messages to several devices (`device_messages`), and that invitations can name a stay (`stays`) ([transport](../protocol/transport.md#health)); `503 unavailable` when the database cannot be read |
+| `GET /health` | none | Liveness, protocol name, admission mode, for a trial server until when it admits new members ([identity](../protocol/identity.md)), whether it takes call hints and gives early TURN credentials, and the facts an attachment reservation may carry (`attachment_facts`), and that it takes linked devices (`devices`) and messages to several devices (`device_messages`), and that invitations can name a stay (`stays`) ([transport](../protocol/transport.md#health)); `503 unavailable` when the database cannot be read; `archive` and `archive_mode`, that it knows archives and whether it keeps chats now ([archive](../protocol/archive.md)) |
 | `POST /v2/auth/challenge` | none | Challenge for a device proof |
 | `POST /v2/auth/verify` | proof | Device binding status |
 | `POST /v2/session` | proof | Open a signed session |
@@ -44,6 +44,7 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 | `PUT /v3/avatar/{serial}` | session | Bring the caller's photo: the manifest and both files as raw bytes |
 | `GET /v3/avatar/{account}/small`, `GET /v3/avatar/{account}/large` | session | One file of a photo the caller may see |
 | `POST /v3/account/delete` | session | Delete own account ([identity](../protocol/identity.md#account-deletion)) |
+| `POST /v3/archive` | session of the main phone | The member's archive of sealed records of its chats, on a server whose administrator turned keeping on: its wrapped keys, appending records to its chain, reading them back, deleting it ([archive](../protocol/archive.md)) |
 | `POST /v3/invitation/inspect` | invitation code | Whether an invitation can still be used, and the days its people stay (`stay`, or null) |
 | `POST /v3/admin/invitation/create` | session, administrator | Create an invitation, for one person or for many, with `stay` for the days its people are members (1 to 365) |
 | `POST /v3/admin/invitation/list` | session, administrator | List invitations, each with its `stay` |
@@ -51,6 +52,7 @@ Reference for `paranoid-server` in `identity-v3` mode. Wire formats are in
 | `POST /v3/admin/member/list` | session, administrator | List the members, each with `leaves`, the end of its membership or null |
 | `POST /v3/admin/member/remove` | session, administrator | Remove a member for good |
 | `POST /v3/admin/trial` | session, administrator | Set, move or end the server's trial (#439) |
+| `POST /v3/admin/archive` | session, administrator | Read or set whether the server keeps its members' chats (`nothing` or `chats`) and the limits of a member's archive and of all of them ([archive](../protocol/archive.md#the-administrators-mode)) |
 | `POST /v3/routes` | session | The server's list of routes, signed by its routes key ([routes](../protocol/routes.md)) |
 | `POST /v3/admin/routes` | session, administrator | Name the server's routes and how many days the list lasts ([routes](../protocol/routes.md)) |
 | `POST /v3/admin/server/status` | session, administrator | The state of the server's host ([below](#the-host-for-its-administrator)) |

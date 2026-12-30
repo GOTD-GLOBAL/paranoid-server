@@ -547,5 +547,26 @@
         "Если у отправителя оборвалась связь при отправке, сообщение может прийти без уведомления."
       ]
     }
+  },
+  {
+    "release": 58,
+    "new": {
+      "en": [
+        "The server can keep its members' chats as sealed records. Off until the administrator turns it on.",
+        "The apps do not use it yet."
+      ],
+      "ru": [
+        "Сервер может хранить переписку участников в запертом виде. Выключено, пока администратор не включит.",
+        "Приложения этим пока не пользуются."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "The server keeps no new chats and clears none; an account's deletion still takes its archive, not its records."
+      ],
+      "ru": [
+        "Сервер не хранит новую переписку и ничего не чистит; с аккаунтом уходит его архив, но не строки записей."
+      ]
+    }
   }
 ]

@@ -316,6 +316,8 @@ async fn serve_using(
     // passes; nothing else differs.
     let timing = paranoid_server::identity_v3::Timing {
         registry_period: std::time::Duration::from_millis(200),
+        // The disk of the machine that runs the tests decides nothing.
+        archive_disk: 2.0,
         ..Default::default()
     };
     serve_timed(db, administrator, registry, timing).await
@@ -906,6 +908,8 @@ async fn legacy_registration_and_unknown_routes_are_absent() {
         fields,
         [
             "admission",
+            "archive",
+            "archive_mode",
             "attachment_facts",
             "attachments",
             "avatars",
@@ -14543,4 +14547,1077 @@ async fn what_waits_for_an_ended_account_goes_at_once() {
     assert_eq!(waiting_for(&s, account).await, []);
     assert_eq!(totals_of(&s, &main).await, (0, 0, 4));
     assert_eq!(totals_of(&s, "server").await, (0, 0, 4));
+}
+
+// ADR-0099: a member's archive of sealed records (docs/protocol/archive.md).
+
+/// A member admitted to the closed server of `admin` by an invitation.
+async fn invited(s: &Server, admin: &Member, name: &str) -> Member {
+    let (_, code) = invite(s, admin).await;
+    let user = user(name);
+    s.registry.register(&user);
+    let device = device();
+    let (status, v) = enroll_invited(s, &user, &device, &code).await;
+    assert_eq!(status, 200, "{v}");
+    Member {
+        session: open_session(s, &device).await,
+        user,
+        device,
+    }
+}
+
+/// A closed server, its administrator and one member; with `keeps`, the
+/// administrator has turned the keeping of chats on.
+async fn archive_server(tag: &str, keeps: bool) -> (Server, Member, Member) {
+    let s = closed_server(&user(&format!("admin_{tag}"))).await;
+    let admin = member(&s, &format!("admin_{tag}")).await;
+    let guest = invited(&s, &admin, &format!("guest_{tag}")).await;
+    if keeps {
+        let (status, v) = archive_admin(&s, &admin, json!({"mode": "chats"})).await;
+        assert_eq!(status, 200, "{v}");
+    }
+    (s, admin, guest)
+}
+
+/// The administrator's request; a change is sent for the version of the
+/// settings the server tells now, unless `body` names one.
+async fn archive_admin(s: &Server, admin: &Member, mut body: Value) -> (u16, Value) {
+    let changes = body.as_object().is_some_and(|fields| !fields.is_empty());
+    if changes && body.get("version").is_none() {
+        let (_, told) = as_member(s, admin, "/v3/admin/archive", json!({})).await;
+        if let Some(version) = told.get("version") {
+            body["version"] = version.clone();
+        }
+    }
+    as_member(s, admin, "/v3/admin/archive", body).await
+}
+
+/// The member's turn as the server tells it now.
+async fn archive_turn(s: &Server, m: &Member) -> Value {
+    let (status, v) = archive(s, m, json!({"op": "state"})).await;
+    assert_eq!(status, 200, "{v}");
+    v["turn"].clone()
+}
+
+async fn archive(s: &Server, m: &Member, body: Value) -> (u16, Value) {
+    as_member(s, m, "/v3/archive", body).await
+}
+
+/// The bytes of a record of `size` that no other `seed` gives.
+fn record_bytes(seed: u8, size: usize) -> Vec<u8> {
+    (0..size).map(|at| seed ^ (at % 251) as u8).collect()
+}
+
+/// The name the server gave the archive of each nickname a test opened.
+static ARCHIVES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The name of the archive of `name` as it was last told; zeros before.
+fn archive_name(name: &str) -> String {
+    let told = ARCHIVES.lock().unwrap();
+    let found = told.iter().rev().find(|(of, _)| of == name);
+    found.map_or_else(|| "0".repeat(32), |(_, id)| id.clone())
+}
+
+/// Reads the name of the archive `m`, whose nickname is `name`, has now.
+async fn archive_told(s: &Server, m: &Member, name: &str) -> String {
+    let (status, v) = archive(s, m, json!({"op": "state"})).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["archive"]["id"].as_str().unwrap().to_owned();
+    assert!(id.len() == 32 && id != "0".repeat(32), "{v}");
+    ARCHIVES.lock().unwrap().push((name.to_owned(), id.clone()));
+    id
+}
+
+/// The chain of the archive of `name` on the test server after `records`.
+fn chain_after(name: &str, records: &[Vec<u8>]) -> String {
+    use sha2::{Digest, Sha256};
+    let start = paranoid_key_protocol::transcript(&[
+        "paranoid-archive-chain-v1",
+        REALM,
+        &"a".repeat(64),
+        &record_of(name),
+        &archive_name(name),
+    ]);
+    let mut chain = Sha256::digest(start).to_vec();
+    for record in records {
+        let mut hash = Sha256::new();
+        hash.update(&chain);
+        hash.update(Sha256::digest(record));
+        chain = hash.finalize().to_vec();
+    }
+    chain.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// An `append` of plain records at `position` of the archive of `name`
+/// that holds `before`.
+fn append_of(name: &str, before: &[Vec<u8>], records: &[Vec<u8>]) -> Value {
+    let records: Vec<Value> = records
+        .iter()
+        .map(|bytes| json!({"record": base64(bytes)}))
+        .collect();
+    json!({"op": "append", "position": before.len(), "chain": chain_after(name, before), "records": records})
+}
+
+/// The request that opens the archive of `m` in the turn the server tells.
+async fn opening(s: &Server, m: &Member) -> Value {
+    let (status, v) = archive(s, m, json!({"op": "state"})).await;
+    assert_eq!(status, 200, "{v}");
+    json!({"op": "key", "id": "1".repeat(64), "wrapped": base64(&[9; 72]), "turn": v["turn"]})
+}
+
+async fn open_archive(s: &Server, m: &Member, name: &str) -> String {
+    let key = opening(s, m).await;
+    let (status, v) = archive(s, m, key).await;
+    assert_eq!(status, 200, "{v}");
+    archive_told(s, m, name).await
+}
+
+async fn archive_rows(s: &Server) -> (i64, i64, i64, i64) {
+    sqlx::query_as("SELECT (SELECT count(*) FROM id_archives),(SELECT count(*) FROM id_archive_keys),(SELECT count(*) FROM id_archive_records),(SELECT count(*) FROM id_archive_gone)")
+        .fetch_one(&s.db)
+        .await
+        .unwrap()
+}
+
+/// What all archives count, as the server keeps it and as their rows add up.
+async fn archive_bytes(s: &Server) -> (i64, i64) {
+    sqlx::query_as("SELECT (SELECT bytes FROM id_archive_state),(SELECT coalesce(sum(bytes),0)::bigint FROM id_archives)")
+        .fetch_one(&s.db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_server_keeps_no_chats_until_its_administrator_turns_that_on() {
+    let (s, admin, guest) = archive_server("off", false).await;
+    let health = || async {
+        let health = s.http.get(format!("{}/health", s.url)).send().await;
+        health.unwrap().json::<Value>().await.unwrap()
+    };
+    let told = health().await;
+    assert_eq!(told["archive"], "archive-v1");
+    assert_eq!(told["archive_mode"], "nothing");
+
+    let nothing =
+        json!({"mode": "nothing", "member_mb": 64, "ends": null, "turn": 0, "archive": null});
+    assert_eq!(
+        archive(&s, &guest, json!({"op": "state"})).await,
+        (200, nothing)
+    );
+    let key = opening(&s, &guest).await;
+    assert_eq!(
+        error(&archive(&s, &guest, key.clone()).await),
+        (409, "archive_off")
+    );
+    for op in ["read", "delete"] {
+        let body = match op {
+            "delete" => json!({"op": op, "turn": 0}),
+            _ => json!({"op": op}),
+        };
+        let answer = archive(&s, &guest, body).await;
+        match op {
+            "delete" => assert_eq!(answer, (200, json!({"deleted": true}))),
+            _ => assert_eq!(error(&answer), (404, "archive_unknown")),
+        }
+    }
+    assert_eq!(archive_rows(&s).await, (0, 0, 0, 0));
+
+    // Only the administrator reads and changes what the server keeps.
+    assert_eq!(
+        error(&archive_admin(&s, &guest, json!({})).await),
+        (403, "not_administrator")
+    );
+    let unchanged = json!({"version": 0, "mode": "nothing", "member_mb": 64, "server_mb": 2048, "ends": null,
+        "archives": 0, "bytes": 0, "full": null});
+    assert_eq!(archive_admin(&s, &admin, json!({})).await, (200, unchanged));
+    assert_eq!(
+        error(&archive_admin(&s, &admin, json!({"mode": "chats_and_files"})).await),
+        (409, "archive_mode_unsupported")
+    );
+    for bad in [
+        json!({"mode": "all"}),
+        json!({"mode": null}),
+        json!({"member_mb": 0}),
+        json!({"member_mb": 65537}),
+        json!({"server_mb": 0}),
+        json!({"server_mb": 16777217}),
+        json!({"mode": "chats", "x": 1}),
+        json!({"version": 0}),
+        json!({"mode": "chats", "version": null}),
+        json!([]),
+    ] {
+        let answer = archive_admin(&s, &admin, bad.clone()).await;
+        assert_eq!(error(&answer), (400, "invalid_envelope"), "{bad}");
+    }
+    assert_eq!(health().await["archive_mode"], "nothing");
+
+    let (status, v) = archive_admin(
+        &s,
+        &admin,
+        json!({"mode": "chats", "member_mb": 2, "server_mb": 8}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        (&v["mode"], &v["member_mb"], &v["server_mb"], &v["full"]),
+        (&json!("chats"), &json!(2), &json!(8), &Value::Null)
+    );
+    assert_eq!(health().await["archive_mode"], "chats");
+    let (status, v) = archive(&s, &guest, json!({"op": "state"})).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        v,
+        json!({"mode": "chats", "member_mb": 2, "ends": null, "turn": 1, "archive": null})
+    );
+    // A change names the version of the settings it was made for: one made
+    // for an earlier version, a repeated one too, changes nothing.
+    let (_, told) = archive_admin(&s, &admin, json!({})).await;
+    assert_eq!(told["version"], 1);
+    for late in [
+        json!({"mode": "nothing", "version": 0}),
+        json!({"member_mb": 9, "version": 2}),
+    ] {
+        assert_eq!(
+            error(&archive_admin(&s, &admin, late).await),
+            (409, "archive_stale")
+        );
+    }
+    let raw = as_member(&s, &admin, "/v3/admin/archive", json!({"mode": "nothing"})).await;
+    assert_eq!(error(&raw), (400, "invalid_envelope"));
+    assert_eq!(archive_admin(&s, &admin, json!({})).await.1, told);
+    // A limit named alone leaves the rest.
+    let (_, v) = archive_admin(&s, &admin, json!({"server_mb": 16})).await;
+    assert_eq!(
+        (&v["mode"], &v["member_mb"], &v["server_mb"]),
+        (&json!("chats"), &json!(2), &json!(16))
+    );
+    // A restart keeps what the administrator chose.
+    let s = restarted(s, Some(record_of("admin_off"))).await;
+    let told = s.http.get(format!("{}/health", s.url)).send().await;
+    let told: Value = told.unwrap().json().await.unwrap();
+    assert_eq!(told["archive_mode"], "chats");
+
+    // Started without its administrator, the server does not watch its disk
+    // and takes no record: nobody could turn keeping off.
+    let s = restarted(s, None).await;
+    let guest = Member {
+        session: open_session(&s, &guest.device).await,
+        ..guest
+    };
+    open_archive(&s, &guest, "guest_off").await;
+    let (status, v) = archive(
+        &s,
+        &guest,
+        append_of("guest_off", &[], &[record_bytes(1, 256)]),
+    )
+    .await;
+    assert_eq!(
+        (status, &v["stored"], &v["full"]),
+        (200, &json!(0), &json!("disk")),
+        "{v}"
+    );
+
+    // An open server has no administrator: nobody turns anything on.
+    let open = server().await;
+    let anyone = member(&open, "anyone_off").await;
+    assert_eq!(
+        error(&archive_admin(&open, &anyone, json!({"mode": "chats"})).await),
+        (403, "not_administrator")
+    );
+}
+
+#[tokio::test]
+async fn a_member_keeps_sealed_records_in_a_chain_and_reads_them_back() {
+    let (s, admin, guest) = archive_server("chain", true).await;
+    let name = "guest_chain";
+    for op in ["read", "unkey", "append"] {
+        let body = match op {
+            "unkey" => json!({"op": op, "id": "1".repeat(64), "turn": 0}),
+            "append" => append_of(name, &[], &[record_bytes(1, 256)]),
+            _ => json!({"op": op}),
+        };
+        assert_eq!(
+            error(&archive(&s, &guest, body).await),
+            (404, "archive_unknown"),
+            "{op}"
+        );
+    }
+
+    // The first wrapped key opens the archive, in the member's turn.
+    let (first, second) = ("1".repeat(64), "2".repeat(64));
+    let key = |id: &str, byte: u8, turn: &Value| json!({"op": "key", "id": id, "wrapped": base64(&[byte; 72]), "turn": turn});
+    let unkey = |id: &str, turn: &Value| json!({"op": "unkey", "id": id, "turn": turn});
+    let before = archive_turn(&s, &guest).await;
+    assert_eq!(before, 0);
+    let (status, v) = archive(&s, &guest, key(&first, 9, &before)).await;
+    assert_eq!(status, 200, "{v}");
+    let id = archive_told(&s, &guest, name).await;
+    let empty = json!({"id": id, "head": 0, "chain": chain_after(name, &[]), "bytes": 0,
+        "keys": [{"id": first, "wrapped": base64(&[9; 72])}]});
+    assert_eq!((&v["turn"], &v["archive"]), (&json!(1), &empty));
+    // The turn has moved: the same request once more is late, and so is
+    // any other made for the turn before.
+    for late in [
+        key(&first, 9, &before),
+        key(&second, 0, &before),
+        unkey(&first, &before),
+    ] {
+        assert_eq!(
+            error(&archive(&s, &guest, late).await),
+            (409, "archive_stale")
+        );
+    }
+    // In the present turn the same copy changes nothing; other bytes under
+    // the ID are refused.
+    let turn = archive_turn(&s, &guest).await;
+    let (_, v) = archive(&s, &guest, key(&first, 9, &turn)).await;
+    assert_eq!((&v["turn"], &v["archive"]), (&turn, &empty));
+    assert_eq!(
+        error(&archive(&s, &guest, key(&first, 8, &turn)).await),
+        (409, "idempotency_conflict")
+    );
+    for bad in [
+        json!({"op": "key", "id": "1".repeat(63), "wrapped": base64(&[9; 72]), "turn": turn}),
+        json!({"op": "key", "id": "A".repeat(64), "wrapped": base64(&[9; 72]), "turn": turn}),
+        json!({"op": "key", "id": first, "wrapped": "", "turn": turn}),
+        json!({"op": "key", "id": first, "wrapped": base64(&[9; 129]), "turn": turn}),
+        json!({"op": "key", "id": first, "wrapped": "not base64", "turn": turn}),
+        json!({"op": "key", "id": first, "turn": turn}),
+        json!({"op": "key", "id": first, "wrapped": base64(&[9; 72])}),
+        json!({"op": "key", "id": first, "wrapped": base64(&[9; 72]), "turn": null}),
+        json!({"op": "key", "id": first, "wrapped": base64(&[9; 72]), "turn": "1"}),
+        json!({"op": "key", "id": first, "wrapped": base64(&[9; 72]), "turn": turn, "archive": id}),
+        json!({"op": "unkey", "id": first}),
+        json!({"op": "unkey", "id": "A".repeat(64), "turn": turn}),
+        json!({"op": "delete"}),
+        json!({"op": "delete", "turn": turn, "archive": id}),
+        json!({"op": "open"}),
+        json!({}),
+    ] {
+        let answer = archive(&s, &guest, bad.clone()).await;
+        assert_eq!(error(&answer), (400, "invalid_envelope"), "{bad}");
+    }
+    assert_eq!(
+        error(&archive(&s, &guest, unkey(&first, &turn)).await),
+        (409, "archive_last_key")
+    );
+    // Up to four copies, and never none. Each change moves the turn.
+    for (index, key_id) in [&second, &"3".repeat(64), &"4".repeat(64)]
+        .iter()
+        .enumerate()
+    {
+        let turn = archive_turn(&s, &guest).await;
+        let (status, v) = archive(&s, &guest, key(key_id, index as u8, &turn)).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["turn"], turn.as_i64().unwrap() + 1);
+    }
+    let turn = archive_turn(&s, &guest).await;
+    assert_eq!(
+        error(&archive(&s, &guest, key(&"5".repeat(64), 5, &turn)).await),
+        (409, "archive_keys_full")
+    );
+    for key_id in [&first, &"3".repeat(64), &"4".repeat(64), &"4".repeat(64)] {
+        let turn = archive_turn(&s, &guest).await;
+        let (status, v) = archive(&s, &guest, unkey(key_id, &turn)).await;
+        assert_eq!(status, 200, "{v}");
+    }
+    let (_, v) = archive(&s, &guest, json!({"op": "state"})).await;
+    assert_eq!(
+        v["archive"]["keys"],
+        json!([{"id": second, "wrapped": base64(&[0; 72])}])
+    );
+    // A copy brought twice and then removed does not come back with the
+    // request that arrives last.
+    let turn = archive_turn(&s, &guest).await;
+    let brought = key(&"6".repeat(64), 6, &turn);
+    assert_eq!(archive(&s, &guest, brought.clone()).await.0, 200);
+    let turn = archive_turn(&s, &guest).await;
+    assert_eq!(
+        archive(&s, &guest, unkey(&"6".repeat(64), &turn)).await.0,
+        200
+    );
+    assert_eq!(
+        error(&archive(&s, &guest, brought).await),
+        (409, "archive_stale")
+    );
+    // Nor does one whose removal arrives first.
+    let turn = archive_turn(&s, &guest).await;
+    let (status, v) = archive(&s, &guest, unkey(&"7".repeat(64), &turn)).await;
+    assert_eq!(
+        (status, &v["turn"]),
+        (200, &json!(turn.as_i64().unwrap() + 1))
+    );
+    assert_eq!(
+        error(&archive(&s, &guest, key(&"7".repeat(64), 7, &turn)).await),
+        (409, "archive_stale")
+    );
+    let (_, v) = archive(&s, &guest, json!({"op": "state"})).await;
+    assert_eq!(
+        v["archive"]["keys"],
+        json!([{"id": second, "wrapped": base64(&[0; 72])}])
+    );
+
+    // Records are appended where the chain stands.
+    let records: Vec<Vec<u8>> = (0..5)
+        .map(|seed| record_bytes(seed, 256 + 64 * seed as usize))
+        .collect();
+    let (status, v) = archive(&s, &guest, append_of(name, &[], &records[..2])).await;
+    assert_eq!(status, 200, "{v}");
+    let counted = |records: &[Vec<u8>]| records.iter().map(|r| r.len() as i64 + 128).sum::<i64>();
+    assert_eq!(
+        v,
+        json!({"head": 2, "chain": chain_after(name, &records[..2]), "bytes": counted(&records[..2]),
+            "stored": 2, "full": null})
+    );
+    // The same request again changes nothing.
+    assert_eq!(
+        archive(&s, &guest, append_of(name, &[], &records[..2])).await,
+        (200, v.clone())
+    );
+    // Elsewhere than at the head, or on another chain, nothing is taken.
+    let mut ahead = append_of(name, &records[..3], &records[3..4]);
+    assert_eq!(
+        error(&archive(&s, &guest, ahead.clone()).await),
+        (409, "archive_stale")
+    );
+    ahead["position"] = json!(2);
+    assert_eq!(
+        error(&archive(&s, &guest, ahead).await),
+        (409, "archive_stale")
+    );
+    let other = append_of(name, &[], &[records[0].clone(), records[2].clone()]);
+    assert_eq!(
+        error(&archive(&s, &guest, other).await),
+        (409, "archive_stale")
+    );
+    let (_, state) = archive(&s, &guest, json!({"op": "state"})).await;
+    assert_eq!(state["archive"]["head"], 2);
+    // A request that begins below the head with what is stored there adds
+    // the rest.
+    let (status, v) = archive(&s, &guest, append_of(name, &records[..1], &records[1..])).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        v,
+        json!({"head": 5, "chain": chain_after(name, &records), "bytes": counted(&records),
+            "stored": 4, "full": null})
+    );
+    assert_eq!(
+        archive_bytes(&s).await,
+        (counted(&records), counted(&records))
+    );
+
+    for bad in [
+        json!({"op": "append", "position": 5, "chain": chain_after(name, &records), "records": []}),
+        json!({"op": "append", "position": -1, "chain": chain_after(name, &records), "records": [{"record": base64(&records[0])}]}),
+        json!({"op": "append", "position": 5, "chain": "", "records": [{"record": base64(&records[0])}]}),
+        json!({"op": "append", "position": 5, "chain": chain_after(name, &records), "records": [{"record": base64(&[1; 255])}]}),
+        json!({"op": "append", "position": 5, "chain": chain_after(name, &records), "records": [{"record": base64(&[1; 24577])}]}),
+        json!({"op": "append", "position": 5, "chain": chain_after(name, &records), "records": [{"record": base64(&records[0]), "empties": []}]}),
+        json!({"op": "append", "position": 5, "chain": chain_after(name, &records), "records": [{"record": base64(&records[0]), "empties": [5]}]}),
+        json!({"op": "append", "position": 5, "chain": chain_after(name, &records), "records": [{"record": base64(&records[0]), "empties": [1, 1]}]}),
+        json!({"op": "append", "position": 5, "chain": chain_after(name, &records), "records": [{"record": base64(&records[0]), "x": 1}]}),
+        json!({"op": "append", "position": 5, "chain": chain_after(name, &records), "records": [[base64(&records[0])]]}),
+        json!({"op": "append", "position": 5, "chain": chain_after(name, &records), "records": [[base64(&records[0]), [0]]]}),
+        json!({"op": "append", "position": 5, "chain": chain_after(name, &records), "records": [{"record": base64(&records[0]), "empties": null}]}),
+        json!({"op": "read", "from": 6}),
+        json!({"op": "read", "from": -1}),
+        json!({"op": "read", "limit": 0}),
+        json!({"op": "read", "limit": 101}),
+        json!({"op": "delete", "turn": 0, "all": true}),
+    ] {
+        let answer = archive(&s, &guest, bad.clone()).await;
+        assert_eq!(error(&answer), (400, "invalid_envelope"), "{bad}");
+    }
+
+    // Pages, in order, to the head.
+    let listed = |from: usize, to: usize| -> Vec<Value> {
+        (from..to)
+            .map(|at| json!({"position": at, "record": base64(&records[at])}))
+            .collect()
+    };
+    let (status, v) = archive(&s, &guest, json!({"op": "read", "limit": 2})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        v,
+        json!({"head": 5, "chain": chain_after(name, &records), "records": listed(0, 2), "next": 2})
+    );
+    let (_, v) = archive(&s, &guest, json!({"op": "read", "from": 2})).await;
+    assert_eq!(
+        (&v["records"], &v["next"]),
+        (&json!(listed(2, 5)), &Value::Null)
+    );
+    let (_, v) = archive(&s, &guest, json!({"op": "read", "from": 5})).await;
+    assert_eq!((&v["records"], &v["next"]), (&json!([]), &Value::Null));
+
+    // A page holds 256 KiB of records at most, and always one.
+    let big: Vec<Vec<u8>> = (0..12).map(|at| record_bytes(200 + at, 24576)).collect();
+    let mut all = records.clone();
+    let (status, v) = archive(&s, &guest, append_of(name, &all, &big[..5])).await;
+    assert_eq!((status, &v["stored"]), (200, &json!(5)), "{v}");
+    all.extend_from_slice(&big[..5]);
+    for part in [&big[5..10], &big[10..]] {
+        let (status, v) = archive(&s, &guest, append_of(name, &all, part)).await;
+        assert_eq!((status, &v["stored"]), (200, &json!(part.len())), "{v}");
+        all.extend_from_slice(part);
+    }
+    let (_, v) = archive(&s, &guest, json!({"op": "read", "from": 5})).await;
+    assert_eq!(
+        (v["records"].as_array().unwrap().len(), &v["next"]),
+        (10, &json!(15))
+    );
+    let (_, v) = archive(&s, &guest, json!({"op": "read", "from": 4})).await;
+    assert_eq!(
+        (v["records"].as_array().unwrap().len(), &v["next"]),
+        (11, &json!(15)),
+        "a small record and ten large ones"
+    );
+    let (_, v) = archive(&s, &guest, json!({"op": "read", "from": 15})).await;
+    assert_eq!(
+        (v["records"].as_array().unwrap().len(), &v["next"]),
+        (2, &Value::Null)
+    );
+    let records = all;
+    let listed = |from: usize, to: usize| -> Vec<Value> {
+        (from..to)
+            .map(|at| json!({"position": at, "record": base64(&records[at])}))
+            .collect()
+    };
+
+    // Nobody reads another member's archive: the administrator has none.
+    assert_eq!(
+        error(&archive(&s, &admin, json!({"op": "read"})).await),
+        (404, "archive_unknown")
+    );
+
+    // A linked device has no key of the archive and no way to it.
+    let tablet = linked();
+    with_devices(&s, &admin, &[&tablet]).await;
+    let session = open_session(&s, &tablet.device).await;
+    let (status, v) = session_json(
+        &s,
+        &tablet.device,
+        &session,
+        "/v3/archive",
+        &json!({"op": "state"}),
+    )
+    .await;
+    assert_eq!(error(&(status, v)), (403, "archive_main_only"));
+    // Nor is the administrator's linked device the administrator.
+    let (status, v) = session_json(
+        &s,
+        &tablet.device,
+        &session,
+        "/v3/admin/archive",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(error(&(status, v)), (401, "unauthorized"));
+
+    // The person's next phone finds the archive and goes on with it; the
+    // replaced one is out.
+    let (status, v) = call(&s, &guest.user, &device(), Purpose::Replace, "1", &op()).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(archive(&s, &guest, json!({"op": "state"})).await.0, 401);
+    let moved = recovered(&guest.user);
+    s.registry.record(&moved, 2);
+    let phone = device();
+    let (status, v) = call_at(&s, &moved, &phone, Purpose::Enroll, "0", 2).await;
+    assert_eq!(status, 200, "{v}");
+    let next = Member {
+        session: open_session(&s, &phone).await,
+        user: moved,
+        device: phone,
+    };
+    let (status, v) = archive(&s, &next, json!({"op": "state"})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        v["archive"],
+        json!({"id": id, "head": 17, "chain": chain_after(name, &records), "bytes": counted(&records),
+            "keys": [{"id": second, "wrapped": base64(&[0; 72])}]})
+    );
+    let (_, v) = archive(&s, &next, json!({"op": "read", "limit": 5})).await;
+    assert_eq!(v["records"], json!(listed(0, 5)));
+    let more = [record_bytes(7, 512)];
+    let (status, v) = archive(&s, &next, append_of(name, &records, &more)).await;
+    assert_eq!((status, &v["head"]), (200, &json!(18)), "{v}");
+}
+
+#[tokio::test]
+async fn limits_refuse_records_and_never_the_deletion_of_what_an_archive_holds() {
+    let (s, admin, guest) = archive_server("full", true).await;
+    let name = "guest_full";
+    let (_, v) = archive_admin(&s, &admin, json!({"member_mb": 1})).await;
+    assert_eq!(v["member_mb"], 1);
+    open_archive(&s, &guest, name).await;
+
+    // 1 MiB takes 42 records of 24576 bytes, each counted with 128 more.
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    let mut full = Value::Null;
+    while full.is_null() {
+        let batch: Vec<Vec<u8>> = (0..5)
+            .map(|at| record_bytes((held.len() + at) as u8, 24576))
+            .collect();
+        let (status, v) = archive(&s, &guest, append_of(name, &held, &batch)).await;
+        assert_eq!(status, 200, "{v}");
+        let stored = v["stored"].as_u64().unwrap() as usize;
+        held.extend_from_slice(&batch[..stored]);
+        assert_eq!(v["head"], held.len());
+        assert_eq!(v["chain"], chain_after(name, &held));
+        full = v["full"].clone();
+        assert!(held.len() <= 42, "{v}");
+    }
+    assert_eq!((held.len(), &full), (42, &json!("member")));
+    // Smaller ones still fit, until the room is less than one of them.
+    let small: Vec<Vec<u8>> = (0..29).map(|at| record_bytes(50 + at, 256)).collect();
+    let (status, v) = archive(&s, &guest, append_of(name, &held, &small)).await;
+    held.extend_from_slice(&small[..28]);
+    let counted = 42 * (24576 + 128) + 28 * (256 + 128);
+    let filled = json!({"head": 70, "chain": chain_after(name, &held), "bytes": counted, "stored": 28, "full": "member"});
+    assert_eq!((status, v), (200, filled));
+    assert_eq!(archive_bytes(&s).await, (counted, counted));
+    // The answer to a record that finds no room is no failure.
+    let (status, v) = archive(&s, &guest, append_of(name, &held, &small[28..])).await;
+    assert_eq!(
+        (status, v),
+        (
+            200,
+            json!({"head": 70, "chain": chain_after(name, &held), "bytes": counted, "stored": 0, "full": "member"})
+        )
+    );
+
+    // A deletion of what the archive holds is taken all the same: 128 bytes
+    // for each record it empties.
+    let emptying = |before: &[Vec<u8>], bytes: &[u8], empties: Value| {
+        json!({"op": "append", "position": before.len(), "chain": chain_after(name, before),
+            "records": [{"record": base64(bytes), "empties": empties}]})
+    };
+    let too_long = record_bytes(90, 257);
+    let (_, v) = archive(&s, &guest, emptying(&held, &too_long, json!([0, 1]))).await;
+    assert_eq!((&v["stored"], &v["full"]), (&json!(0), &json!("member")));
+    let deletion = record_bytes(91, 256);
+    let (status, v) = archive(&s, &guest, emptying(&held, &deletion, json!([0, 1]))).await;
+    assert_eq!(status, 200, "{v}");
+    let deleted_at = held.len();
+    held.push(deletion.clone());
+    let counted = counted - 2 * 24576 + 256 + 128;
+    assert_eq!(
+        v,
+        json!({"head": 71, "chain": chain_after(name, &held), "bytes": counted, "stored": 1, "full": null})
+    );
+    assert_eq!(archive_bytes(&s).await, (counted, counted));
+    // Its retry is the same answer; the same bytes naming other records are
+    // not what the archive holds, and empty nothing.
+    let mut again = emptying(&held[..deleted_at], &deletion, json!([0, 1]));
+    assert_eq!(archive(&s, &guest, again.clone()).await, (200, v));
+    for other in [json!([0, 1, 2]), json!([1, 0]), Value::Null] {
+        again = emptying(&held[..deleted_at], &deletion, other);
+        if again["records"][0]["empties"].is_null() {
+            again["records"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("empties");
+        }
+        assert_eq!(
+            error(&archive(&s, &guest, again).await),
+            (409, "archive_stale")
+        );
+    }
+    assert_eq!(archive_bytes(&s).await, (counted, counted));
+    // Filled again, a record that names only what is emptied already frees
+    // nothing and finds no room; one that empties a record does.
+    let mut fill = vec![record_bytes(95, 24576)];
+    fill.extend((0..64).map(|at| record_bytes(120 + at, 256)));
+    let (_, v) = archive(&s, &guest, append_of(name, &held, &fill[..1])).await;
+    assert_eq!((&v["stored"], &v["full"]), (&json!(1), &Value::Null));
+    held.extend_from_slice(&fill[..1]);
+    let (_, v) = archive(&s, &guest, append_of(name, &held, &fill[1..])).await;
+    assert_eq!((&v["stored"], &v["full"]), (&json!(63), &json!("member")));
+    held.extend_from_slice(&fill[1..64]);
+    again = emptying(&held, &record_bytes(92, 128), json!([0]));
+    let (_, v) = archive(&s, &guest, again).await;
+    assert_eq!((&v["stored"], &v["full"]), (&json!(0), &json!("member")));
+    again = emptying(&held, &record_bytes(92, 128), json!([0, 2]));
+    let (_, v) = archive(&s, &guest, again).await;
+    assert_eq!((&v["stored"], &v["full"]), (&json!(1), &Value::Null));
+    held.push(record_bytes(92, 128));
+
+    // An emptied record keeps its place in the chain and gives its digest.
+    let (_, v) = archive(&s, &guest, json!({"op": "read", "limit": 3})).await;
+    let digest = |bytes: &[u8]| paranoid_key_protocol::digest(bytes);
+    assert_eq!(
+        v["records"],
+        json!([{"position": 0, "digest": digest(&held[0])}, {"position": 1, "digest": digest(&held[1])},
+            {"position": 2, "digest": digest(&held[2])}])
+    );
+    // A record that empties is never emptied, and a request that asks for
+    // it stores nothing, not even what stands before it.
+    let before = archive(&s, &guest, json!({"op": "state"})).await.1;
+    let both = json!({"op": "append", "position": held.len(), "chain": chain_after(name, &held),
+        "records": [{"record": base64(&record_bytes(93, 64)), "empties": [3]},
+            {"record": base64(&record_bytes(94, 64)), "empties": [deleted_at]}]});
+    assert_eq!(
+        error(&archive(&s, &guest, both).await),
+        (400, "invalid_envelope")
+    );
+    assert_eq!(archive(&s, &guest, json!({"op": "state"})).await.1, before);
+    // Nor where a record before the wrong one finds no room: the request is
+    // checked whole before any of it is stored.
+    let (_, v) = archive(
+        &s,
+        &guest,
+        append_of(name, &held, &[record_bytes(96, 24576)]),
+    )
+    .await;
+    assert_eq!((&v["stored"], &v["full"]), (&json!(0), &json!("member")));
+    let mixed = json!({"op": "append", "position": held.len(), "chain": chain_after(name, &held),
+        "records": [{"record": base64(&record_bytes(93, 64)), "empties": [3]},
+            {"record": base64(&record_bytes(96, 24576))},
+            {"record": base64(&record_bytes(94, 64)), "empties": [held.len()]}]});
+    assert_eq!(
+        error(&archive(&s, &guest, mixed).await),
+        (400, "invalid_envelope")
+    );
+    assert_eq!(archive(&s, &guest, json!({"op": "state"})).await.1, before);
+
+    // The whole server has a limit too, and a full disk stops keeping.
+    let (_, v) = archive_admin(&s, &admin, json!({"member_mb": 64, "server_mb": 1})).await;
+    assert_eq!(v["full"], Value::Null);
+    let fill: Vec<Vec<u8>> = (0..5).map(|at| record_bytes(100 + at, 24576)).collect();
+    let (_, v) = archive(&s, &guest, append_of(name, &held, &fill)).await;
+    let stored = v["stored"].as_u64().unwrap() as usize;
+    assert_eq!((stored < 5, &v["full"]), (true, &json!("server")), "{v}");
+    held.extend_from_slice(&fill[..stored]);
+    // The administrator's own archive finds no room either.
+    open_archive(&s, &admin, "admin_full").await;
+    let (_, v) = archive(
+        &s,
+        &admin,
+        append_of("admin_full", &[], &[record_bytes(1, 24576)]),
+    )
+    .await;
+    assert_eq!((&v["stored"], &v["full"]), (&json!(0), &json!("server")));
+    let (_, v) = archive_admin(&s, &admin, json!({})).await;
+    assert_eq!(
+        (&v["archives"], &v["full"]),
+        (&json!(2), &Value::Null),
+        "a small record still fits"
+    );
+    // Lowering a limit below what is kept deletes nothing.
+    let (rows, bytes) = (archive_rows(&s).await, archive_bytes(&s).await);
+    let (_, v) = archive_admin(&s, &admin, json!({"member_mb": 1})).await;
+    assert_eq!(v["bytes"], bytes.0);
+    assert_eq!(
+        (archive_rows(&s).await, archive_bytes(&s).await),
+        (rows, bytes)
+    );
+    assert_eq!(bytes.0, bytes.1);
+
+    // A server whose disk is too full keeps nothing new and says so.
+    let (db, registry) = (s.db.clone(), s.registry.clone());
+    drop(s);
+    let timing = paranoid_server::identity_v3::Timing {
+        registry_period: std::time::Duration::from_millis(200),
+        archive_disk: 0.0,
+        ..Default::default()
+    };
+    let s = serve_timed(db, Some(record_of("admin_full")), registry, timing).await;
+    let admin = Member {
+        session: open_session(&s, &admin.device).await,
+        ..admin
+    };
+    let (_, v) = archive_admin(&s, &admin, json!({"member_mb": 64, "server_mb": 64})).await;
+    assert_eq!(v["full"], "disk");
+    let (_, v) = archive(
+        &s,
+        &admin,
+        append_of("admin_full", &[], &[record_bytes(1, 256)]),
+    )
+    .await;
+    assert_eq!((&v["stored"], &v["full"]), (&json!(0), &json!("disk")));
+}
+
+#[tokio::test]
+async fn an_archive_goes_with_its_member_by_the_members_word_and_after_the_mode() {
+    let (s, admin, guest) = archive_server("gone", true).await;
+    let other = invited(&s, &admin, "other_gone").await;
+    let third = invited(&s, &admin, "third_gone").await;
+    let filled =
+        |name: &'static str| append_of(name, &[], &[record_bytes(1, 256), record_bytes(2, 300)]);
+    for (m, name) in [
+        (&guest, "guest_gone"),
+        (&other, "other_gone"),
+        (&third, "third_gone"),
+        (&admin, "admin_gone"),
+    ] {
+        open_archive(&s, m, name).await;
+        let (status, v) = archive(&s, m, filled(name)).await;
+        assert_eq!((status, &v["stored"]), (200, &json!(2)), "{v}");
+    }
+    assert_eq!(archive_rows(&s).await, (4, 4, 8, 0));
+    let each = 256 + 300 + 2 * 128;
+    assert_eq!(archive_bytes(&s).await, (4 * each, 4 * each));
+
+    // The member's word: gone for every request at once, its records right
+    // after.
+    let (first, late) = (archive_name("guest_gone"), filled("guest_gone"));
+    let mut opened = opening(&s, &guest).await;
+    assert_eq!(opened["turn"], 1);
+    let delete = json!({"op": "delete", "turn": 1});
+    assert_eq!(
+        archive(&s, &guest, delete.clone()).await,
+        (200, json!({"deleted": true}))
+    );
+    assert_eq!(
+        archive(&s, &guest, json!({"op": "state"})).await.1["archive"],
+        Value::Null
+    );
+    assert_eq!(
+        error(&archive(&s, &guest, json!({"op": "read"})).await),
+        (404, "archive_unknown")
+    );
+    assert_eq!(archive_bytes(&s).await, (3 * each, 3 * each));
+    for _ in 0..50 {
+        if archive_rows(&s).await == (3, 3, 6, 0) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        archive_rows(&s).await,
+        (3, 3, 6, 0),
+        "the server sweeps by itself"
+    );
+    // A new archive of the same member begins anew.
+    // The request that opened the deleted archive, arriving once more after
+    // the deletion, opens none: the member's turn has moved.
+    assert_eq!(
+        error(&archive(&s, &guest, opened.clone()).await),
+        (409, "archive_stale")
+    );
+    let (_, v) = archive(&s, &guest, json!({"op": "state"})).await;
+    assert_eq!((&v["turn"], &v["archive"]), (&json!(2), &Value::Null));
+    opened["turn"] = json!(3);
+    assert_eq!(
+        error(&archive(&s, &guest, opened).await),
+        (409, "archive_stale")
+    );
+    // A person who changes their mind before the opening got through: the
+    // deletion ends the turn also without an archive, and the opening
+    // that arrives after it opens none.
+    let pending = opening(&s, &guest).await;
+    assert_eq!(
+        archive(&s, &guest, json!({"op": "delete", "turn": 2})).await,
+        (200, json!({"deleted": true}))
+    );
+    assert_eq!(
+        error(&archive(&s, &guest, pending).await),
+        (409, "archive_stale")
+    );
+    assert_eq!(
+        archive(&s, &guest, json!({"op": "state"})).await.1["archive"],
+        Value::Null
+    );
+    let second = open_archive(&s, &guest, "guest_gone").await;
+    assert_ne!(first, second);
+    // What was sent to the earlier one and comes late does not touch it.
+    assert_eq!(
+        error(&archive(&s, &guest, late).await),
+        (409, "archive_stale")
+    );
+    assert_eq!(
+        error(&archive(&s, &guest, delete).await),
+        (409, "archive_stale")
+    );
+    let (status, v) = archive(&s, &guest, filled("guest_gone")).await;
+    assert_eq!((status, &v["head"]), (200, &json!(2)), "{v}");
+
+    // The account deleted: the archive goes with it.
+    let (status, v) = as_member(
+        &s,
+        &other,
+        "/v3/account/delete",
+        json!({"name": "other_gone"}),
+    )
+    .await;
+    assert_eq!((status, v), (200, json!({"deleted": true})));
+    paranoid_server::sweep_archives(&s.db).await.unwrap();
+    assert_eq!(archive_rows(&s).await, (3, 3, 6, 0));
+    assert_eq!(archive_bytes(&s).await, (3 * each, 3 * each));
+
+    // A member the administrator removed: at the next sweep.
+    assert_eq!(member_remove(&s, &admin, "third_gone").await.0, 200);
+    paranoid_server::sweep_archives(&s.db).await.unwrap();
+    assert_eq!(archive_rows(&s).await, (2, 2, 4, 0));
+    assert_eq!(archive_bytes(&s).await, (2 * each, 2 * each));
+
+    // Keeping turned off: nothing new is kept, members are told when their
+    // archives go, and a deletion is still taken.
+    let (status, v) = archive_admin(&s, &admin, json!({"mode": "nothing"})).await;
+    assert_eq!(status, 200, "{v}");
+    let ends = v["ends"].as_i64().unwrap();
+    let now = db_clock(&s).await;
+    assert!(
+        (now + 7 * 86400 - 5..=now + 7 * 86400).contains(&ends),
+        "{v}"
+    );
+    assert_eq!((&v["mode"], &v["archives"]), (&json!("nothing"), &json!(2)));
+    let (_, v) = archive(&s, &guest, json!({"op": "state"})).await;
+    assert_eq!(
+        (&v["mode"], &v["ends"], &v["archive"]["head"]),
+        (&json!("nothing"), &json!(ends), &json!(2))
+    );
+    let held = [record_bytes(1, 256), record_bytes(2, 300)];
+    let (_, v) = archive(
+        &s,
+        &guest,
+        append_of("guest_gone", &held, &[record_bytes(3, 256)]),
+    )
+    .await;
+    assert_eq!((&v["stored"], &v["full"]), (&json!(0), &json!("off")));
+    let deletion = json!({"op": "append", "position": 2, "chain": chain_after("guest_gone", &held),
+        "records": [{"record": base64(&record_bytes(4, 100)), "empties": [0]}]});
+    let (_, v) = archive(&s, &guest, deletion).await;
+    assert_eq!((&v["stored"], &v["full"]), (&json!(1), &Value::Null));
+    assert_eq!(archive(&s, &guest, json!({"op": "read"})).await.0, 200);
+    // A member without an archive is told no end and opens none.
+    let late = invited(&s, &admin, "late_gone").await;
+    let (_, v) = archive(&s, &late, json!({"op": "state"})).await;
+    assert_eq!(
+        v,
+        json!({"mode": "nothing", "member_mb": 64, "ends": null, "turn": 0, "archive": null})
+    );
+    let key = opening(&s, &late).await;
+    assert_eq!(error(&archive(&s, &late, key).await), (409, "archive_off"));
+    // Saying it again does not move the end.
+    sqlx::query("UPDATE id_archive_state SET off_since=off_since-3600")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let (_, v) = archive_admin(&s, &admin, json!({"mode": "nothing"})).await;
+    assert_eq!(v["ends"], ends - 3600);
+
+    // Turned on again within the 7 days: nothing is deleted.
+    let (_, v) = archive_admin(&s, &admin, json!({"mode": "chats"})).await;
+    assert_eq!((&v["mode"], &v["ends"]), (&json!("chats"), &Value::Null));
+    paranoid_server::sweep_archives(&s.db).await.unwrap();
+    assert_eq!(archive_rows(&s).await.0, 2);
+    let (_, v) = archive(&s, &guest, json!({"op": "state"})).await;
+    assert_eq!(
+        (&v["ends"], &v["archive"]["head"]),
+        (&Value::Null, &json!(3))
+    );
+
+    // Off for 7 days: every archive goes.
+    archive_admin(&s, &admin, json!({"mode": "nothing"})).await;
+    sqlx::query("UPDATE id_archive_state SET off_since=off_since-7*86400+60")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    paranoid_server::sweep_archives(&s.db).await.unwrap();
+    assert_eq!(archive_rows(&s).await.0, 2, "a minute is left");
+    sqlx::query("UPDATE id_archive_state SET off_since=off_since-60")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(paranoid_server::sweep_archives(&s.db).await.unwrap(), 5);
+    assert_eq!(archive_rows(&s).await, (0, 0, 0, 0));
+    assert_eq!(archive_bytes(&s).await, (0, 0));
+    let (_, v) = archive_admin(&s, &admin, json!({})).await;
+    assert_eq!(
+        v,
+        json!({"version": v["version"], "mode": "nothing", "member_mb": 64, "server_mb": 2048, "ends": null, "archives": 0, "bytes": 0, "full": null})
+    );
+    // Turned off with no archive there, nothing waits for an end.
+    archive_admin(&s, &admin, json!({"mode": "chats"})).await;
+    let (_, v) = archive_admin(&s, &admin, json!({"mode": "nothing"})).await;
+    assert_eq!(v["ends"], Value::Null);
+
+    // Nor once the last archive that waited is deleted by its member.
+    archive_admin(&s, &admin, json!({"mode": "chats"})).await;
+    open_archive(&s, &guest, "guest_gone").await;
+    let (_, v) = archive_admin(&s, &admin, json!({"mode": "nothing"})).await;
+    assert!(v["ends"].is_i64(), "{v}");
+    let delete = json!({"op": "delete", "turn": archive_turn(&s, &guest).await});
+    assert_eq!(archive(&s, &guest, delete).await.0, 200);
+    let (_, v) = archive_admin(&s, &admin, json!({})).await;
+    assert_eq!((&v["archives"], &v["ends"]), (&json!(0), &Value::Null));
+
+    // The 7 days over, turning keeping on again saves nothing, also before
+    // any sweep; the member's own request finds its archive gone as well.
+    // On a server that sweeps nothing by itself: the request does it.
+    let (db, registry) = (s.db.clone(), s.registry.clone());
+    drop(s);
+    let timing = paranoid_server::identity_v3::Timing {
+        registry_period: std::time::Duration::from_millis(200),
+        archive_disk: 2.0,
+        archive_sweeps: false,
+        ..Default::default()
+    };
+    let s = serve_timed(db, Some(record_of("admin_gone")), registry, timing).await;
+    let admin = Member {
+        session: open_session(&s, &admin.device).await,
+        ..admin
+    };
+    let guest = Member {
+        session: open_session(&s, &guest.device).await,
+        ..guest
+    };
+    archive_admin(&s, &admin, json!({"mode": "chats"})).await;
+    for late in [false, true] {
+        open_archive(&s, &guest, "guest_gone").await;
+        let (status, v) = archive(&s, &guest, filled("guest_gone")).await;
+        assert_eq!((status, &v["stored"]), (200, &json!(2)), "{v}");
+        let stale = opening(&s, &guest).await;
+        let (_, off) = archive_admin(&s, &admin, json!({"mode": "nothing"})).await;
+        sqlx::query("UPDATE id_archive_state SET off_since=off_since-7*86400")
+            .execute(&s.db)
+            .await
+            .unwrap();
+        // What the server holds of the end, read past every request.
+        let ended = || async {
+            sqlx::query_as::<_, (i64, Option<i64>, i64)>(
+                "SELECT epoch,off_since,bytes FROM id_archive_state",
+            )
+            .fetch_one(&s.db)
+            .await
+            .unwrap()
+        };
+        let (epoch, since, _) = ended().await;
+        assert!(since.is_some());
+        if late {
+            // Also when the request that finds it gone is refused.
+            assert_eq!(
+                error(&archive(&s, &guest, json!({"op": "read"})).await),
+                (404, "archive_unknown")
+            );
+            assert_eq!(ended().await, (epoch + 1, None, 0));
+            let (_, v) = archive(&s, &guest, json!({"op": "state"})).await;
+            assert_eq!((&v["ends"], &v["archive"]), (&Value::Null, &Value::Null));
+            // What was sent to open an archive before that end opens none.
+            archive_admin(&s, &admin, json!({"mode": "chats"})).await;
+            assert_eq!(
+                error(&archive(&s, &guest, stale).await),
+                (409, "archive_stale")
+            );
+        } else {
+            // The version is the one read before: no request stands
+            // between the end of the time and the refusal.
+            let wrong = json!({"mode": "all", "version": off["version"]});
+            let refused = archive_admin(&s, &admin, wrong).await;
+            assert_eq!(error(&refused), (400, "invalid_envelope"));
+            assert_eq!(ended().await, (epoch + 1, None, 0));
+            let (_, v) = archive_admin(&s, &admin, json!({})).await;
+            assert_eq!((&v["archives"], &v["bytes"]), (&json!(0), &json!(0)));
+        }
+        let (_, v) = archive_admin(&s, &admin, json!({"mode": "chats"})).await;
+        assert_eq!(
+            (&v["mode"], &v["archives"], &v["bytes"], &v["ends"]),
+            (&json!("chats"), &json!(0), &json!(0), &Value::Null)
+        );
+        // Its rows are left to the sweep and stand in nobody's way.
+        assert_eq!(archive_rows(&s).await.0, 1);
+        assert_eq!(archive_bytes(&s).await.0, 0);
+    }
+    assert_eq!(paranoid_server::sweep_archives(&s.db).await.unwrap(), 4);
+    assert_eq!(archive_rows(&s).await, (0, 0, 0, 0));
 }

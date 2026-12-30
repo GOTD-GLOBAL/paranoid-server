@@ -193,15 +193,20 @@ pub(crate) fn filesystem(path: &Path) -> (u64, u64) {
 pub(crate) struct Host {
     root: PathBuf,
     data: PathBuf,
+    /// Whether `data` is the directory the database named as its own, and
+    /// not a place measured for want of it.
+    named: bool,
 }
 
 impl Host {
     /// The real host. `data` is a path on the filesystem that holds the
-    /// database; without one the root filesystem is measured.
-    pub(crate) fn system(data: Option<&Path>) -> Self {
+    /// database; without one the root filesystem is measured. `named` says
+    /// that the database itself named that path.
+    pub(crate) fn system(data: Option<&Path>, named: bool) -> Self {
         Self {
             root: PathBuf::from("/"),
             data: data.map_or_else(|| PathBuf::from("/"), Path::to_path_buf),
+            named: named && data.is_some(),
         }
     }
 
@@ -210,6 +215,7 @@ impl Host {
         Self {
             root: root.to_path_buf(),
             data: root.to_path_buf(),
+            named: true,
         }
     }
 
@@ -316,7 +322,7 @@ struct Live {
 
 /// The disk asks for attention from this used share, and urgently from the
 /// second one: the shares the applications judge by.
-const DISK_LOW: f64 = 0.80;
+pub(crate) const DISK_LOW: f64 = 0.80;
 const DISK_CRITICAL: f64 = 0.90;
 /// The voice relay is down for the administrator once it did not answer
 /// this many readings in a row: one missed connection is not an alert.
@@ -482,6 +488,17 @@ impl Monitor {
         self.live
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The used share of the filesystem that holds the database, read now;
+    /// `None` when it cannot be read, or when the database did not name its
+    /// directory and another place is measured in its stead.
+    pub(crate) fn disk_used(&self) -> Option<f64> {
+        if !self.host.named {
+            return None;
+        }
+        let (total, free) = filesystem(&self.host.data);
+        used(free, total)
     }
 
     /// Whether something the administrator was woken for is still unread.
@@ -936,6 +953,7 @@ mod tests {
         Host {
             root: root.to_path_buf(),
             data: root.to_path_buf(),
+            named: true,
         }
     }
 
@@ -1049,6 +1067,7 @@ mod tests {
             Host {
                 root: root.clone(),
                 data: root.join("no-such-directory"),
+                named: true,
             },
             None,
         );

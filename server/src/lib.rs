@@ -11,6 +11,7 @@ mod groups;
 pub use attachments::Limits as AttachmentLimits;
 mod admission;
 pub mod android_updates;
+mod archive;
 pub mod call_media;
 pub mod capacity;
 mod device_messages;
@@ -80,6 +81,13 @@ pub async fn sweep_attachment_readers(pool: &sqlx::PgPool) -> Result<u64, sqlx::
     let ended = attachments::sweep_readers(pool).await?;
     attachments::sweep(pool).await?;
     Ok(ended)
+}
+/// The sweep of the archives (ADR-0099): those past their time, and the
+/// records of every archive that is gone; the answer is the records deleted.
+/// Public for the tests only.
+#[doc(hidden)]
+pub async fn sweep_archives(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
+    archive::sweep(pool).await
 }
 /// The hourly deletion of the accounts whose stay has ended (ADR-0089); the
 /// answer is their transport accounts. Public for the tests only.

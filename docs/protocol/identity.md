@@ -423,7 +423,7 @@ index, push tokens, device credentials, the invitation for one person that admit
 closed server (an invitation for many names nobody and stays, with its count: while it has places the same person can join by it again, which takes another place; for the administrator the deletion revokes its open invitations), the
 abuse reports it sent, the attachment objects it sent or that wait for it and its attachment capability
 (ADR-0019), and the membership with its name,
-device key, identity, owner proof, contact card and directory settings. It
+device key, identity, owner proof, contact card and directory settings, and its [archive](archive.md#when-an-archive-goes), whose records the server deletes right after. It
 answers `{deleted: true}` and drops the member's sessions.
 
 Reports other members sent about it stay for their 90 days
