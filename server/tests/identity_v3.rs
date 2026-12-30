@@ -14695,7 +14695,7 @@ async fn a_server_keeps_no_chats_until_its_administrator_turns_that_on() {
         health.unwrap().json::<Value>().await.unwrap()
     };
     let told = health().await;
-    assert_eq!(told["archive"], "archive-v1");
+    assert_eq!(told["archive"], "archive-v2");
     assert_eq!(told["archive_mode"], "nothing");
 
     let nothing =
@@ -15620,4 +15620,484 @@ async fn an_archive_goes_with_its_member_by_the_members_word_and_after_the_mode(
     }
     assert_eq!(paranoid_server::sweep_archives(&s.db).await.unwrap(), 4);
     assert_eq!(archive_rows(&s).await, (0, 0, 0, 0));
+}
+
+/// The field `archive` of a request that sends a message: `records` at the
+/// head of the archive of `name`, which holds `before`; with `sent`, the last
+/// one is the record of the message.
+fn riding(name: &str, before: &[Vec<u8>], records: &[Vec<u8>], sent: bool) -> Value {
+    let mut fields = append_of(name, before, records);
+    fields.as_object_mut().unwrap().remove("op");
+    fields["sent"] = json!(sent);
+    fields
+}
+
+/// The answers to `body`, which has no records, with spaces after it up to
+/// `most` bytes and up to one more.
+async fn at_the_limit(s: &Server, m: &Member, path: &str, body: &Value, most: usize) -> [u16; 2] {
+    let mut answers = [0; 2];
+    for (over, answer) in answers.iter_mut().enumerate() {
+        let mut text = body.to_string();
+        text.push_str(&" ".repeat(most + over - text.len()));
+        *answer = session_text(s, &m.device, &m.session, path, text).await.0;
+    }
+    answers
+}
+
+/// The messages that wait in the inbox of `m`, by their sequences.
+async fn waiting(s: &Server, m: &Member) -> Vec<i64> {
+    let page = inbox(s, m, 0).await;
+    let messages = page["messages"].as_array().unwrap();
+    messages
+        .iter()
+        .map(|message| message["sequence"].as_i64().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_record_is_stored_with_the_message_it_is_of_or_neither_is() {
+    let (s, admin, guest) = archive_server("rides", true).await;
+    let name = "guest_rides";
+    let message = |archive: Value| json!({"id": op(), "recipient": account(&admin), "ciphertext": "AQID", "archive": archive});
+    let send = |body: Value| as_member(&s, &guest, "/v2/messages", body);
+    let record = |seed: u8| record_bytes(seed, 256);
+
+    // A message without records is as long as it was at most.
+    let mut short = message(Value::Null);
+    short.as_object_mut().unwrap().remove("archive");
+    short["recipient"] = json!(account(&guest));
+    let answers = at_the_limit(&s, &admin, "/v2/messages", &short, 24576).await;
+    assert_eq!(answers, [200, 400]);
+
+    // Without an archive nothing is stored, the message neither; without the
+    // field it goes as ever.
+    let first = message(riding(name, &[], &[record(1)], true));
+    assert_eq!(error(&send(first.clone()).await), (404, "archive_unknown"));
+    assert!(waiting(&s, &admin).await.is_empty());
+    let mut plain = message(Value::Null);
+    assert_eq!(error(&send(plain.clone()).await), (400, "invalid_envelope"));
+    plain.as_object_mut().unwrap().remove("archive");
+    let (status, v) = send(plain.clone()).await;
+    assert_eq!((status, v.get("archive")), (200, None), "{v}");
+    let before = v["sequence"].as_i64().unwrap();
+
+    // The message and its record: the sequence stands beside the record.
+    open_archive(&s, &guest, name).await;
+    let first = message(riding(name, &[], &[record(1), record(2)], true));
+    let (status, v) = send(first.clone()).await;
+    assert_eq!(status, 200, "{v}");
+    let mut held = vec![record(1), record(2)];
+    let sequence = v["sequence"].as_i64().unwrap();
+    assert_eq!(
+        v,
+        json!({"id": first["id"], "sequence": sequence, "archive":
+            {"head": 2, "chain": chain_after(name, &held), "bytes": 768, "stored": 2, "full": null}})
+    );
+    assert_eq!(waiting(&s, &admin).await, [before, sequence]);
+    let page = archive(&s, &guest, json!({"op": "read"})).await.1;
+    assert_eq!(
+        page["records"],
+        json!([{"position": 0, "record": base64(&held[0])},
+            {"position": 1, "record": base64(&held[1]), "sequence": sequence}])
+    );
+    // An exact retry is the same answer and stores nothing.
+    assert_eq!(send(first.clone()).await, (200, v));
+    assert_eq!(waiting(&s, &admin).await, [before, sequence]);
+    // Sealed anew at the head after a lost answer, it is no second record.
+    let mut anew = first.clone();
+    anew["archive"] = riding(name, &held, &[record(9)], true);
+    assert_eq!(error(&send(anew).await), (409, "archive_stale"));
+    let mut anew = first.clone();
+    anew["archive"] = riding(name, &held[..1], &[record(2), record(9)], true);
+    assert_eq!(error(&send(anew).await), (409, "archive_stale"));
+    assert_eq!(archive_rows(&s).await.2, 2);
+    // Also by itself, as a phone that gave the message up would send it.
+    let (status, v) = archive(&s, &guest, append_of(name, &[], &held)).await;
+    assert_eq!(
+        (status, &v["head"], &v["stored"]),
+        (200, &json!(2), &json!(2))
+    );
+
+    // A list of the fields' values is no message with a record.
+    let list = json!([
+        op(),
+        account(&admin),
+        "AQID",
+        "call",
+        base64(&[1; 80]),
+        riding(name, &held, &[record(3)], true)
+    ]);
+    assert_eq!(error(&send(list).await), (400, "invalid_envelope"));
+
+    // What does not fit the archive refuses the message too: another chain,
+    // the record of another message, a request that is not well formed.
+    let mut wrong = riding(name, &held, &[record(3)], true);
+    wrong["chain"] = json!("0".repeat(64));
+    for (archive, refusal) in [
+        (wrong, (409, "archive_stale")),
+        (
+            riding(name, &[], &[record(1), record(2)], true),
+            (409, "archive_stale"),
+        ),
+        (riding(name, &held, &[], true), (400, "invalid_envelope")),
+        (
+            riding(name, &held, &[record_bytes(3, 255)], true),
+            (400, "invalid_envelope"),
+        ),
+    ] {
+        let answer = send(message(archive.clone())).await;
+        assert_eq!(error(&answer), refusal, "{archive}");
+    }
+    assert_eq!(waiting(&s, &admin).await, [before, sequence]);
+    // And a refused message stores no record.
+    let mut nobody = message(riding(name, &held, &[record(3)], true));
+    nobody["recipient"] = json!("ab".repeat(32));
+    assert_eq!(error(&send(nobody).await), (400, "invalid_envelope"));
+    let mut taken = first.clone();
+    taken["ciphertext"] = json!("AQIE");
+    taken["archive"] = riding(name, &held, &[record(3)], true);
+    assert_eq!(error(&send(taken).await), (409, "idempotency_conflict"));
+    assert_eq!(archive_rows(&s).await.2, 2);
+
+    // A message that leaves no record takes others along; one taken before
+    // without its record gets it by a retry, under its own sequence.
+    let (status, v) = send(message(riding(name, &held, &[record(3)], false))).await;
+    assert_eq!((status, &v["archive"]["head"]), (200, &json!(3)), "{v}");
+    held.push(record(3));
+    plain["archive"] = riding(name, &held, &[record(4)], true);
+    let (status, v) = send(plain).await;
+    assert_eq!((status, &v["sequence"]), (200, &json!(before)), "{v}");
+    held.push(record(4));
+    // The message of a deletion: its record empties others and has its
+    // sequence, and an emptied record keeps its own.
+    let mut deletion = riding(name, &held, &[record_bytes(5, 40)], true);
+    deletion["records"][0]["empties"] = json!([1]);
+    let (status, v) = send(message(deletion)).await;
+    assert_eq!((status, &v["archive"]["stored"]), (200, &json!(1)), "{v}");
+    let deleted = v["sequence"].as_i64().unwrap();
+    held.push(record_bytes(5, 40));
+    let page = archive(&s, &guest, json!({"op": "read"})).await.1;
+    let sequences: Vec<&Value> = (0..5).map(|at| &page["records"][at]["sequence"]).collect();
+    assert_eq!(
+        sequences,
+        [
+            &Value::Null,
+            &json!(sequence),
+            &Value::Null,
+            &json!(before),
+            &json!(deleted)
+        ]
+    );
+    assert!(page["records"][1]["digest"].is_string(), "{page}");
+
+    // A full archive: the message goes, its record does not, and the answer
+    // says so. With room again the retry brings the record.
+    sqlx::query("UPDATE id_archive_state SET member_bytes=1000")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let late = message(riding(name, &held, &[record(6)], true));
+    let count = waiting(&s, &admin).await.len();
+    let (status, v) = send(late.clone()).await;
+    assert_eq!(
+        (status, &v["archive"]["stored"], &v["archive"]["full"]),
+        (200, &json!(0), &json!("member")),
+        "{v}"
+    );
+    assert_eq!(waiting(&s, &admin).await.len(), count + 1);
+    archive_admin(&s, &admin, json!({"member_mb": 1})).await;
+    let (_, again) = send(late).await;
+    assert_eq!(again["sequence"], v["sequence"]);
+    assert_eq!(
+        (&again["archive"]["stored"], &again["archive"]["full"]),
+        (&json!(1), &Value::Null)
+    );
+    held.push(record(6));
+
+    // Room for what an `append` takes, beside the longest message.
+    let many: Vec<Vec<u8>> = (0..5).map(|at| record_bytes(20 + at, 24576)).collect();
+    let mut big = message(riding(name, &held, &many, true));
+    big["ciphertext"] = json!(base64(&[7; 16384]));
+    let (status, v) = send(big).await;
+    assert_eq!((status, &v["archive"]["stored"]), (200, &json!(5)), "{v}");
+    held.extend(many);
+
+    // Keeping turned off: messages go on, records do not. Once the 7 days
+    // are over there is no archive, also before anything swept it.
+    archive_admin(&s, &admin, json!({"mode": "nothing"})).await;
+    let off = message(riding(name, &held, &[record(7)], true));
+    let (status, v) = send(off).await;
+    assert_eq!((status, &v["archive"]["full"]), (200, &json!("off")), "{v}");
+    sqlx::query("UPDATE id_archive_state SET off_since=off_since-7*86400")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let over = message(riding(name, &held, &[record(7)], true));
+    assert_eq!(error(&send(over).await), (404, "archive_unknown"));
+}
+
+/// The server forgets a message 30 days after its delivery and takes a repeat
+/// as a new one: its record in the archive is still the one it has.
+#[tokio::test]
+async fn a_message_the_server_forgot_gets_no_second_record() {
+    let (s, admin, guest) = archive_server("forgot", true).await;
+    let name = "guest_forgot";
+    open_archive(&s, &guest, name).await;
+    let held = [record_bytes(1, 256)];
+    let mut message = json!({"id": op(), "recipient": account(&admin), "ciphertext": "AQID",
+        "archive": riding(name, &[], &held, true)});
+    let send = |body: Value| as_member(&s, &guest, "/v2/messages", body);
+    let (status, first) = send(message.clone()).await;
+    assert_eq!(status, 200, "{first}");
+    let path = format!("/v2/messages?after={}&repeats=1", first["sequence"]);
+    let read = session_read(&s, &admin.device, &admin.session, &path).await;
+    assert_eq!(read.0, 200);
+    sqlx::query("UPDATE ss_messages SET delivered=delivered-31*86400")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let swept = paranoid_server::sweep_message_records(&s.db).await;
+    assert_eq!(swept.unwrap(), 1);
+
+    // The exact repeat is taken, and its record is the one that is there.
+    let (status, again) = send(message.clone()).await;
+    assert_eq!(status, 200, "{again}");
+    assert_ne!(again["sequence"], first["sequence"]);
+    assert_eq!(again["archive"], first["archive"]);
+    // Sealed anew at the head it is no second one.
+    message["archive"] = riding(name, &held, &[record_bytes(2, 256)], true);
+    assert_eq!(error(&send(message).await), (409, "archive_stale"));
+    let page = archive(&s, &guest, json!({"op": "read"})).await.1;
+    assert_eq!(
+        page["records"],
+        json!([{"position": 0, "record": base64(&held[0]), "sequence": first["sequence"]}])
+    );
+}
+
+#[tokio::test]
+async fn records_come_with_a_session_of_the_main_phone_only() {
+    let (s, admin, guest) = archive_server("whose", true).await;
+    let name = "guest_whose";
+    open_archive(&s, &guest, name).await;
+    reads_lists(&s, &admin).await;
+    let tablet = linked();
+    with_devices(&s, &guest, &[&tablet]).await;
+    let list = device_list(&guest, 1, &[&tablet], vec![]);
+    let to = json!({"account": account(&admin), "list": null});
+
+    // One message for several devices, with one record.
+    let tablet_account = tablet.account();
+    let mut body = copies(Some(&list), to.clone(), &[account(&admin), &tablet_account]);
+    body["archive"] = riding(name, &[], &[record_bytes(1, 256)], true);
+    let (status, v) = send_copies(&s, &guest.device, &guest.session, &body).await;
+    assert_eq!((status, &v["archive"]["head"]), (200, &json!(1)), "{v}");
+    let page = archive(&s, &guest, json!({"op": "read"})).await.1;
+    assert_eq!(page["records"][0]["sequence"], v["sequence"]);
+    // The message again with other copies is the same message.
+    for copy in body["copies"].as_array_mut().unwrap() {
+        copy["ciphertext"] = json!("AQID");
+    }
+    let again = send_copies(&s, &guest.device, &guest.session, &body).await;
+    assert_eq!(again, (200, v));
+    // For other devices than the newest nothing is stored.
+    let held = [record_bytes(1, 256)];
+    let mut old = copies(None, to.clone(), &[account(&admin)]);
+    old["archive"] = riding(name, &held, &[record_bytes(2, 256)], true);
+    let answer = send_copies(&s, &guest.device, &guest.session, &old).await;
+    assert_eq!(error(&answer), (409, "devices_changed"));
+    old["archive"] = json!([0, "", [], true]);
+    let answer = send_copies(&s, &guest.device, &guest.session, &old).await;
+    assert_eq!(error(&answer), (400, "invalid_envelope"));
+    assert_eq!(archive_rows(&s).await.2, 1);
+
+    // A linked device has no archive to write to: its message with records
+    // is refused, and goes without.
+    let session = open_session(&s, &tablet.device).await;
+    let mut linked = copies(Some(&list), to, &[account(&admin), account(&guest)]);
+    linked["archive"] = riding(name, &held, &[record_bytes(2, 256)], true);
+    let answer = send_copies(&s, &tablet.device, &session, &linked).await;
+    assert_eq!(error(&answer), (403, "archive_main_only"));
+    linked.as_object_mut().unwrap().remove("archive");
+    let answer = send_copies(&s, &tablet.device, &session, &linked).await;
+    assert_eq!(answer.0, 200, "{}", answer.1);
+    // Without records a message is as long as it was at most.
+    body.as_object_mut().unwrap().remove("archive");
+    let answers = at_the_limit(&s, &guest, "/v3/devices/message", &body, 221_184).await;
+    assert_eq!(answers, [200, 400]);
+}
+
+#[tokio::test]
+async fn what_the_phone_received_is_acknowledged_with_its_records() {
+    let (s, admin, guest) = archive_server("acks", true).await;
+    let name = "guest_acks";
+    open_archive(&s, &guest, name).await;
+    capable(&s, &[&admin, &guest]).await;
+    let create = group_create(
+        &admin,
+        group_state(&[&admin, &guest], &admin, History::Hidden),
+    );
+    let group = create.hash().unwrap();
+    let (status, v) = groups(&s, &admin, json!({"op": "create", "change": create})).await;
+    assert_eq!(status, 200, "{v}");
+    // One message is held for the guest, whose phone is not in the group
+    // yet, and one of the group and a direct one come to the inbox.
+    let (status, v) = group_send(&s, &group, &group, &admin, b"held").await;
+    assert_eq!(status, 200, "{v}");
+    let held_at = v["sequence"].as_i64().unwrap();
+    // A phone that has not acknowledged its welcome cannot have what is held
+    // for it, whatever it says.
+    archive_admin(&s, &admin, json!({"mode": "nothing"})).await;
+    let mut early = append_of(name, &[], &[record_bytes(1, 256)]);
+    early["held"] = json!({"group": group, "after": held_at});
+    let (status, v) = archive(&s, &guest, early).await;
+    assert_eq!((status, &v["full"]), (200, &json!("off")), "{v}");
+    archive_admin(&s, &admin, json!({"mode": "chats"})).await;
+    groups(&s, &guest, json!({"op": "ack", "group": group})).await;
+    let (_, v) = group_send(&s, &group, &group, &admin, b"open").await;
+    let open_at = v["sequence"].as_i64().unwrap();
+    let body = json!({"id": op(), "recipient": account(&guest), "ciphertext": "AQID"});
+    let (_, v) = as_member(&s, &admin, "/v2/messages", body).await;
+    let direct_at = v["sequence"].as_i64().unwrap();
+    assert_eq!(waiting(&s, &guest).await, [open_at, direct_at]);
+    let still_held = || async {
+        let answer = groups(&s, &guest, json!({"op": "held", "group": group})).await;
+        assert_eq!(answer.0, 200, "{}", answer.1);
+        answer.1["messages"].as_array().unwrap().len()
+    };
+    assert_eq!(still_held().await, 1);
+
+    // Records that do not fit the chain acknowledge nothing.
+    let records = [record_bytes(1, 256), record_bytes(2, 256)];
+    let mut body = append_of(name, &[], &records);
+    body["after"] = json!(direct_at);
+    body["held"] = json!({"group": group, "after": held_at});
+    let mut wrong = body.clone();
+    wrong["chain"] = json!("0".repeat(64));
+    assert_eq!(
+        error(&archive(&s, &guest, wrong).await),
+        (409, "archive_stale")
+    );
+    for (field, value) in [
+        ("after", json!(-1)),
+        ("held", json!({"group": group, "after": -1})),
+        ("held", json!({"group": "x", "after": 1})),
+        ("held", json!([group, 1])),
+        ("sent", json!(true)),
+    ] {
+        let mut wrong = body.clone();
+        wrong[field] = value;
+        assert_eq!(
+            error(&archive(&s, &guest, wrong.clone()).await),
+            (400, "invalid_envelope"),
+            "{wrong}"
+        );
+    }
+    assert_eq!(waiting(&s, &guest).await, [open_at, direct_at]);
+    assert_eq!(still_held().await, 1);
+
+    // The records and the acknowledgement in one request; its retry too.
+    for _ in 0..2 {
+        let (status, v) = archive(&s, &guest, body.clone()).await;
+        assert_eq!((status, &v["stored"]), (200, &json!(2)), "{v}");
+        assert!(waiting(&s, &guest).await.is_empty());
+        assert_eq!(still_held().await, 0);
+    }
+    let kept: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM gr_messages WHERE ciphertext IS NOT NULL)+(SELECT count(*) FROM ss_messages WHERE ciphertext IS NOT NULL)")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    assert_eq!(kept, 0, "nobody else waits for them");
+
+    // A group message with its record; without a fitting one, neither.
+    let head = group.clone();
+    let roster = roster_now(&s, &guest, &group).await;
+    let (id, ciphertext) = group_frame(&group, &head, &roster, &guest, b"mine");
+    let mut body = json!({"op": "send", "group": group, "id": id, "ciphertext": ciphertext,
+        "archive": riding(name, &[], &[record_bytes(3, 256)], true)});
+    assert_eq!(
+        error(&groups(&s, &guest, body.clone()).await),
+        (409, "archive_stale")
+    );
+    assert!(waiting(&s, &admin).await.is_empty());
+    body["archive"] = riding(name, &records, &[record_bytes(3, 256)], true);
+    let sent = groups(&s, &guest, body.clone()).await;
+    assert_eq!(
+        (sent.0, &sent.1["archive"]["head"]),
+        (200, &json!(3)),
+        "{}",
+        sent.1
+    );
+    assert_eq!(groups(&s, &guest, body).await, sent);
+    let page = archive(&s, &guest, json!({"op": "read", "from": 2}))
+        .await
+        .1;
+    assert_eq!(page["records"][0]["sequence"], sent.1["sequence"]);
+    assert_eq!(waiting(&s, &admin).await.len(), 1);
+    // Any other request to the groups is as long as it was at most.
+    let ack = json!({"op": "ack", "group": group});
+    let answers = at_the_limit(&s, &guest, "/v2/groups", &ack, 65536).await;
+    assert_eq!(answers, [200, 400]);
+
+    // A full archive holds no acknowledgement back.
+    archive_admin(&s, &admin, json!({"mode": "nothing"})).await;
+    let body = json!({"id": op(), "recipient": account(&guest), "ciphertext": "AQID"});
+    let (_, v) = as_member(&s, &admin, "/v2/messages", body).await;
+    let mut held = records.to_vec();
+    held.push(record_bytes(3, 256));
+    let mut body = append_of(name, &held, &[record_bytes(4, 256)]);
+    body["after"] = v["sequence"].clone();
+    let (status, v) = archive(&s, &guest, body).await;
+    assert_eq!(
+        (status, &v["stored"], &v["full"]),
+        (200, &json!(0), &json!("off")),
+        "{v}"
+    );
+    assert!(waiting(&s, &guest).await.is_empty());
+}
+
+/// The operator's command deletes the records of the archive it deleted, and
+/// leaves those of others that wait to the server.
+#[tokio::test]
+async fn account_delete_sees_to_the_archive_of_its_account_alone() {
+    let (s, admin, guest) = archive_server("cli", true).await;
+    for (m, name) in [(&admin, "admin_cli"), (&guest, "guest_cli")] {
+        open_archive(&s, m, name).await;
+        let filled = append_of(name, &[], &[record_bytes(1, 256)]);
+        assert_eq!(archive(&s, m, filled).await.0, 200);
+    }
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+    let url = std::env::var("PARANOID_TEST_DATABASE_URL")
+        .unwrap()
+        .replace("/postgres?", &format!("/{database}?"));
+    // Records of an archive that went before and were not swept yet.
+    sqlx::raw_sql("INSERT INTO id_archive_gone VALUES(999999); INSERT INTO id_archive_records(archive,position,digest,record) VALUES(999999,0,sha256('x'),'x')")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let run = |name: &'static str| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_paranoid-server"))
+            .args(["account-delete", name])
+            .env_clear()
+            .env("PARANOID_DATABASE_URL", &url)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(
+        run("nobody_cli"),
+        json!({"name": "nobody_cli", "deleted": false})
+    );
+    assert_eq!(archive_rows(&s).await, (2, 2, 3, 1));
+    assert_eq!(
+        run("guest_cli"),
+        json!({"name": "guest_cli", "deleted": true})
+    );
+    assert_eq!(archive_rows(&s).await, (1, 1, 2, 1));
+    paranoid_server::sweep_archives(&s.db).await.unwrap();
+    assert_eq!(archive_rows(&s).await, (1, 1, 1, 0));
 }

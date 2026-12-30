@@ -20,7 +20,9 @@ use serde_json::{json, Value};
 use sqlx::PgConnection;
 
 /// Request body limit of `POST /v2/groups`: a change with 100 members and
-/// its signer's directory entry, or a frame of 16 KiB in base64.
+/// its signer's directory entry, or a frame of 16 KiB in base64. Only a
+/// message with records of the sender's archive may be longer, by
+/// `archive::BODY_LIMIT`.
 pub(crate) const BODY_LIMIT: usize = 65536;
 /// A page of `get`: at most this many changes and about this many bytes of
 /// them, so that a long chain is read in bounded answers.
@@ -125,6 +127,10 @@ enum Request {
         /// sends it only where `GET /health` announces group attachments.
         #[serde(default)]
         attachment: bool,
+        /// Records of the sender's archive that are stored with the message
+        /// (ADR-0099).
+        #[serde(default, deserialize_with = "crate::archive::strict")]
+        archive: Option<crate::archive::Rider>,
     },
     /// The caller's app takes group calls.
     CallCapable,
@@ -506,15 +512,29 @@ async fn drop_fetched(conn: &mut PgConnection, group: Option<&str>) -> Result<()
 }
 
 /// `POST /v2/groups`. `calls` is the forwarder of a server that holds
-/// group calls.
+/// group calls; `disk` says that the disk is too full for an archive to keep
+/// more.
 pub(crate) async fn control(
     conn: &mut PgConnection,
     realm: &str,
     credential: &Credential,
     calls: Option<&Forwarder>,
+    disk: crate::archive::DiskFull<'_>,
     body: &[u8],
 ) -> Result<Outcome, Failure> {
     let request: Request = serde_json::from_slice(body).map_err(|_| invalid())?;
+    let rides = matches!(
+        request,
+        Request::Send {
+            archive: Some(_),
+            ..
+        }
+    );
+    if rides {
+        crate::archive::object(body)?;
+    } else if body.len() > BODY_LIMIT {
+        return Err(invalid());
+    }
     let identity = caller(conn, credential).await?;
     match request {
         Request::Capable => {
@@ -581,7 +601,9 @@ pub(crate) async fn control(
             wake,
             call,
             attachment,
+            archive,
         } => {
+            let riding = archive.map(crate::archive::Rider::checked).transpose()?;
             let upload = Upload {
                 group: &group,
                 id: &id,
@@ -590,7 +612,18 @@ pub(crate) async fn control(
                 call,
                 attachment,
             };
-            send(conn, credential, &identity, calls, upload).await
+            let mut done = send(conn, credential, &identity, calls, upload).await?;
+            // The message and its record, or neither.
+            if let Some(riding) = riding {
+                let message = crate::archive::Sent {
+                    group: Some(&group),
+                    id: &id,
+                    sequence: done.answer["sequence"].as_i64().ok_or_else(invalid)?,
+                };
+                done.answer["archive"] =
+                    crate::archive::ride(conn, disk, credential, riding, message).await?;
+            }
+            Ok(done)
         }
         Request::CallCapable => Ok(Outcome::of(
             group_calls::capable(conn, &credential.account).await?,
@@ -646,13 +679,7 @@ pub(crate) async fn control(
                 return Err(conflict("group_unwelcomed"));
             }
             // What the phone says it has is no longer held for it.
-            sqlx::query("DELETE FROM gr_inbox i USING gr_messages m WHERE m.sequence=i.sequence AND i.account=$1 AND i.held AND m.group_id=$2 AND i.sequence<=$3")
-                .bind(&credential.account)
-                .bind(&group)
-                .bind(after)
-                .execute(&mut *conn)
-                .await?;
-            drop_fetched(conn, Some(&group)).await?;
+            release(conn, &credential.account, &group, after).await?;
             let rows: Vec<(String, i64, String, Vec<u8>)> = sqlx::query_as("SELECT m.message_id,m.sequence,m.account,m.ciphertext FROM gr_inbox i JOIN gr_messages m ON m.sequence=i.sequence WHERE i.account=$1 AND i.held AND m.group_id=$2 AND i.sequence>$3 AND m.ciphertext IS NOT NULL ORDER BY i.sequence LIMIT $4")
                 .bind(&credential.account)
                 .bind(&group)
@@ -1277,16 +1304,32 @@ async fn send(
     })
 }
 
-/// Group messages waiting for `account` after `after`, for the inbox page of
-/// `GET /v2/messages`. Everything up to `after` is stored on the phone: its
-/// references go, and with them the ciphertext nobody else waits for in a
-/// group that hides its history.
-pub(crate) async fn inbox(
+/// The phone `account` has what was held for it in `group` up to `after`:
+/// that is held no longer. Nothing of a group whose welcome the phone has not
+/// acknowledged: it cannot have received any of it.
+pub(crate) async fn release(
+    conn: &mut PgConnection,
+    account: &str,
+    group: &str,
+    after: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM gr_inbox i USING gr_messages m WHERE m.sequence=i.sequence AND i.account=$1 AND i.held AND m.group_id=$2 AND i.sequence<=$3 AND EXISTS(SELECT 1 FROM gr_welcomed w WHERE w.group_id=$2 AND w.account=$1)")
+        .bind(account)
+        .bind(group)
+        .bind(after)
+        .execute(&mut *conn)
+        .await?;
+    drop_fetched(conn, Some(group)).await
+}
+
+/// The phone `account` has stored its inbox up to `after`: the references of
+/// the group messages in it go, and with them the ciphertext nobody else
+/// waits for in a group that hides its history.
+pub(crate) async fn acknowledge(
     conn: &mut PgConnection,
     account: &str,
     after: i64,
-    limit: i64,
-) -> Result<Vec<(String, i64, String, Vec<u8>, String)>, sqlx::Error> {
+) -> Result<(), sqlx::Error> {
     let fetched =
         sqlx::query("DELETE FROM gr_inbox WHERE account=$1 AND NOT held AND sequence<=$2")
             .bind(account)
@@ -1297,6 +1340,18 @@ pub(crate) async fn inbox(
     if fetched > 0 {
         drop_fetched(conn, None).await?;
     }
+    Ok(())
+}
+
+/// Group messages waiting for `account` after `after`, for the inbox page of
+/// `GET /v2/messages`, which acknowledges everything up to there.
+pub(crate) async fn inbox(
+    conn: &mut PgConnection,
+    account: &str,
+    after: i64,
+    limit: i64,
+) -> Result<Vec<(String, i64, String, Vec<u8>, String)>, sqlx::Error> {
+    acknowledge(conn, account, after).await?;
     sqlx::query_as("SELECT m.message_id,m.sequence,m.account,m.ciphertext,m.group_id FROM gr_inbox i JOIN gr_messages m ON m.sequence=i.sequence WHERE i.account=$1 AND NOT i.held AND i.sequence>$2 AND m.ciphertext IS NOT NULL ORDER BY i.sequence LIMIT $3")
         .bind(account)
         .bind(after)

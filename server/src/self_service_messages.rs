@@ -5,7 +5,7 @@ use axum::{
     http::{StatusCode, Uri},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use paranoid_key_protocol::group_v1::canonical_id;
+use paranoid_key_protocol::{group_v1::canonical_id, Credential};
 use serde_json::{json, Value};
 use sha2::Digest;
 use sqlx::{PgConnection, Postgres, Transaction};
@@ -13,15 +13,35 @@ use sqlx::{PgConnection, Postgres, Transaction};
 /// of its submission when that was one for several devices.
 type Stored = (i64, String, Option<Vec<u8>>, Option<i32>, Option<Vec<u8>>);
 
+/// Largest body of `POST /v2/messages` without records of an archive; those
+/// have `archive::BODY_LIMIT` beside it.
+pub(crate) const BODY_LIMIT: usize = 24576;
+
+/// Whose request it is, and what the server has for it.
+pub(crate) struct Caller<'a> {
+    pub credential: &'a Credential,
+    /// An identity-v3 server: it has groups, and says of a recipient that
+    /// it was replaced.
+    pub v3: bool,
+    /// The request is one of a session on such a server, so that records of
+    /// the sender's archive may come with a message; whether the disk is too
+    /// full to keep more.
+    pub archive_disk: Option<crate::archive::DiskFull<'a>>,
+}
+
 pub(crate) async fn messages(
     tx: &mut Transaction<'_, Postgres>,
-    sender: &str,
+    caller: Caller<'_>,
     method: &str,
     uri: &Uri,
     body: &[u8],
-    report_retired: bool,
-    groups: bool,
 ) -> Result<(Value, bool), Failure> {
+    let Caller {
+        credential,
+        v3,
+        archive_disk,
+    } = caller;
+    let sender = credential.account.as_str();
     if method == "GET" {
         let Query(c) = Query::<Cursor>::try_from_uri(uri).map_err(|_| invalid())?;
         let limit = c.limit.unwrap_or(50);
@@ -40,7 +60,7 @@ pub(crate) async fn messages(
         // Group messages share the inbox and its sequence (ADR-0029); an
         // entry of a group names it. Only a phone whose app takes groups
         // is ever a member, so no other phone sees the extra field.
-        if groups {
+        if v3 {
             for (id, sequence, account, bytes, group) in
                 crate::groups::inbox(tx, sender, c.after, limit).await?
             {
@@ -56,16 +76,49 @@ pub(crate) async fn messages(
     if method != "POST" || uri.query().is_some() {
         return Err(invalid());
     }
-    let i: Submission = serde_json::from_slice(body).map_err(|_| invalid())?;
+    let mut i: Submission = serde_json::from_slice(body).map_err(|_| invalid())?;
+    if i.archive.is_some() {
+        crate::archive::object(body)?;
+    } else if body.len() > BODY_LIMIT {
+        return Err(invalid());
+    }
     i.hint()?;
     if !paranoid_key_protocol::hex32(&i.recipient) || i.recipient == sender || !canonical_id(&i.id)
     {
         return Err(invalid());
     }
     let bytes = crate::envelope(&i.ciphertext)?;
+    let riding = match (i.archive.take(), archive_disk) {
+        (None, _) => None,
+        (Some(rider), Some(disk)) => Some((rider.checked()?, disk)),
+        (Some(_), None) => return Err(invalid()),
+    };
+    let (sequence, new) = accept(tx, sender, &i, &bytes, v3).await?;
+    let mut answer = json!({"id":i.id,"sequence":sequence});
+    // ADR-0099: the message and its record, or neither.
+    if let Some((riding, disk)) = riding {
+        let message = crate::archive::Sent {
+            group: None,
+            id: &i.id,
+            sequence,
+        };
+        answer["archive"] = crate::archive::ride(tx, disk, credential, riding, message).await?;
+    }
+    Ok((answer, new))
+}
+
+/// Stores the message and answers its sequence; `false` for an exact retry
+/// of one that was stored before.
+async fn accept(
+    tx: &mut Transaction<'_, Postgres>,
+    sender: &str,
+    i: &Submission,
+    bytes: &[u8],
+    report_retired: bool,
+) -> Result<(i64, bool), Failure> {
     // A delivered message keeps only the digest and size of its ciphertext
     // (issue #405); an exact retry is told apart by them.
-    let digest: Vec<u8> = sha2::Sha256::digest(&bytes).to_vec();
+    let digest: Vec<u8> = sha2::Sha256::digest(bytes).to_vec();
     let size = bytes.len() as i64;
     let old: Option<Stored> = sqlx::query_as(
         "SELECT sequence,recipient,digest,size,request FROM ss_messages WHERE sender=$1 AND message_id=$2",
@@ -83,7 +136,7 @@ pub(crate) async fn messages(
             return Err(Failure(StatusCode::CONFLICT, "idempotency_conflict"));
         }
         // An exact retry: stored before, so it wakes nobody again.
-        return Ok((json!({"id":i.id,"sequence":sequence}), false));
+        return Ok((sequence, false));
     }
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM ss_accounts WHERE account=$1 AND mode='active')",
@@ -103,11 +156,11 @@ pub(crate) async fn messages(
     let upload = crate::message_store::Upload {
         sender,
         id: &i.id,
-        copies: vec![(&i.recipient, &bytes)],
+        copies: vec![(&i.recipient, bytes)],
         request: None,
     };
     let sequence = crate::message_store::store(tx, upload).await?;
-    Ok((json!({"id":i.id,"sequence":sequence}), true))
+    Ok((sequence, true))
 }
 
 /// Why nothing can be sent to `account`, which does not serve (identity-v3).

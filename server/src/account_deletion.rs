@@ -284,15 +284,19 @@ pub async fn delete_cli(name: &str) -> Result<(), Box<dyn std::error::Error>> {
         .max_connections(1)
         .connect_with(options)
         .await?;
-    let deleted = delete_by_name(&pool, name).await?;
+    let deleted = erased(&pool, name).await?;
     // The deletion is committed: its result is told whatever follows.
-    println!("{}", json!({"name": name, "deleted": deleted}));
+    println!("{}", json!({"name": name, "deleted": deleted.is_some()}));
     // ADR-0099: the records of the member's archive go with it; no running
     // server is told of a deletion made here. What fails here is left to
     // the server's next cleanup and is no failure of the deletion.
-    if let Err(error) = crate::archive::purge(&pool).await {
+    let archives = deleted.unwrap_or_default();
+    if archives.is_empty() {
+        return Ok(());
+    }
+    if let Err(error) = crate::archive::purge(&pool, Some(&archives)).await {
         eprintln!(
-            "the account is deleted; records of deleted archives are left to the server's next cleanup: {}",
+            "the account is deleted; the records of its archive are left to the server's next cleanup: {}",
             crate::groups::failure(&error)
         );
     }
@@ -301,6 +305,12 @@ pub async fn delete_cli(name: &str) -> Result<(), Box<dyn std::error::Error>> {
 
 /// The operator's deletion by nickname; `false` when no membership has it.
 pub async fn delete_by_name(pool: &sqlx::PgPool, name: &str) -> Result<bool, sqlx::Error> {
+    Ok(erased(pool, name).await?.is_some())
+}
+
+/// `delete_by_name`; the answer is the archives that went with the
+/// membership, whose records are still there, or `None` without one.
+async fn erased(pool: &sqlx::PgPool, name: &str) -> Result<Option<Vec<i64>>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET LOCAL synchronous_commit=on")
         .execute(&mut *tx)
@@ -314,9 +324,10 @@ pub async fn delete_by_name(pool: &sqlx::PgPool, name: &str) -> Result<bool, sql
             .fetch_optional(&mut *tx)
             .await?;
     let Some(membership) = membership else {
-        return Ok(false);
+        return Ok(None);
     };
+    let archives = crate::archive::numbers(&mut tx, &membership).await?;
     erase(&mut tx, &membership).await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(Some(archives))
 }

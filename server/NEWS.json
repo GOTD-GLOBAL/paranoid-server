@@ -568,5 +568,26 @@
         "Сервер не хранит новую переписку и ничего не чистит; с аккаунтом уходит его архив, но не строки записей."
       ]
     }
+  },
+  {
+    "release": 59,
+    "new": {
+      "en": [
+        "Where a server keeps chats, a sealed record is stored together with its message, or neither is.",
+        "The apps do not use it yet."
+      ],
+      "ru": [
+        "Где сервер хранит переписку, запертая запись сохраняется вместе с сообщением, или не сохраняется ничего.",
+        "Приложения этим пока не пользуются."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "Records of kept chats cannot come together with messages."
+      ],
+      "ru": [
+        "Записи хранимой переписки не могут прийти вместе с сообщениями."
+      ]
+    }
   }
 ]

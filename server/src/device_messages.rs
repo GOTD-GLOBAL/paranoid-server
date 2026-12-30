@@ -30,8 +30,11 @@ pub(crate) const ANNOUNCED: &str = "device-messages-v2";
 /// The main phone and four linked devices of the person written to, and the
 /// sender's four other devices.
 const COPIES: usize = 9;
-/// Request body limit: each copy with the room a plain message has.
-pub(crate) const BODY_LIMIT: usize = COPIES * 24_576;
+/// Largest request body without records: each copy with the room a plain
+/// message has.
+const PLAIN: usize = COPIES * crate::self_service_messages::BODY_LIMIT;
+/// Request body limit, with the records that may come with the message.
+pub(crate) const BODY_LIMIT: usize = PLAIN + crate::archive::BODY_LIMIT;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +48,10 @@ struct Request {
     #[serde(deserialize_with = "or_null")]
     to: Option<To>,
     copies: Vec<Copy>,
+    /// Records of the sender's archive that are stored with the message
+    /// (ADR-0099).
+    #[serde(default, deserialize_with = "crate::archive::strict")]
+    archive: Option<crate::archive::Rider>,
 }
 
 /// A device list, as every encrypted message names it.
@@ -176,11 +183,35 @@ pub(crate) async fn send(
         return Err(invalid());
     }
     let mut request: Request = serde_json::from_slice(&body).map_err(|_| invalid())?;
+    if body.len() > PLAIN && request.archive.is_none() {
+        return Err(invalid());
+    }
     let copies = checked(&mut request)?;
     let digest = digest_of(&request.id, request.to.as_ref());
+    let riding = request
+        .archive
+        .take()
+        .map(crate::archive::Rider::checked)
+        .transpose()?;
     let mut tx = crate::self_service_http::checked_transaction(&s, &context, &credential).await?;
     match accept(&mut tx, &credential.account, &request, &copies, digest).await? {
         Outcome::Stored(sequence, new) => {
+            let mut answer = json!({"id": request.id, "sequence": sequence});
+            // The message and its record, or neither.
+            if let Some(riding) = riding {
+                answer["archive"] = crate::archive::ride(
+                    &mut tx,
+                    &|| s.archive_disk_full(),
+                    &credential,
+                    riding,
+                    crate::archive::Sent {
+                        group: None,
+                        id: &request.id,
+                        sequence,
+                    },
+                )
+                .await?;
+            }
             crate::self_service_http::commit_then(tx, move || {
                 for copy in copies.into_iter().filter(|_| new) {
                     crate::self_service_http::wake_copy(
@@ -193,7 +224,7 @@ pub(crate) async fn send(
                 }
             })
             .await?;
-            Ok(Json(json!({"id": request.id, "sequence": sequence})).into_response())
+            Ok(Json(answer).into_response())
         }
         Outcome::Outdated(answer) => Ok((StatusCode::CONFLICT, Json(answer)).into_response()),
     }

@@ -1,4 +1,4 @@
-use crate::{push_fcm::Cause, Failure};
+use crate::{push_fcm::Cause, self_service_messages::Caller, Failure};
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, State},
@@ -940,7 +940,11 @@ pub(crate) fn routes(
             "/v2/messages",
             post(operation)
                 .get(operation)
-                .layer(DefaultBodyLimit::max(24576)),
+                // With room for the records that come with a message
+                // (ADR-0099); the ciphertext has a limit of its own.
+                .layer(DefaultBodyLimit::max(
+                    crate::self_service_messages::BODY_LIMIT + crate::archive::BODY_LIMIT,
+                )),
         )
         .route(
             "/v2/report",
@@ -955,7 +959,9 @@ pub(crate) fn routes(
         // A membership change with its signer's directory entry, or a frame.
         .route(
             "/v2/groups",
-            post(session_operation).layer(DefaultBodyLimit::max(crate::groups::BODY_LIMIT)),
+            post(session_operation).layer(DefaultBodyLimit::max(
+                crate::groups::BODY_LIMIT + crate::archive::BODY_LIMIT,
+            )),
         )
         .route(
             "/v2/attachments/{id}/{index}",
@@ -1183,12 +1189,14 @@ async fn operation(
     if ch.purpose == "message" {
         let (mut result, stored) = crate::self_service_messages::messages(
             &mut tx,
-            &ch.account,
+            Caller {
+                credential: &c,
+                v3: s.v3.is_some(),
+                archive_disk: None,
+            },
             method.as_str(),
             &uri,
             &bytes,
-            s.v3.is_some(),
-            s.v3.is_some(),
         )
         .await?;
         with_signals(&s, &mut tx, &ch.account, &method, &uri, &mut result).await?;
@@ -1655,8 +1663,10 @@ async fn session_query(
         let mut tx = checked_transaction(s, context, credential).await?;
         // A connection it made for a `call_join` is closed again if the
         // request ends before this is committed.
+        let calls = s.calls.as_ref();
+        let disk = || s.archive_disk_full();
         let mut done =
-            crate::groups::control(&mut tx, &s.realm, credential, s.calls.as_ref(), body).await?;
+            crate::groups::control(&mut tx, &s.realm, credential, calls, &disk, body).await?;
         let held = std::mem::take(&mut done.expelled);
         // A refusal has nothing to tell anybody.
         let woken = match done.refused {
@@ -1934,12 +1944,14 @@ async fn session_query(
     }
     let (mut result, stored) = crate::self_service_messages::messages(
         &mut tx,
-        &credential.account,
+        Caller {
+            credential,
+            v3: s.v3.is_some(),
+            archive_disk: s.v3.is_some().then_some(&|| s.archive_disk_full()),
+        },
         method.as_str(),
         uri,
         body,
-        s.v3.is_some(),
-        s.v3.is_some(),
     )
     .await?;
     with_signals(s, &mut tx, &credential.account, method, uri, &mut result).await?;

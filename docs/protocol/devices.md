@@ -127,8 +127,7 @@ like any device ([transport](transport.md)). Groups, profile photos,
 administration, the deletion of the account and the settings of the directory
 (`own`, `attest`, `visibility`) know the main phone only. A linked device may
 search and list the directory, look a member up and publish its own card, on
-the main phone's budgets. A report by or about a linked device is kept as one
-by or about its main phone.
+the main phone's budgets. A report by or about a linked device is kept as one by or about its main phone.
 
 | Request | Auth | Body | Answer |
 | --- | --- | --- | --- |
@@ -136,7 +135,7 @@ by or about its main phone.
 | `POST /v3/devices/stop` | session, main phone | `{key}` | `{key, account, through}` |
 | `POST /v3/devices/own` | session, any device of the member | `{}` | [below](#own-devices) |
 | `POST /v3/devices/capable` | session, any device of the member | `{}` | `{capable: true}`: the caller's app reads device lists |
-| `POST /v3/devices/message` | session, any device of the member | [below](#messages), at most 221,184 bytes | `{id, sequence}` |
+| `POST /v3/devices/message` | session, any device of the member | [below](#messages), at most 221,184 bytes, and 204,800 more with `archive` | `{id, sequence}` |
 | `POST /v3/devices/challenge` | none | `{genesis, program, identity, owner, main, key, credential_object}` | the challenge |
 | `POST /v3/devices/enrol` | link key and device-auth key | `{id, link_signature, device_signature, card}` | `{key, account, since}` |
 | `POST /v3/devices/leave` | link key | `{main, key, signature}` | `{key, left: true}` |
@@ -258,6 +257,7 @@ it is for, all or none:
 | `from` | the sender's own list as `{version, digest}`, `null` while its main phone has handed in none |
 | `to` | `{account, list}`: the person's main phone, and that person's list as in `from`; `null` for a message to the sender's own other devices only |
 | `copies` | 1 to 9 of `{account, ciphertext, wake, hint}`, one for each device |
+| `archive` | optional, from a main phone: [records](archive.md#with-a-message) of the sender's archive stored with the message; the answer then has `archive` too |
 
 The copies are for exactly the devices that serve now: the main phone and the
 active devices of the person, and those of the sender without the sending one.

@@ -20,8 +20,13 @@
 //! names the state it was made for: the member's turn (`turn`), the version
 //! of the administrator's settings, or for records the chain.
 //!
-//! `control` and `admin` run inside the caller's transaction, which holds the
-//! `ss_meta` lock, after the session proof and the active-binding check.
+//! A record comes with the message it is of (`Rider`, `ride`), with the
+//! acknowledgement of what the phone received, or by itself (`append`): in
+//! each case in the one transaction of the request, all or nothing.
+//!
+//! `control`, `ride` and `admin` run inside the caller's transaction, which
+//! holds the `ss_meta` lock, after the session proof and the active-binding
+//! check.
 use crate::{invalid, Failure};
 use axum::http::StatusCode;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -33,9 +38,10 @@ use sqlx::PgConnection;
 use std::collections::HashMap;
 
 /// What `GET /health` announces on a server that has the routes.
-pub(crate) const ANNOUNCED: &str = "archive-v1";
+pub(crate) const ANNOUNCED: &str = "archive-v2";
 /// Largest body of `POST /v3/archive`: the records of one `append` in
-/// base64, the positions they empty and the rest of the request.
+/// base64, the positions they empty and the rest of the request. A request
+/// that sends a message has as much room beside the message.
 pub(crate) const BODY_LIMIT: usize = 200 << 10;
 /// A record that empties nothing is a sealed history event, padded: never
 /// shorter than this, so that the record that deletes it always fits.
@@ -89,6 +95,9 @@ CREATE TABLE IF NOT EXISTS public.id_archive_records(archive bigint NOT NULL, po
  digest bytea NOT NULL CHECK(octet_length(digest)=32), record bytea,
  named bytea CHECK(octet_length(named)=32),
  PRIMARY KEY(archive,position));
+ALTER TABLE public.id_archive_records ADD COLUMN IF NOT EXISTS sequence bigint;
+ALTER TABLE public.id_archive_records ADD COLUMN IF NOT EXISTS message bytea CHECK(octet_length(message)=32);
+CREATE UNIQUE INDEX IF NOT EXISTS id_archive_records_message ON public.id_archive_records(archive,message) WHERE message IS NOT NULL;
 CREATE TABLE IF NOT EXISTS public.id_archive_gone(archive bigint PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS public.id_archive_turns(
  membership text PRIMARY KEY REFERENCES public.id_memberships(membership) ON DELETE CASCADE,
@@ -183,7 +192,7 @@ where
 }
 
 /// A JSON object and nothing else: serde would fill a struct from an array.
-fn object(body: &[u8]) -> Result<(), Failure> {
+pub(crate) fn object(body: &[u8]) -> Result<(), Failure> {
     match body.trim_ascii_start().first() {
         Some(b'{') => Ok(()),
         _ => Err(invalid()),
@@ -348,11 +357,18 @@ enum Request {
     },
     /// A wrapped copy is removed, never the last one.
     Unkey { id: String, turn: i64 },
-    /// Records at `position`, where the chain is `chain`.
+    /// Records at `position`, where the chain is `chain`; with `after` and
+    /// `held`, what they are the records of is acknowledged with them.
     Append {
         position: i64,
         chain: String,
         records: Vec<Sealed>,
+        /// The phone has stored its inbox up to here, as `after` of a read
+        /// says.
+        #[serde(default, deserialize_with = "present")]
+        after: Option<i64>,
+        #[serde(default, deserialize_with = "strict")]
+        held: Option<Held>,
     },
     /// A page of the records from `from`.
     Read {
@@ -364,6 +380,124 @@ enum Request {
     /// The caller's archive is deleted, and what was sent to open one in
     /// this turn opens none.
     Delete { turn: i64 },
+}
+
+/// What was held for the phone in `group` is stored there up to `after`, as
+/// `after` of the operation `held` of `POST /v2/groups` says.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Held {
+    group: String,
+    after: i64,
+}
+
+/// A field that, when it is there, is an object: serde's form of a struct
+/// would also take a list of its values, or null.
+pub(crate) fn strict<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer
+        .deserialize_map(Object(std::marker::PhantomData))
+        .map(Some)
+}
+
+/// Whether the disk is too full for an archive to keep more: read only for a
+/// request that brings records, since every message waits for the lock it is
+/// read under.
+pub(crate) type DiskFull<'a> = &'a (dyn Fn() -> bool + Sync);
+
+/// The field `archive` of a request that sends a message: records that are
+/// stored with it, as `append` stores them.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Rider {
+    position: i64,
+    chain: String,
+    records: Vec<Sealed>,
+    /// The last record is the one of the message itself: the server puts
+    /// the message's sequence beside it.
+    sent: bool,
+}
+
+/// The message that records came with.
+pub(crate) struct Sent<'a> {
+    /// The group it is for; a message to a person has none.
+    pub group: Option<&'a str>,
+    pub id: &'a str,
+    pub sequence: i64,
+}
+
+/// The message a record is of: what tells it from the sender's others, and
+/// its sequence. The server forgets a message it delivered after 30 days
+/// (ADR-0077) and gives a repeat another sequence, so the sequence alone does
+/// not say that a message has its record.
+struct Own {
+    message: Vec<u8>,
+    sequence: i64,
+}
+
+impl Own {
+    fn of(sent: &Sent<'_>) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(sent.group.unwrap_or_default());
+        hash.update([0]);
+        hash.update(sent.id);
+        Own {
+            message: hash.finalize().to_vec(),
+            sequence: sent.sequence,
+        }
+    }
+}
+
+/// A `Rider` that is well formed by itself.
+pub(crate) struct Riding {
+    batch: Batch,
+    sent: bool,
+}
+
+impl Rider {
+    pub(crate) fn checked(self) -> Result<Riding, Failure> {
+        Ok(Riding {
+            batch: unsealed(self.position, self.chain, self.records)?,
+            sent: self.sent,
+        })
+    }
+}
+
+/// Stores the records that came with a message, after the message was given
+/// its sequence, now or by an earlier request, and in its transaction: what is
+/// refused here refuses the message too. A record that finds no room is no
+/// refusal. The answer goes into the message's as `archive`.
+pub(crate) async fn ride(
+    conn: &mut PgConnection,
+    disk: DiskFull<'_>,
+    credential: &Credential,
+    riding: Riding,
+    message: Sent<'_>,
+) -> Result<Value, Failure> {
+    // Archives whose time is over are gone for this request too. The
+    // refusal takes this back with the message; the next request to the
+    // archive's own routes, or the sweep, does it for good.
+    lapse(conn).await?;
+    let (membership, _) = caller(conn, credential).await?;
+    let found = settings(conn).await?;
+    let archive = archive_of(conn, &membership).await?.ok_or_else(unknown)?;
+    let own = riding.sent.then(|| Own::of(&message));
+    append(conn, &found, disk(), archive, riding.batch, own).await
 }
 
 /// A member's archive: its number, how many records it has, the chain after
@@ -417,6 +551,25 @@ fn decoded(text: &str, most: usize) -> Result<Vec<u8>, Failure> {
         return Err(invalid());
     }
     Ok(bytes)
+}
+
+/// The numbers of the archives of `membership`, also of one that is over and
+/// waits for the sweep. None on a database no server with archives has
+/// started on.
+pub(crate) async fn numbers(
+    conn: &mut PgConnection,
+    membership: &str,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let known: bool = sqlx::query_scalar("SELECT to_regclass('public.id_archives') IS NOT NULL")
+        .fetch_one(&mut *conn)
+        .await?;
+    if !known {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar("SELECT archive FROM public.id_archives WHERE membership=$1")
+        .bind(membership)
+        .fetch_all(&mut *conn)
+        .await
 }
 
 /// The chain of an archive without records: it names the server, the
@@ -608,13 +761,33 @@ pub(crate) async fn control(
             position,
             chain,
             records,
+            after,
+            held,
         } => {
-            let records = unsealed(position, &chain, records)?;
+            let batch = unsealed(position, chain, records)?;
+            if after.is_some_and(|after| after < 0)
+                || held
+                    .as_ref()
+                    .is_some_and(|held| held.after < 0 || !hex32(&held.group))
+            {
+                return Err(invalid());
+            }
             let archive = archive_of(conn, &membership).await?.ok_or_else(unknown)?;
-            let answer = append(conn, &found, disk, archive, position, &chain, records).await?;
+            let answer = append(conn, &found, disk, archive, batch, None).await?;
+            // Acknowledged also when a record found no room: a record never
+            // holds up what it is of.
+            if let Some(after) = after {
+                crate::message_store::acknowledge(conn, &credential.account, after).await?;
+                crate::groups::acknowledge(conn, &credential.account, after).await?;
+            }
+            if let Some(Held { group, after }) = held {
+                crate::groups::release(conn, &credential.account, &group, after).await?;
+            }
             (answer, false)
         }
         Request::Read { from, limit } => {
+            /// Position, bytes, digest and the message's sequence.
+            type Row = (i64, Option<Vec<u8>>, Vec<u8>, Option<i64>);
             let archive = archive_of(conn, &membership).await?.ok_or_else(unknown)?;
             let (from, limit) = (from.unwrap_or(0), limit.unwrap_or(PAGE));
             if !(0..=archive.head).contains(&from) || !(1..=PAGE).contains(&limit) {
@@ -622,7 +795,7 @@ pub(crate) async fn control(
             }
             // The page is cut by its bytes in the database, by the lengths
             // alone: the bytes of a record the page leaves out are not read.
-            let rows: Vec<(i64, Option<Vec<u8>>, Vec<u8>)> = sqlx::query_as("SELECT position,record,digest FROM (SELECT position,record,digest,sum(coalesce(octet_length(record),0)) OVER (ORDER BY position) AS total FROM (SELECT position,record,digest FROM public.id_archive_records WHERE archive=$1 AND position>=$2 ORDER BY position LIMIT $3) page) counted WHERE total<=$4 OR position=$2 ORDER BY position")
+            let rows: Vec<Row> = sqlx::query_as("SELECT position,record,digest,sequence FROM (SELECT position,record,digest,sequence,sum(coalesce(octet_length(record),0)) OVER (ORDER BY position) AS total FROM (SELECT position,record,digest,sequence FROM public.id_archive_records WHERE archive=$1 AND position>=$2 ORDER BY position LIMIT $3) page) counted WHERE total<=$4 OR position=$2 ORDER BY position")
                 .bind(archive.number)
                 .bind(from)
                 .bind(limit)
@@ -631,9 +804,16 @@ pub(crate) async fn control(
                 .await?;
             let page: Vec<Value> = rows
                 .into_iter()
-                .map(|(position, record, digest)| match record {
-                    Some(bytes) => json!({"position": position, "record": STANDARD.encode(bytes)}),
-                    None => json!({"position": position, "digest": hex(&digest)}),
+                .map(|(position, record, digest, sequence)| {
+                    let mut entry = json!({"position": position});
+                    match record {
+                        Some(bytes) => entry["record"] = STANDARD.encode(bytes).into(),
+                        None => entry["digest"] = hex(&digest).into(),
+                    }
+                    if let Some(sequence) = sequence {
+                        entry["sequence"] = sequence.into();
+                    }
+                    entry
                 })
                 .collect();
             let next = Some(from + page.len() as i64).filter(|next| *next < archive.head);
@@ -693,10 +873,17 @@ struct Record {
     empties: Option<Vec<i64>>,
 }
 
+/// Records at `position`, where the chain is `chain`: at least one.
+struct Batch {
+    position: i64,
+    chain: String,
+    records: Vec<Record>,
+}
+
 /// The records of an `append` that is well formed by itself, whatever the
 /// archive holds.
-fn unsealed(position: i64, chain: &str, records: Vec<Sealed>) -> Result<Vec<Record>, Failure> {
-    if position < 0 || !hex32(chain) || records.is_empty() || records.len() > BATCH {
+fn unsealed(position: i64, chain: String, records: Vec<Sealed>) -> Result<Batch, Failure> {
+    if position < 0 || !hex32(&chain) || records.is_empty() || records.len() > BATCH {
         return Err(invalid());
     }
     let (mut size, mut named) = (0, 0);
@@ -729,7 +916,11 @@ fn unsealed(position: i64, chain: &str, records: Vec<Sealed>) -> Result<Vec<Reco
     if size > BATCH_BYTES || named > BATCH_EMPTIES {
         return Err(invalid());
     }
-    Ok(unsealed)
+    Ok(Batch {
+        position,
+        chain,
+        records: unsealed,
+    })
 }
 
 /// What stands for the positions a record empties, in the order it names
@@ -743,16 +934,22 @@ fn names(empties: &[i64]) -> Vec<u8> {
 }
 
 /// Stores the records of an `append` that the archive does not have yet, up
-/// to the first that finds no room.
+/// to the first that finds no room. `own` is the message the last record is
+/// of, when the request sends that message.
 async fn append(
     conn: &mut PgConnection,
     found: &Settings,
     disk: bool,
     mut archive: Archive,
-    position: i64,
-    chain: &str,
-    records: Vec<Record>,
+    batch: Batch,
+    own: Option<Own>,
 ) -> Result<Value, Failure> {
+    let Batch {
+        position,
+        chain,
+        records,
+    } = batch;
+    let last = records.len() - 1;
     // A request below the head is a retry: what it has up to the head is
     // what is stored there, or the phone and the server disagree.
     if position > archive.head || (position == archive.head && hex(&archive.chain) != chain) {
@@ -760,20 +957,42 @@ async fn append(
     }
     let known = ((archive.head - position) as usize).min(records.len());
     if known > 0 {
-        let held: Vec<(Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as("SELECT digest,named FROM public.id_archive_records WHERE archive=$1 AND position>=$2 ORDER BY position LIMIT $3")
+        type Row = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+        let held: Vec<Row> = sqlx::query_as("SELECT digest,named,message FROM public.id_archive_records WHERE archive=$1 AND position>=$2 ORDER BY position LIMIT $3")
             .bind(archive.number)
             .bind(position)
             .bind(known as i64)
             .fetch_all(&mut *conn)
             .await?;
         // The same bytes that empty the same records: those were checked
-        // when they were stored.
+        // when they were stored. And the record of a message is the one of
+        // that very message.
         let same = held.len() == known
-            && held.iter().zip(&records).all(|((digest, named), record)| {
-                digest.as_slice() == Sha256::digest(&record.bytes).as_slice()
-                    && *named == record.empties.as_deref().map(names)
-            });
+            && held.iter().zip(&records).enumerate().all(
+                |(index, ((digest, named, message), record))| {
+                    digest.as_slice() == Sha256::digest(&record.bytes).as_slice()
+                        && *named == record.empties.as_deref().map(names)
+                        && (index != last
+                            || own
+                                .as_ref()
+                                .is_none_or(|own| message.as_ref() == Some(&own.message)))
+                },
+            );
         if !same {
+            return Err(stale());
+        }
+    }
+    // A message has one record: a phone that lost the answer and sealed the
+    // record anew, for another position, has it in the archive already.
+    if let Some(own) = own.as_ref().filter(|_| known <= last) {
+        let recorded: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM public.id_archive_records WHERE archive=$1 AND message=$2)",
+        )
+        .bind(archive.number)
+        .bind(&own.message)
+        .fetch_one(&mut *conn)
+        .await?;
+        if recorded {
             return Err(stale());
         }
     }
@@ -816,7 +1035,8 @@ async fn append(
     let (mut stored, mut full, mut server) = (known, None, found.bytes);
     let (mut positions, mut digests, mut bodies, mut nameds, mut emptied) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for record in records.into_iter().skip(known) {
+    let (mut sequences, mut messages) = (Vec::new(), Vec::new());
+    for (index, record) in records.into_iter().enumerate().skip(known) {
         let size = record.bytes.len() as i64;
         // What the record empties: the records it names that hold bytes.
         let (mut count, mut freed) = (0, 0);
@@ -862,6 +1082,9 @@ async fn append(
         digests.push(digest.to_vec());
         nameds.push(record.empties.as_deref().map(names));
         bodies.push(record.bytes);
+        let own = own.as_ref().filter(|_| index == last);
+        sequences.push(own.map(|own| own.sequence));
+        messages.push(own.map(|own| own.message.clone()));
         archive.head += 1;
         archive.bytes += cost - freed;
         server += cost - freed;
@@ -870,12 +1093,14 @@ async fn append(
     // A retry of what is stored and a request that found no room write
     // nothing.
     if stored > known {
-        sqlx::query("INSERT INTO public.id_archive_records(archive,position,digest,record,named) SELECT $1,p,d,r,n FROM UNNEST($2::bigint[],$3::bytea[],$4::bytea[],$5::bytea[]) AS t(p,d,r,n)")
+        sqlx::query("INSERT INTO public.id_archive_records(archive,position,digest,record,named,sequence,message) SELECT $1,p,d,r,n,s,m FROM UNNEST($2::bigint[],$3::bytea[],$4::bytea[],$5::bytea[],$6::bigint[],$7::bytea[]) AS t(p,d,r,n,s,m)")
             .bind(archive.number)
             .bind(&positions)
             .bind(&digests)
             .bind(&bodies)
             .bind(&nameds)
+            .bind(&sequences)
+            .bind(&messages)
             .execute(&mut *conn)
             .await?;
         if !emptied.is_empty() {
@@ -956,13 +1181,14 @@ pub(crate) async fn sweep(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
             break;
         }
     }
-    purge(pool).await
+    purge(pool, None).await
 }
 
 /// Deletes, without the `ss_meta` lock and in portions, the records of every
-/// archive that is gone. Also what the operator's `account-delete` runs after
-/// its deletion, in a process of its own. The answer is the records deleted.
-pub(crate) async fn purge(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
+/// archive that is gone, or of those among `only`: the operator's
+/// `account-delete`, in a process of its own, sees to the archive it deleted
+/// and leaves others to the server. The answer is the records deleted.
+pub(crate) async fn purge(pool: &sqlx::PgPool, only: Option<&[i64]>) -> Result<u64, sqlx::Error> {
     // The operator's command also runs on a database no server of this
     // release has started on.
     let known: bool =
@@ -973,10 +1199,10 @@ pub(crate) async fn purge(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
         return Ok(0);
     }
     let mut swept = 0;
-    let gone: Vec<i64> =
-        sqlx::query_scalar("SELECT archive FROM public.id_archive_gone ORDER BY archive")
-            .fetch_all(pool)
-            .await?;
+    let gone: Vec<i64> = sqlx::query_scalar("SELECT archive FROM public.id_archive_gone WHERE $1::bigint[] IS NULL OR archive=ANY($1) ORDER BY archive")
+        .bind(only)
+        .fetch_all(pool)
+        .await?;
     for archive in gone {
         loop {
             let portion = sqlx::query("DELETE FROM public.id_archive_records WHERE archive=$1 AND position IN (SELECT position FROM public.id_archive_records WHERE archive=$1 ORDER BY position LIMIT $2)")
@@ -1072,7 +1298,7 @@ mod tests {
     #[test]
     fn an_append_is_well_formed_by_itself() {
         let chain = "0".repeat(64);
-        let fine = |records| unsealed(5, &chain, records).is_ok();
+        let fine = |records| unsealed(5, chain.clone(), records).is_ok();
         assert!(fine(vec![sealed(SHORTEST, None)]));
         assert!(fine(vec![sealed(LONGEST, None)]));
         assert!(fine(vec![sealed(1, Some(vec![4, 0]))]));
@@ -1088,8 +1314,8 @@ mod tests {
         assert!(!fine((0..=BATCH).map(|_| sealed(SHORTEST, None)).collect()));
         assert!(!fine((0..6).map(|_| sealed(LONGEST, None)).collect()));
         assert!(fine((0..5).map(|_| sealed(LONGEST, None)).collect()));
-        assert!(unsealed(-1, &chain, vec![sealed(SHORTEST, None)]).is_err());
-        assert!(unsealed(0, "xyz", vec![sealed(SHORTEST, None)]).is_err());
+        assert!(unsealed(-1, chain.clone(), vec![sealed(SHORTEST, None)]).is_err());
+        assert!(unsealed(0, "xyz".to_owned(), vec![sealed(SHORTEST, None)]).is_err());
         // Not canonical base64.
         let loose = Sealed {
             record: format!("{}\n", STANDARD.encode(vec![7u8; SHORTEST])),
@@ -1110,7 +1336,16 @@ mod tests {
         assert!(parsed(
             r#"{"op":"append","position":0,"chain":"","records":[{"record":"cg=="},{"empties":[1],"record":"cg=="}]}"#
         ));
+        assert!(parsed(
+            r#"{"op":"append","position":0,"chain":"","records":[],"after":3,"held":{"group":"","after":4}}"#
+        ));
         for body in [
+            r#"{"op":"append","position":0,"chain":"","records":[],"after":null}"#,
+            r#"{"op":"append","position":0,"chain":"","records":[],"held":null}"#,
+            r#"{"op":"append","position":0,"chain":"","records":[],"held":["",4]}"#,
+            r#"{"op":"append","position":0,"chain":"","records":[],"held":{"group":""}}"#,
+            r#"{"op":"append","position":0,"chain":"","records":[],"held":{"group":"","after":4,"x":1}}"#,
+            r#"{"op":"append","position":0,"chain":"","records":[],"sent":true}"#,
             r#"{"op":"state","x":1}"#,
             r#"{"op":"read","from":null}"#,
             r#"{"op":"read","limit":null}"#,
@@ -1132,6 +1367,30 @@ mod tests {
             r#"{}"#,
         ] {
             assert!(!parsed(body), "{body}");
+        }
+        #[derive(serde::Deserialize)]
+        struct Sending {
+            #[serde(default, deserialize_with = "strict")]
+            archive: Option<Rider>,
+        }
+        let rides = |archive: &str| {
+            serde_json::from_str::<Sending>(&format!(r#"{{"archive":{archive}}}"#))
+                .is_ok_and(|sending| sending.archive.is_some())
+        };
+        assert!(serde_json::from_str::<Sending>("{}").is_ok_and(|s| s.archive.is_none()));
+        assert!(rides(
+            r#"{"position":0,"chain":"","records":[],"sent":false}"#
+        ));
+        for archive in [
+            "null",
+            r#"[0,"",[],true]"#,
+            r#"{"position":0,"chain":"","records":[]}"#,
+            r#"{"position":0,"chain":"","records":[],"sent":null}"#,
+            r#"{"position":0,"chain":"","records":[],"sent":true,"sent":true}"#,
+            r#"{"position":0,"chain":"","records":[],"sent":true,"after":1}"#,
+            r#"{"position":0,"chain":"","records":[["cg=="]],"sent":true}"#,
+        ] {
+            assert!(!rides(archive), "{archive}");
         }
         let changed = |body: &str| {
             object(body.as_bytes()).is_ok() && serde_json::from_str::<Change>(body).is_ok()

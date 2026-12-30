@@ -1,12 +1,12 @@
 # Archive protocol
 
-How a server keeps a member's chats for the member's next phone (ADR-0099): the administrator's mode, a member's archive with its wrapped keys and its chain of sealed records, the limits and the deletions. Version `archive-v1`, on `identity-v3` servers only. Code: `server/src/archive.rs`.
+How a server keeps a member's chats for the member's next phone (ADR-0099): the administrator's mode, a member's archive with its wrapped keys and its chain of sealed records, the limits and the deletions. Version `archive-v2`, on `identity-v3` servers only; in `archive-v1` (release 58) a record did not travel with a message or an acknowledgement. Code: `server/src/archive.rs`.
 
-This is the server's side, and of it the part that stands alone. Not implemented: a record does not travel with a message or an acknowledgement yet, so every record is sent with `append`; the server keeps no files (`chats_and_files`); the client engine derives no key, writes no record and restores nothing, and the content of a record has no format yet; no app shows any of it. Until the engine writes records, nothing is kept anywhere.
+This is the server's side. Not implemented: the server keeps no files (`chats_and_files`); the client engine derives no key, writes no record and restores nothing, and the content of a record has no format yet; no app shows any of it. Until the engine writes records, nothing is kept anywhere.
 
 ## What the server sees
 
-A record is bytes that the phone sealed under the archive key. The server reads none of it. It knows whose archive a record is in, its place there, its length, which records it empties and when it came, and it holds the archive key only wrapped under a key derived from the recovery words, which it never gets.
+A record is bytes that the phone sealed under the archive key. The server reads none of it. It knows whose archive a record is in, its place there, its length, which records it empties, when it came and, where the phone says that a record is the one of the message it sends, of which message, and it holds the archive key only wrapped under a key derived from the recovery words, which it never gets.
 
 A server keeps nothing by default. An archive exists only where the administrator has turned keeping on and the member's phone has opened one: the person's choice is not stored on the server apart from that.
 
@@ -23,7 +23,7 @@ A server keeps nothing by default. An archive exists only where the administrato
 
 Anything else is `400`. The answer is `{version, mode, member_mb, server_mb, ends, archives, bytes, full}`: `version` grows by one with each change taken; `archives` and `bytes` are how many archives there are and what they count together; `full` says why the server takes no record that empties nothing from anybody while it keeps, `"server"` (the smallest of them, 256 bytes, would pass `server_mb`) or `"disk"` ([limits](#limits)), and is `null` otherwise; `ends` is below.
 
-- **Turned on.** Members' phones may open archives. The mode is announced to everybody as `archive_mode` in `GET /health`, beside `"archive":"archive-v1"`.
+- **Turned on.** Members' phones may open archives. The mode is announced to everybody as `archive_mode` in `GET /health`, beside `"archive":"archive-v2"`.
 - **Turned off.** From that request on no record that adds to an archive is taken and no archive is opened. The archives there are stay for 7 days, counted from the request that turned keeping off while one existed: `ends` is that time in Unix seconds, and `null` when no archive waits for it. Members still read, delete records and delete their archives. Turning keeping on within the 7 days ends the count and nothing is deleted; turning it off again begins a new one. From `ends` on every archive is gone: the first cleanup after it (at start and every hour), or before that the first request to either route that comes after `ends`, whatever that request is answered, ends them all at once, so turning keeping on again then saves nothing. Ended archives are found by no request and count no more; their rows are deleted by the cleanup, in portions.
 - **Limits.** A limit lowered below what is kept deletes nothing: limits refuse and never evict.
 
@@ -41,7 +41,7 @@ Requests of one phone may reach the server late, twice and out of order, so each
 | `state` | none | `{mode, member_mb, ends, turn, archive}`: `archive` is `null` or `{id, head, chain, bytes, keys: [{id, wrapped}]}`; `ends` is the administrator's, told only to a member who has an archive |
 | `key` | `id`, `wrapped`, `turn` | Stores a wrapped copy of the archive key. For a member without an archive it opens one with this first copy (`409 archive_off` unless the mode keeps); an archive that exists takes one more in any mode. The copy the archive already has changes nothing and leaves the turn. Answers as `state` |
 | `unkey` | `id`, `turn` | Removes that copy and ends the turn, also when the copy is not there, so that a request to bring it that is still on its way stores none; the last copy stays (`409 archive_last_key`). Answers as `state` |
-| `append` | `position`, `chain`, `records` | Adds records, see [records](#records) |
+| `append` | `position`, `chain`, `records`, `after?`, `held?` | Adds records, see [records](#records), and with `after` or `held` [acknowledges](#with-an-acknowledgement) what they are the records of |
 | `read` | `from?` (default 0), `limit?` (1..100, default 100) | A page for a restore, see [reading](#reading) |
 | `delete` | `turn` | Deletes the caller's archive and ends the turn; `{deleted: true}`. Without an archive it only ends the turn, so that a request to open one that is still on its way opens none |
 
@@ -68,6 +68,28 @@ One request holds 1 to 64 records of at most 128 KiB together. A record is an ob
 
 The answer is `{head, chain, bytes, stored, full}`: the archive after the request, `stored` how many of the request's records it now holds, the ones it held before included, and `full` why the first record not stored was refused, or `null` when all are in.
 
+### With a message
+
+A record travels in the request that sends the message it is of. The body of [`POST /v2/messages`](transport.md#session-operations) in a signed session, of [`POST /v3/devices/message`](devices.md#messages) and of the operation `send` of [`POST /v2/groups`](transport.md#groups) takes the field `archive`, an object of exactly `{position, chain, records, sent}`: the first three are those of `append`, with its limits, and `sent` says whether the last record is the one of the message itself. Records before it, or all of them with `sent: false`, are of other events, such as a message deleted on this phone only; a message that leaves no record goes without the field, or takes others along with `sent: false`.
+
+The server stores the message and the records in one transaction, both or neither:
+
+- What refuses the message stores no record. What `append` refuses (`409 archive_stale`, `404 archive_unknown`, `403 archive_main_only` for a linked device, `400`) refuses the message too: nothing is stored and nobody is woken. The phone asks `state` and sends the message again, with the same ID and ciphertext, with records sealed anew or without the field.
+- A record that finds no room (`full`, [limits](#limits)) refuses nothing: the message is stored, and the answer says which records are not. The phone sends those later.
+
+The answer is the message's own with `archive`, the answer of `append`. Beside the record that `sent` names the server stores a digest of the message's ID, with that of its group, and the message's `sequence`, which the phone could not know when it sealed the record; [reading](#reading) tells it. It is the server's word, as in the answer to the message, and no part of the chain. A record the phone sends by itself after the message was taken has the sequence sealed inside.
+
+An exact retry of the whole request gets the same sequence and stores nothing. A retry of a message that was taken without its record, because there was no room or the first request did not bring it, stores the record then, beside the first sequence. A message has one record for as long as the archive exists, by its ID, also when the server has [forgotten](transport.md#session-operations) a message delivered 30 days ago and gives its repeat another sequence: the record keeps the first. So a record that `sent` names and that the archive already holds must be the one of this very message, and a message that has its record gets no second one at another position; either is `409 archive_stale`: the phone finds by `state` that its record is in, and sends the message without it.
+
+### With an acknowledgement
+
+The reads of the inbox carry no body, so the records of what the phone received go with `append`, which then acknowledges it in the same transaction, in place of the next read's `after`:
+
+- `after` says what `after` of [`GET /v2/messages`](transport.md#session-operations) says: the phone has stored everything in its inbox, 1:1 and of groups, up to that sequence.
+- `held`, an object `{group, after}`, says what `after` of the operation `held` of [`POST /v2/groups`](transport.md#groups) says: of what was held for the phone in that group, it has stored everything up to there. For a group the member is no longer in, whose welcome this phone has not acknowledged (`ack`), or in which nothing is held, it changes nothing.
+
+A request that is refused acknowledges nothing. One whose records find no room acknowledges all the same, and its answer says so by `full`. A retry acknowledges the same once more, which changes nothing. An `append` without the two fields, as for the upload of earlier history, acknowledges nothing; a phone that has nothing to record acknowledges with its reads, as without an archive.
+
 ### Limits
 
 A record counts as its length plus 128 bytes, an emptied one as 128. A record is added only while, in this order:
@@ -81,11 +103,13 @@ A record counts as its length plus 128 bytes, an emptied one as 128. A record is
 
 A refusal is an answer, not an error: the records before it are stored, and the phone keeps the others for a later request. Nothing is ever evicted to make room.
 
+The limits are checked before a record is stored, with its whole length: what a deletion frees counts as free only after it is in. So a deletion too long for the next rule needs room for all of it first, also when the archive would be smaller with it.
+
 A deletion of what the archive holds is taken whatever these four say: a record whose length is at most 128 bytes for each record it names that still holds bytes. Such a record never makes the archive larger, since a record that can be emptied is at least 256 bytes. So an archive at its limit, or on a server that has stopped keeping, still loses what its person deletes. A deletion that names only records that are emptied already frees nothing and passes the limits like any record.
 
 ## Reading
 
-`read` answers `{head, chain, records, next}`: the records from `from` in order, at most `limit` of them and 256 KiB of records (always at least one, if there is one). A record is `{position, record}`, or `{position, digest}` when it was emptied, with its SHA-256 in hex. `next` is the position to ask for next, or `null` when the page reaches the head. `from` above the head is `400`.
+`read` answers `{head, chain, records, next}`: the records from `from` in order, at most `limit` of them and 256 KiB of records (always at least one, if there is one). A record is `{position, record}`, or `{position, digest}` when it was emptied, with its SHA-256 in hex; either has `sequence` too when it came [with its message](#with-a-message). `next` is the position to ask for next, or `null` when the page reaches the head. `from` above the head is `400`.
 
 ## When an archive goes
 
@@ -96,6 +120,6 @@ A deletion of what the archive holds is taken whatever these four say: a record 
 | The administrator removes the member, or the membership is banned | at the next cleanup (at start, every hour, and after any archive or account is deleted) |
 | Keeping was turned off | at `ends`: with the first cleanup or request to these routes after it |
 
-A deleted archive is gone for every request from that moment, with its wrapped keys, and no longer counts. The rows of its records are deleted right after, in portions and apart from the transaction that deleted the archive, so that an archive of any size goes without holding up a message; what a stop of the server leaves of them goes at its start. The operator's `account-delete` command deletes the rows itself, and leaves them to the server's next cleanup if that fails. Leaving a server on the phone deletes nothing: the membership stays.
+A deleted archive is gone for every request from that moment, with its wrapped keys, and no longer counts. The rows of its records are deleted right after, in portions and apart from the transaction that deleted the archive, so that an archive of any size goes without holding up a message; what a stop of the server leaves of them goes at its start. The operator's `account-delete` command deletes the rows of the archive of the account it deleted itself, and leaves them to the server's next cleanup if that fails; those of other archives it leaves alone. Leaving a server on the phone deletes nothing: the membership stays.
 
 The server can withhold an archive, cut its newest records, return an older state or keep what it was told to delete; it cannot read a record (threat model).

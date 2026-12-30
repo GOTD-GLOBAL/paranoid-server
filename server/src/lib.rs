@@ -142,6 +142,10 @@ struct Submission {
     /// string: `"hint":null` is refused with its submission.
     #[serde(default, deserialize_with = "present")]
     hint: Option<String>,
+    /// Records of the sender's archive that are stored with the message
+    /// (ADR-0099); inside a session only.
+    #[serde(default, deserialize_with = "archive::strict")]
+    archive: Option<archive::Rider>,
 }
 /// A field that, when it is there, has a value of its type, never null.
 fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
