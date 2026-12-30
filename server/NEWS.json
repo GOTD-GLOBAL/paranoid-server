@@ -509,5 +509,24 @@
         "Незабранные сообщения копятся навсегда, и со временем сервер перестаёт принимать новые."
       ]
     }
+  },
+  {
+    "release": 56,
+    "new": {
+      "en": [
+        "Where the host had no fail2ban, an update tries to limit password guessing on OpenSSH: five failures, then 10 minutes."
+      ],
+      "ru": [
+        "Где на машине не было fail2ban, обновление пробует сдержать подбор пароля OpenSSH: пять неудач, затем ждать 10 минут."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "The server's installer sets up no limit on SSH password guessing."
+      ],
+      "ru": [
+        "Установщик сервера не ставит защиту от подбора пароля SSH."
+      ]
+    }
   }
 ]

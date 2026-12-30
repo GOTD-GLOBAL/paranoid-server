@@ -3,7 +3,8 @@
 #
 # Run as root on a fresh Ubuntu 24.04+/Debian 13+ host whose public IPv4 is assigned to
 # a local interface. Installs PostgreSQL (private Unix socket only), the ParanoID server,
-# a coturn voice relay and a ufw firewall, all as dedicated system users.
+# a coturn voice relay, a ufw firewall and a limit on SSH password guessing (fail2ban); the
+# server, the database and the relay run as dedicated system users.
 #
 #   install.sh --binary ./paranoid-server [--ip 203.0.113.10] [--registrar-keypair ./registrar.json]
 #
@@ -344,6 +345,92 @@ done
 [ -s "$PENDING" ] || rm -f "$PENDING"
 [ -z "$STUCK" ] || { log "cannot switch off the distribution's service of:$STUCK; run the installer again"; exit 1; }
 # <<< package setup
+# What the limit on SSH password guessing needs (the end of this run) is fetched here,
+# before anything of the server is replaced: waiting for a package then delays no check
+# of the new server and no way back from it. The server does not need these packages:
+# failing to get them ends no run.
+#
+# The limit is set up only with a fail2ban that this installer brought, and once. A host
+# that had one before (its program, its configuration or its service) keeps it untouched:
+# what its owner made of it is not for this run to judge, replace or restart. On a host
+# without one the mark is written before the package comes, and stays only where the
+# package then is there: a run that brought nothing owns nothing, and the next one looks
+# at the host anew. When fail2ban is seen to run with this installer's file the mark says
+# `done`, and from then on a run fetches nothing for it and tells it nothing: it is its
+# owner's to change.
+#
+# A fail2ban that is new to the host is kept from starting by its package (a mask until
+# the next boot, taken off again): its first start is this run's, with this run's file.
+# Where the mask cannot be made, or one is there already (somebody's), the package is
+# not installed. The mark says `installing` and names the boot while the mask is on, so
+# that a run that was cut short has its own mask taken off by the next one. After another
+# boot that mask is gone by itself: no other mask is ever taken off.
+LIMIT_MARK=/var/lib/paranoid-guessing-limit LIMIT="" LIMIT_TOOLS=yes LIMIT_MISSING=() LIMIT_MASK="" LIMIT_LOOK=""
+LIMIT_WHY="the start of a new fail2ban could not be held back, or let go again (systemctl mask --runtime fail2ban.service)"
+LIMIT_BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
+# The state of a package: dpkg's word for it, `absent` where dpkg does not know it, and
+# `unknown` where dpkg could not be asked, which proves nothing.
+limit_package() {
+  local state code=0
+  state=$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null) || code=$?
+  case $code in 0) echo "${state:-unknown}" ;; 1) echo absent ;; *) echo unknown ;; esac
+}
+# The mark after the package step: gone where the package is not there, else the
+# installer's. While the service is still masked it stays as it is, for the next run.
+# A mark that cannot be changed ends the step, not the run.
+limit_settle() {
+  case "$(systemctl is-enabled fail2ban.service 2>/dev/null || true)" in masked*) LIMIT_TOOLS=""; return 0 ;; esac
+  case "$(limit_package fail2ban)" in
+    absent|not-installed) rm -f "$LIMIT_MARK" 2>/dev/null || LIMIT_TOOLS="" ;;
+    *) : 2>/dev/null > "$LIMIT_MARK" || LIMIT_TOOLS="" ;;
+  esac
+}
+# What a run that was cut short left: its mask, if this is still that boot, and its mark
+# only where the package came.
+case "$(cat "$LIMIT_MARK" 2>/dev/null || true)" in installing*)
+  if [ -n "$LIMIT_BOOT" ] && [ "$(cat "$LIMIT_MARK" 2>/dev/null)" = "installing $LIMIT_BOOT" ]; then
+    systemctl unmask --runtime fail2ban.service >/dev/null 2>&1 || LIMIT_TOOLS=""
+  fi
+  [ -z "$LIMIT_TOOLS" ] || limit_settle ;;
+esac
+if [ -e "$LIMIT_MARK" ]; then
+  if [ "$(cat "$LIMIT_MARK" 2>/dev/null)" = done ]; then LIMIT=done; else LIMIT=ours; fi
+elif ! command -v fail2ban-client >/dev/null 2>&1 && [ ! -e /etc/fail2ban ] && [ ! -L /etc/fail2ban ] \
+    && ! systemctl cat fail2ban.service >/dev/null 2>&1; then
+  LIMIT=ours
+fi
+if [ "$LIMIT" = ours ]; then
+  for package in fail2ban nftables; do
+    [ "$(limit_package "$package")" = installed ] || LIMIT_MISSING+=("$package")
+  done
+  if [ -n "$LIMIT_TOOLS" ] && [ "${#LIMIT_MISSING[@]}" -gt 0 ]; then
+    case " ${LIMIT_MISSING[*]} " in *" fail2ban "*)
+      case "$(systemctl is-enabled fail2ban.service 2>/dev/null || true)" in
+        masked*) LIMIT_TOOLS=""; LIMIT_WHY="fail2ban.service is masked on this host, which is not this installer's doing" ;;
+        *) if [ -n "$LIMIT_BOOT" ] && echo "installing $LIMIT_BOOT" 2>/dev/null > "$LIMIT_MARK" \
+              && systemctl mask --runtime fail2ban.service >/dev/null 2>&1; then LIMIT_MASK=yes
+           else
+             # A mask that failed half made is taken back at once, as far as it goes.
+             [ "$(cat "$LIMIT_MARK" 2>/dev/null || true)" != "installing $LIMIT_BOOT" ] || systemctl unmask --runtime fail2ban.service >/dev/null 2>&1 || true
+             LIMIT_TOOLS=""
+           fi ;;
+      esac ;;
+    esac
+    if [ -n "$LIMIT_TOOLS" ]; then
+      LIMIT_APT=(apt-get -o DPkg::Lock::Timeout=300 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=1)
+      { "${LIMIT_APT[@]}" update -qq && "${LIMIT_APT[@]}" install -y -qq "${LIMIT_MISSING[@]}"; } >/dev/null 2>&1 \
+        || { LIMIT_TOOLS=""; LIMIT_WHY="it needs packages that could not be installed (apt-get install ${LIMIT_MISSING[*]})"; }
+    fi
+    if [ -n "$LIMIT_MASK" ] && ! systemctl unmask --runtime fail2ban.service >/dev/null 2>&1; then
+      LIMIT_TOOLS=""
+    elif [ "$(cat "$LIMIT_MARK" 2>/dev/null || true)" = "installing $LIMIT_BOOT" ]; then
+      limit_settle
+    fi
+  fi
+  # Without the mark nothing here is the installer's, whatever is on the host by now.
+  [ -e "$LIMIT_MARK" ] || LIMIT_TOOLS=""
+  [ -z "$LIMIT_TOOLS" ] || apt-mark manual fail2ban nftables >/dev/null 2>&1 || true
+fi
 # >>> kept key (crates/engine/tests/install.rs runs this block with a real openssl)
 # The server keeps its key. An installed server whose configuration names no pin, whose key
 # or certificate is missing, whose key is not its certificate's, whose certificate is
@@ -1028,7 +1115,6 @@ ufw allow 34781 comment 'paranoid voice relay' >/dev/null
 ufw allow 40000:40999/udp comment 'paranoid voice relay media' >/dev/null
 ufw delete allow 40000:40015/udp >/dev/null 2>&1 || true   # earlier, narrower range
 ufw --force enable >/dev/null
-
 log "health check"
 # This machine's server, under the realm's name: the realm's address may be another
 # machine's.
@@ -1047,5 +1133,227 @@ done
 grep -q "$IP:34781" <<<"$LISTEN" || { log "voice relay is not listening on $IP:34781"; exit 1; }
 DEFAULTS=$(ss -tlnH "sport = :3478")
 [ -z "$DEFAULTS" ] || { log "voice relay is using default settings; refusing"; systemctl stop paranoid-turn.service; exit 1; }
+JAILS=/etc/fail2ban/jail.d
+# Whether an OpenSSH server is here at all: without its program there is none, and one
+# that does not print its configuration (`sshd -T` fails on a broken file) may still run.
+if ! command -v sshd >/dev/null 2>&1; then OPENSSH=none; elif [ -n "$SSHD" ]; then OPENSSH=answers; else OPENSSH=silent; fi
+# >>> guessing limit (crates/engine/tests/install.rs runs this block with stand-in tools)
+# A host on the internet has its SSH passwords guessed all day, and the password is often
+# the one its hoster sent. fail2ban closes the SSH ports to new connections from an address
+# that failed to log in five times in ten minutes, for ten minutes. Only the SSH ports:
+# whoever shares that address still reaches the server. Only new connections: a jail that
+# starts reads the last ten minutes of the journal, and whoever runs this may have
+# mistyped the password before getting in, so a ban must not cut the session that waits
+# for this run's result (`ct state new`; ufw, which this run turns on, needs the same
+# connection tracking). A ban ends by itself, so an owner who mistyped the
+# password waits and is not locked out, and a ban does not make the next one come sooner
+# or last longer. The file is read after the distribution's own (by its name) and before
+# a jail.local and jail.d/*.local, which override it: where such a file of the owner's
+# makes the sshd jail another one than this file's, nothing is written or started.
+#
+# The server does not depend on any of this. So the step is one function, called where a
+# failed command ends nothing, and it changes one file in one move or nothing at all: what
+# it cannot read for certain, cannot write, or fail2ban would not take leaves the file as
+# it was. It sets $JAIL to what the file holds in the end: `on`; `off` where no OpenSSH is
+# (Dropbear, say) or every port of it is the server's, which also turns off the jail the
+# distribution turns on, as its filter reads OpenSSH's journal only; `kept`, the file as
+# it was, for the reason in $WHY. $SHARED are the SSH ports left out of the jail. It is
+# called while fail2ban does not run. With $LIMIT_LOOK it writes nothing and asks fail2ban
+# nothing: $JAIL is then `differs` where an earlier run's file is not the one this run
+# would write (SSH has moved to other ports since, or the owner changed the file).
+guessing_limit() {
+  local unit state listen sockets="" pid daemons="" listeners environment own ports port want trial new dump plain first actions start chain rule
+  JAIL=kept SHARED="" WHY="the host could not be read"
+  # The server's own ports: its realm's, the relay's, and a second entrance as the server
+  # that has just answered runs with it, whatever unit, drop-in or file named it
+  # (docs/api/server.md). A ban closes a port on every address of the host, so a port the
+  # server listens on too (SSH on one address, the server on another) is left out.
+  WHY="the running server does not show which ports are its own"
+  [[ "$SERVER_PID" =~ ^[1-9][0-9]*$ ]] || return 0
+  environment=$({ tr '\0' '\n' < "$PROC/$SERVER_PID/environ"; } 2>/dev/null) && [ -n "$environment" ] || return 0
+  # The number as the server reads it: a sign and leading zeros are not part of it.
+  own=" $PORT 34781 $(sed -n 's/^PARANOID_STANDARD_PORT=+\{0,1\}0*\([0-9]\{1,5\}\)$/\1/p' <<<"$environment" | tail -n 1) " || return 0
+  # Every port OpenSSH listens on or may: the `listenaddress` lines of its configuration
+  # as `sshd -T` prints it (an address there carries its port; `port` counts only without
+  # them, as OpenSSH itself uses it), the ports its running
+  # daemon holds now (a changed configuration is not in force before a restart) and the
+  # sockets systemd holds for it now. A socket unit that is not active names no listener;
+  # one whose state cannot be told decides nothing. The daemon is the main process of its
+  # unit: the process of a session is `sshd` too on some hosts, and the ports it holds are
+  # ones it forwards, not ones anybody logs in on.
+  WHY="systemd does not show its sockets for the SSH server"
+  for unit in ssh.socket sshd.socket; do
+    state=$(systemctl show -p ActiveState --value "$unit" 2>/dev/null) || return 0
+    case $state in
+      inactive|failed) ;;
+      active)
+        listen=$(systemctl show -p Listen --value "$unit" 2>/dev/null) && [ -n "$listen" ] || return 0
+        sockets+="$listen"$'\n' ;;
+      *) return 0 ;;
+    esac
+  done
+  WHY="systemd does not show the SSH server's process"
+  for unit in ssh.service sshd.service; do
+    pid=$(systemctl show -p MainPID --value "$unit" 2>/dev/null) && [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+    [ "$pid" = 0 ] || daemons+=" $pid"
+  done
+  WHY="the host does not show what listens on it (ss)"
+  listeners=$(ss -H -ltnp 2>/dev/null) || return 0
+  listeners=$(for pid in $daemons; do grep -F "users:((\"sshd\",pid=$pid," <<<"$listeners" || true; done)
+  WHY="the host could not be read"
+  ports=$({ awk '$1 == "port" {p = p $2 "\n"} $1 == "listenaddress" {sub(/.*:/, "", $2); l = l $2 "\n"}
+      END {printf "%s", l == "" ? p : l}' <<<"$SSHD" \
+    && awk 'NF {sub(/.*:/, "", $4); print $4}' <<<"$listeners" \
+    && awk '$2 == "(Stream)" {sub(/.*:/, "", $1); print $1}' <<<"$sockets"; } \
+    | awk '/^[0-9]+$/ && $1 >= 1 && $1 <= 65535' | sort -un) || return 0
+  SHARED=$(for port in $ports; do case $own in *" $port "*) echo "$port" ;; esac; done | paste -sd, -) || return 0
+  ports=$(for port in $ports; do case $own in *" $port "*) ;; *) echo "$port" ;; esac; done | paste -sd, -) || return 0
+  # Without OpenSSH nothing writes the journal the jail reads, whatever holds its ports.
+  [ "$OPENSSH" != none ] || ports=""
+  if [ -n "$ports" ]; then
+    # The jail counts failures, and its bans go through nftables: where that does not
+    # work, a limit that works some other way is not replaced by one that closes nothing.
+    WHY="nftables does not work on this host (nft list tables), so a ban would close nothing"
+    timeout 10 nft list tables >/dev/null 2>&1 || return 0
+    WHY="the host could not be read"
+    want=$(printf '%s\n' '# ParanoID: an address that keeps failing to log in over SSH waits.' '[sshd]' \
+      'enabled = true' 'backend = systemd' 'banaction = nftables[blocktype="ct state new reject"]' "port = $ports" \
+      'maxretry = 5' 'findtime = 10m' 'bantime = 10m' 'bantime.increment = false') || return 0
+  elif [ "$OPENSSH" = none ] || [ -n "$SHARED" ]; then
+    want=$(printf '%s\n' '# ParanoID: no OpenSSH port here to keep password guessing from.' '[sshd]' 'enabled = false') || return 0
+  else
+    WHY="the OpenSSH server here does not name its ports (sshd -T)"
+    return 0
+  fi
+  if [ -n "${LIMIT_LOOK:-}" ]; then
+    WHY=""
+    [ -f "$JAILS/paranoid.conf" ] && [ ! -L "$JAILS/paranoid.conf" ] || return 0
+    IFS= read -r first < "$JAILS/paranoid.conf" 2>/dev/null || first=""
+    case "$first" in '# ParanoID: '*) ;; *) return 0 ;; esac
+    [ "$(cat "$JAILS/paranoid.conf" 2>/dev/null)" = "$want" ] || JAIL=differs
+    return 0
+  fi
+  # A file that is a link is somebody's arrangement: it is not written through or replaced.
+  WHY="its file is a link ($JAILS/paranoid.conf)"
+  [ ! -L "$JAILS/paranoid.conf" ] || return 0
+  # Nor is a file by this name that an earlier run did not write: it is the owner's.
+  if [ -e "$JAILS/paranoid.conf" ]; then
+    WHY="its file is not this installer's ($JAILS/paranoid.conf)"
+    IFS= read -r first < "$JAILS/paranoid.conf" 2>/dev/null || first=""
+    case "$first" in '# ParanoID: '*) ;; *) return 0 ;; esac
+  fi
+  # fail2ban is asked about the new file in a copy of its configuration, so the file on
+  # the disk is only ever one it takes. The copy holds what links point at, not the
+  # links: nothing written into it lands outside it.
+  WHY="fail2ban's configuration could not be copied for a trial (${JAILS%/*})"
+  trial=$(mktemp -d 2>/dev/null) || return 0
+  if ! { cp -rL "${JAILS%/*}" "$trial/fail2ban" && install -d -m 0755 "$trial/fail2ban/jail.d" \
+      && printf '%s\n' "$want" > "$trial/fail2ban/jail.d/paranoid.conf"; } 2>/dev/null; then
+    rm -rf "$trial"; return 0
+  fi
+  if ! timeout 30 fail2ban-client -c "$trial/fail2ban" -t >/dev/null 2>&1; then
+    WHY="fail2ban does not take its configuration with the new file (fail2ban-client -t)"
+    rm -rf "$trial"; return 0
+  fi
+  # What fail2ban would run the jail with: a file of the owner's is read after this one.
+  # On: the nftables rule for exactly these ports. Off: no sshd jail at all.
+  # The jail's actions are all looked at: one more that bans on every port is another ban.
+  # So are the numbers: a ban of the owner's that does not end is not this limit.
+  if ! dump=$(timeout 30 fail2ban-client -c "$trial/fail2ban" -d 2>/dev/null) || [ -z "$dump" ]; then
+    WHY="fail2ban does not show what it would run with the new file (fail2ban-client -d)"
+    rm -rf "$trial"; return 0
+  fi
+  WHY="a file of the owner's in ${JAILS%/*} sets the sshd jail up otherwise than this run would (its journal, ports, ban, numbers, or on where there is nothing to limit)"
+  # Whatever of the jail a `.local` file of the owner's changes (what it reads and from
+  # where included), the jail is theirs: without those files fail2ban would run the same.
+  if ! { find "$trial/fail2ban" -name '*.local' -exec rm -f {} + && plain=$(timeout 30 fail2ban-client -c "$trial/fail2ban" -d); } 2>/dev/null \
+      || [ "$(grep -E "^\['[^']*', 'sshd'[],]" <<<"$dump" || true)" != "$(grep -E "^\['[^']*', 'sshd'[],]" <<<"$plain" || true)" ]; then
+    rm -rf "$trial"; return 0
+  fi
+  rm -rf "$trial"
+  if [ -n "$ports" ]; then
+    # The rule is the one the action starts with: the same words elsewhere in the action
+    # (it also knows how to make its set anew) do not make it this file's.
+    actions=$(grep -F "['multi-set', 'sshd', 'action'," <<<"$dump" || true)
+    start=$(sed -e "s/^.*\[\['actionstart', //" -e "s/\], \['action.*$//" <<<"$actions") || return 0
+    # The chain is on what comes in to the host, and the rule refuses new connections to
+    # exactly these ports, as fail2ban 1.0 and 1.1 write them.
+    chain='add chain inet f2b-table f2b-chain \\{ type filter hook input priority -1 \\; \\}'
+    rule='add rule inet f2b-table f2b-chain $proto dport \\{ $(echo '"'$ports'"' | sed s/:/-/g) \\} <addr_family> saddr @<addr_set> ct state new reject'
+    grep -qxF "['add', 'sshd', 'systemd']" <<<"$dump" && [ "$(grep -c . <<<"$actions")" = 1 ] && [ "$(grep -cF "['set', 'sshd', 'addaction'," <<<"$dump")" = 1 ] && grep -qF "'sshd', 'action', 'nftables'," <<<"$actions" \
+      && grep -qF -- "$chain" <<<"$start" && grep -qF -- "$rule" <<<"$start" && grep -qF "['protocol', 'tcp']" <<<"$actions" \
+      && grep -qxF "['set', 'sshd', 'maxretry', 5]" <<<"$dump" && grep -qxF "['set', 'sshd', 'findtime', '10m']" <<<"$dump" \
+      && grep -qxF "['set', 'sshd', 'bantime', '10m']" <<<"$dump" && grep -qxF "['set', 'sshd', 'bantime.increment', False]" <<<"$dump" || return 0
+  elif grep -qF "['add', 'sshd'," <<<"$dump"; then
+    return 0
+  fi
+  # The file that is there already stays.
+  if [ -f "$JAILS/paranoid.conf" ] && [ "$(cat "$JAILS/paranoid.conf" 2>/dev/null)" = "$want" ]; then
+    WHY=""
+    if [ -n "$ports" ]; then JAIL=on; else JAIL=off; fi
+    return 0
+  fi
+  # One move puts it in place; a name of its own beside it until then, which fail2ban
+  # does not read (it reads `.conf` and `.local`).
+  WHY="its file cannot be written ($JAILS/paranoid.conf)"
+  [ -d "$JAILS" ] || install -d -m 0755 "$JAILS" 2>/dev/null || return 0
+  new=$(mktemp "$JAILS/.paranoid.conf.XXXXXX" 2>/dev/null) || return 0
+  if ! { printf '%s\n' "$want" > "$new" && chmod 0644 "$new" && mv -f "$new" "$JAILS/paranoid.conf"; } 2>/dev/null; then
+    rm -f "$new"; return 0
+  fi
+  WHY=""
+  if [ -n "$ports" ]; then JAIL=on; else JAIL=off; fi
+}
+# <<< guessing limit
+PROC=/proc
+# The server as it runs now.
+SERVER_PID=$(systemctl show paranoid-server.service -p MainPID --value 2>/dev/null || true)
+# What the run says goes by what fail2ban runs with, not by what the file says. No step
+# waits on fail2ban longer than its timeout. The run stops, restarts, reloads or disables
+# no fail2ban: it starts one that does not run, with its file, and when that one answers
+# the mark says `done`. One that runs already before that (its owner started it) is left as it is,
+# and is its owner's from then on. A state of the service that systemd does not tell
+# decides nothing: the next run looks again.
+NOT_ON="the limit on SSH password guessing is not on"
+if [ -z "$LIMIT" ]; then
+  log "the limit on SSH password guessing is left to the fail2ban that was on this host before ParanoID"
+elif [ "$LIMIT" = done ]; then
+  LIMIT_LOOK=yes
+  guessing_limit || true
+  [ "$JAIL" != differs ] || log "the limit on SSH password guessing is left as it is: its file is not the one this run would write (SSH on other ports since, or a change of the owner's; $JAILS/paranoid.conf)"
+elif [ -z "$LIMIT_TOOLS" ]; then
+  log "$NOT_ON: $LIMIT_WHY"
+else
+  case $(timeout 10 systemctl show -p ActiveState --value fail2ban.service 2>/dev/null || true) in
+    active)
+      echo done 2>/dev/null > "$LIMIT_MARK" || true
+      log "the limit on SSH password guessing is left to the fail2ban that runs here already: a running one is told nothing" ;;
+    inactive|failed)
+      if ! guessing_limit || [ "$JAIL" = kept ]; then
+        log "the limit on SSH password guessing was not set up, and fail2ban is left as it is: ${WHY:-the host could not be read}"
+      elif ! { timeout 30 systemctl enable fail2ban.service && timeout 60 systemctl start fail2ban.service; } >/dev/null 2>&1; then
+        log "$NOT_ON: fail2ban does not start (journalctl -u fail2ban)"
+      else
+        # A start that systemd reports is not yet a fail2ban that took its configuration:
+        # it is asked itself, and only its answer makes the mark say `done`.
+        RUNS=""
+        for _ in $(seq 1 20); do
+          if [ "$JAIL" = on ]; then timeout 5 fail2ban-client status sshd >/dev/null 2>&1 && RUNS=yes
+          else timeout 5 fail2ban-client ping >/dev/null 2>&1 && RUNS=yes; fi
+          [ -z "$RUNS" ] || break
+          sleep 1
+        done
+        if [ -z "$RUNS" ] || ! echo done 2>/dev/null > "$LIMIT_MARK"; then
+          log "$NOT_ON: fail2ban does not answer with this run's file (journalctl -u fail2ban)"
+        elif [ "$JAIL" = off ]; then
+          if [ -n "$SHARED" ]; then log "$NOT_ON: SSH listens on port $SHARED only, where the server listens too"
+          else log "$NOT_ON: there is no OpenSSH server here"; fi
+        elif [ -n "$SHARED" ]; then
+          log "$NOT_ON for SSH on port $SHARED: the server listens on that port too"
+        fi
+      fi ;;
+    *) log "$NOT_ON: systemd does not tell whether fail2ban runs (systemctl show fail2ban.service)" ;;
+  esac
+fi
 log "installed"
 printf '{"server_url":"%s","tls_spki_sha256":"%s"}\n' "$REALM" "$PIN"

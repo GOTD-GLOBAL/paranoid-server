@@ -564,7 +564,7 @@ for typing and online, [signals](signals.md#the-engine)):
   back for the next round instead of sending it without its wake. An APNs token
   that is not hexadecimal is refused before it can replace a registration.
 - The receive lane first fetches `GET /v2/messages` without waiting, then
-  waits in `GET /v2/events`. On `429 waiter_busy` it fetches without
+  waits in `GET /v2/events`; after a whole page (20) it asks without waiting again, until a page comes short. On `429 waiter_busy` it fetches without
   waiting and pauses 3 seconds. Each message of a page is applied and
   stored before the next and reported as a change as soon as it is
   stored; a page is applied only if the stored cursor has not moved since
@@ -579,8 +579,8 @@ for typing and online, [signals](signals.md#the-engine)):
   while the phone's storage takes no writes), plus up to 255 ms; the request after the pause does not wait, so its answer
   shows at once that the server is back. A failed wait doubles its own
   pause until a wait is answered, even when the short request after each
-  failure succeeds. A network change abandons every request in flight, drops
-  pooled connections and reconnects at once; a push wake ends a pause.
+  failure succeeds. A network change abandons every request in flight, drops pooled connections and reconnects at once.
+  A push wake drops the connections the engine kept (they may be as dead as the one the server did not reach the phone over) and ends a pause, and also a wait in `GET /v2/events` that is out: the lane gives that request up and asks `GET /v2/messages` at once, so what the wake announced does not wait for the end of a wait, nor for a connection that died unnoticed to be found.
 - The engine's connections carry no TCP keepalive probes: on a mobile network a probe wakes the radio, also under a waiting read and on a connection kept for the next request. Every request has its own deadline for the answer (15 seconds, 30 for `GET /v2/events`, longer for a chunk), and a kept connection that died is found by the next request. The same holds for the requests to the registry's endpoint and the project's website.
 - The engine counts the requests of its pinned clients (chat servers, the registrar, the registry's service), the connections it opens for them, its signings on the stored state with their processor time, and the looks of the signals lane, for all servers together (`paranoid_engine::tally`). The numbers hold nothing of an account. What a stay on the screen added to them is written to the diagnostic journal as the fields of its `background` entry, if the journal was on for the whole stay (ADR-0064).
 - A `401` is followed by a login `status` round; a retired binding stops
