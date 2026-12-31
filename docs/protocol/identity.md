@@ -309,6 +309,15 @@ membership's generation grows by one, the earlier binding is retired, and
 the membership is bound to the new device key. An equal or lower one is a
 device the words have already replaced: `409 record_superseded`.
 
+A phone that comes back to a server of its restored list
+([copy of the servers](address-book.md)) is to become no member where the
+nickname was none, so it never sends `enroll`. `inspect` shows it no
+membership that another device key holds; it then commits a `replace` with
+`expected_generation` 1, which the takeover does not compare. Where there is
+no membership the answer is `409 generation_conflict`, after the registry
+proof. `403 not_admitted` of a closed server says only that the registry did
+not show the server this record: the phone tries again later.
+
 A renewal is a `replace` by the membership's present device, with the device
 key the membership is bound to, its present `expected_generation` and a
 `record_generation` above the stored one: new recovery words took effect.

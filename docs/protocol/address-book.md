@@ -6,7 +6,8 @@ survive a reinstallation, and how it is sealed
 Code: the engine, `crates/engine/src/address_book.rs` (the format) and
 `src/own_book.rs` (the copy of a phone). Test vectors:
 `address-book-v1-vectors.json`. The engine makes the copy of a phone's own
-lists; it restores none yet, and no app keeps a copy or offers either. No
+lists and opens one to show what it says; it restores none yet, and no app
+keeps a copy or offers either. No
 server ever gets a copy.
 
 `LP(...)` is the length-prefixed transcript of
@@ -172,3 +173,28 @@ words withdrawn since may open, never lands over a newer one.
   written the older one over it.
 - A copy is not made while the state of a server cannot be read: it never
   leaves out what the phone only could not read.
+
+## A phone that opens a copy
+
+`book_open` opens a copy on a phone that holds the nickname, with every
+wrapping key the phone keeps, or with recovery words the person types: those
+of a copy from before new words are not the nickname's any more, and are not
+kept. Each outcome of "Opening" is a failure of its own. While the state of a
+server of the list cannot be read it opens nothing: that state may hold the
+only word that the nickname is another phone's. It asks no server and
+changes nothing, and gives what the person is shown first: when the copy was
+made, its servers with the ones already in the phone's list, how many contacts
+it has and how many servers more the list takes.
+
+The engine has what a restore needs of a server and of a block, which no app
+calls yet:
+
+- **Coming back to a server.** A login that only takes over the membership
+  the nickname has there and never begins one
+  ([identity](identity.md#commit)). The nickname may be no member (any more):
+  the login then says so and leaves no entry in the list; nor does a ban.
+- **A block before the conversation.** An account of a blocked contact is
+  known before the contact's card is. The core keeps such accounts, at most
+  4096, apart from the conversations (`block_contact_v2` with `ahead`): what
+  one of them sends is refused as a blocked contact's, and a conversation that
+  begins with it, whoever begins it, begins blocked.
