@@ -629,5 +629,26 @@
         "Дошедшее поздно сообщение показывает время получения, а не время отправки."
       ]
     }
+  },
+  {
+    "release": 62,
+    "new": {
+      "en": [
+        "A notification is not lost when the server restarts or cannot send it for a while: it is sent later.",
+        "The server can tell a phone that was out of reach of a missed call. The apps do not use it yet."
+      ],
+      "ru": [
+        "Уведомление не теряется, если сервер перезапустился или какое-то время не мог его отправить: оно придёт позже.",
+        "Сервер может сообщить телефону, который был без связи, о пропущенном звонке. Приложения этим пока не пользуются."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "A restart of the server loses notifications that were not sent yet."
+      ],
+      "ru": [
+        "Перезапуск сервера теряет ещё не отправленные уведомления."
+      ]
+    }
   }
 ]

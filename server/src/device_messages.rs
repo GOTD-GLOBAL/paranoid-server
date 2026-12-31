@@ -212,7 +212,13 @@ pub(crate) async fn send(
                 )
                 .await?;
             }
-            crate::self_service_http::commit_then(tx, move || {
+            let service = s.clone();
+            let recipients: Vec<String> = copies
+                .iter()
+                .filter(|_| new)
+                .map(|copy| copy.account.clone())
+                .collect();
+            crate::self_service_http::commit_then(&service, &recipients, tx, move || {
                 for copy in copies.into_iter().filter(|_| new) {
                     crate::self_service_http::wake_copy(
                         &s,
@@ -287,14 +293,14 @@ async fn accept(
         }
         return Ok(Outcome::Outdated(answer));
     }
-    let mut upload: Vec<(&str, &[u8])> = copies
+    let mut upload: Vec<(&str, &[u8], WakeKind)> = copies
         .iter()
-        .map(|copy| (copy.account.as_str(), copy.bytes.as_slice()))
+        .map(|copy| (copy.account.as_str(), copy.bytes.as_slice(), copy.wake))
         .collect();
     // The record of the message is a copy of the sender's own, which goes only
     // with the sender's account. Without one it goes with the account written
     // to, and a retry is then refused.
-    upload.sort_by_key(|(account, _)| !mine.iter().any(|own| own == account));
+    upload.sort_by_key(|(account, ..)| !mine.iter().any(|own| own == account));
     let upload = Upload {
         sender,
         id: &request.id,

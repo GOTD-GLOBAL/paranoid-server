@@ -164,7 +164,7 @@ async fn accept(
     let upload = crate::message_store::Upload {
         sender,
         id: &i.id,
-        copies: vec![(&i.recipient, bytes)],
+        copies: vec![(&i.recipient, bytes, i.wake)],
         request: None,
     };
     let sequence = crate::message_store::store(tx, upload).await?;

@@ -37,8 +37,12 @@ pub struct Timing {
     /// like a phone that is not connected (`wake_stored`).
     pub heard: Duration,
     /// How long after the last message a phone was woken for the server looks
-    /// whether it has been fetched, and if not wakes the phone once more.
+    /// whether it has been fetched, and if not wakes the phone once more; and
+    /// how often a wake is tried that has failed for an hour or was refused.
     pub remind: Duration,
+    /// How long after a call was stored its ring is over, and its phone is
+    /// owed a message wake for it (ADR-0102 point 6).
+    pub ring: Duration,
     /// For tests: what the long polls do is noted here, `wait <account>`
     /// each time one has read its inbox, found nothing and starts to wait,
     /// `wake <account>` the moment one is woken, and `look <account>` each
@@ -127,6 +131,7 @@ impl Default for Timing {
             tick: Duration::from_secs(1),
             heard: Duration::from_secs(3),
             remind: Duration::from_secs(15 * 60),
+            ring: Duration::from_secs(60),
             looks: None,
             requests_per_session: 2048,
             registry_period: crate::registry_feed::PERIOD,
@@ -545,6 +550,13 @@ pub(crate) async fn service(
         sqlx::raw_sql("ALTER TABLE ss_push_handles ADD COLUMN IF NOT EXISTS wake_key BYTEA CHECK(wake_key IS NULL OR (octet_length(wake_key)=64 AND kind='call'))")
             .execute(&pool)
             .await?;
+        // ADR-0102 point 7: the app that registered tells of missed calls.
+        // As with the wake key, this is the SHA-256 of the handle it was said
+        // with, which an earlier binary leaves behind when it replaces the
+        // handle.
+        sqlx::raw_sql("ALTER TABLE ss_push_handles ADD COLUMN IF NOT EXISTS missed_calls BYTEA")
+            .execute(&pool)
+            .await?;
     }
     let (realm, pin): (String, String) =
         sqlx::query_as("SELECT realm,pin FROM ss_meta WHERE id=1 AND version=2")
@@ -601,6 +613,7 @@ pub(crate) async fn service(
         archives: Arc::default(),
     });
     alert_administrator(&s);
+    take_up_wakes(&s);
     if s.v3.is_some() {
         // ADR-0099: archives past their time and the records of archives
         // that are gone are deleted at start, every hour, and at once when
@@ -1201,8 +1214,8 @@ async fn operation(
         .await?;
         with_signals(&s, &mut tx, &ch.account, &method, &uri, &mut result).await?;
         if method == Method::POST {
-            let (s, sequence) = (s.clone(), result["sequence"].as_i64());
-            commit_then(tx, move || wake_for(&s, &bytes, stored, sequence)).await?;
+            let sequence = result["sequence"].as_i64();
+            commit_submission(&s, tx, &bytes, stored, sequence).await?;
         } else {
             tx.commit().await?;
         }
@@ -1676,6 +1689,8 @@ async fn session_query(
         let kind = done.wake_kind;
         let sequence = done.answer["sequence"].as_i64().map(Stored::Group);
         let service = s.clone();
+        // As in `commit_then`: nobody else wakes them before this has.
+        let storing = s.push.as_ref().map(|gateway| gateway.hear(&woken));
         // The members the change took out are out of the group's call before
         // the answer: the forwarder alone is asked, with the connections
         // named while the change was made. The commit, the wakes and the
@@ -1692,6 +1707,7 @@ async fn session_query(
                 })
                 .collect();
             wake_stored(&service, woken, kind, None, sequence);
+            drop(storing);
             if let Some(calls) = service.calls.clone().filter(|_| !held.is_empty()) {
                 calls.close_held(held).await;
             }
@@ -1956,9 +1972,8 @@ async fn session_query(
     .await?;
     with_signals(s, &mut tx, &credential.account, method, uri, &mut result).await?;
     if method == Method::POST {
-        let (s, body) = (s.clone(), body.to_vec());
         let sequence = result["sequence"].as_i64();
-        commit_then(tx, move || wake_for(&s, &body, stored, sequence)).await?;
+        commit_submission(s, tx, body, stored, sequence).await?;
     } else {
         tx.commit().await?;
     }
@@ -2015,6 +2030,11 @@ async fn register_push(
         /// The phone's wake key for call hints (ADR-0056 point 3), with a
         /// `call` handle only.
         wake_key: Option<String>,
+        /// The app tells of a missed call that it reads late (ADR-0102
+        /// point 7). Said with every registration: one without it is of an
+        /// app that does not.
+        #[serde(default)]
+        missed_calls: bool,
     }
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -2129,6 +2149,14 @@ async fn register_push(
             if registers || opt_out {
                 drop_rows(&mut tx, "ss_push_tokens", &credential.account).await?;
             }
+            if registers {
+                // It is about the app, so it holds for a kind that was left too.
+                sqlx::query("UPDATE ss_push_handles SET missed_calls=CASE WHEN $2 THEN sha256(convert_to(handle,'UTF8')) END WHERE account=$1")
+                    .bind(&credential.account)
+                    .bind(h.missed_calls)
+                    .execute(&mut *tx)
+                    .await?;
+            }
             // A kind that was left may still wake the phone.
             let registered: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ss_push_handles WHERE account=$1)")
@@ -2136,6 +2164,9 @@ async fn register_push(
                     .fetch_one(&mut *tx)
                     .await?;
             tx.commit().await?;
+            if let Some(gateway) = &s.push {
+                gateway.registered(&credential.account);
+            }
             // A relay that refuses this server's address is not named: the
             // phone then keeps the delivery it has without push.
             let mut answer = serde_json::json!({ "registered": registered });
@@ -2173,13 +2204,20 @@ async fn drop_rows(
 /// Commits `tx` and then runs `then`, in one task that the caller waits for
 /// and that goes on when the caller's request is given up. A sender whose
 /// connection breaks while its message is being stored leaves it stored: its
-/// exact retry stores nothing and wakes nobody, so the wake is sent here or
-/// never.
+/// exact retry stores nothing and wakes nobody, so the wake is sent here, or
+/// late, when the mark on the message is found (`take_up_wakes`).
+///
+/// The marks are seen by others from the commit on, so from before it until
+/// `then` has seen to the `recipients` nobody else wakes them.
 pub(crate) async fn commit_then(
+    s: &Service,
+    recipients: &[String],
     tx: sqlx::Transaction<'static, sqlx::Postgres>,
     then: impl FnOnce() + Send + 'static,
 ) -> Result<(), sqlx::Error> {
+    let storing = s.push.as_ref().map(|gateway| gateway.hear(recipients));
     let stored = tokio::spawn(async move {
+        let _storing = storing;
         tx.commit().await?;
         then();
         Ok(())
@@ -2187,22 +2225,33 @@ pub(crate) async fn commit_then(
     stored.await.unwrap_or(Err(sqlx::Error::WorkerCrashed))
 }
 
-/// After a newly stored submission (session or one-request proof alike):
-/// wake its recipient with the kind the sender chose. An exact retry of a
+/// Commits a submission (session or one-request proof alike) and, when it was
+/// newly `stored`, wakes its recipient with the kind the sender chose. An exact retry of a
 /// stored message wakes nobody again.
 ///
 /// The recipient's long poll is woken by the same newly stored message, and
 /// only the recipient's: what was stored waits for nobody else, and a retry
 /// stored nothing to look for.
-fn wake_for(s: &Arc<Service>, body: &[u8], stored: bool, sequence: Option<i64>) {
-    if !stored {
-        return;
-    }
-    if let Ok(i) = serde_json::from_slice::<crate::Submission>(body) {
-        // The hint was checked when the submission was stored.
-        let hint = i.hint().ok().flatten();
-        wake_copy(s, i.recipient, i.wake, hint, sequence);
-    }
+async fn commit_submission(
+    s: &Arc<Service>,
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    body: &[u8],
+    stored: bool,
+    sequence: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    let new = stored
+        .then(|| serde_json::from_slice::<crate::Submission>(body).ok())
+        .flatten();
+    let recipients: Vec<String> = new.iter().map(|i| i.recipient.clone()).collect();
+    let service = s.clone();
+    commit_then(s, &recipients, tx, move || {
+        if let Some(i) = new {
+            // The hint was checked when the submission was stored.
+            let hint = i.hint().ok().flatten();
+            wake_copy(&service, i.recipient, i.wake, hint, sequence);
+        }
+    })
+    .await
 }
 
 /// Wakes the one account a stored 1:1 message, or one copy of it, is for.
@@ -2234,8 +2283,7 @@ enum Stored {
 impl Stored {
     fn cause(self) -> Cause {
         match self {
-            Stored::Direct(sequence) => Cause::Direct(sequence),
-            Stored::Group(sequence) => Cause::Group(sequence),
+            Stored::Direct(sequence) | Stored::Group(sequence) => Cause::Message(sequence),
         }
     }
 }
@@ -2283,8 +2331,10 @@ fn wake_stored(
     if waiting.is_empty() {
         return;
     }
+    let hearing = s.push.as_ref().map(|gateway| gateway.hear(&waiting));
     let s = s.clone();
     tokio::spawn(async move {
+        let _hearing = hearing;
         tokio::time::sleep(s.timing.heard).await;
         // Unknown counts as unfetched: a wake too many is a look at the
         // inbox, a wake too few is a missed call.
@@ -2307,6 +2357,82 @@ fn wake_stored(
             }
         }
     });
+}
+
+/// At start and every minute: starts a task for every phone that is still to
+/// be woken for something and that no task sees to (ADR-0102 point 3), after a
+/// restart, when there was no room, or when the last try was long ago.
+fn take_up_wakes(s: &Arc<Service>) {
+    if s.push
+        .as_ref()
+        .is_none_or(|gateway| gateway.relay.is_none())
+    {
+        return;
+    }
+    let service = Arc::downgrade(s);
+    tokio::spawn(async move {
+        let mut minute = tokio::time::interval(Duration::from_secs(60));
+        minute.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut cursor = String::new();
+        loop {
+            minute.tick().await;
+            // No phone can sign in and fetch until the registry is followed.
+            let s = loop {
+                let Some(s) = service.upgrade() else {
+                    return;
+                };
+                if registry_followed(&s).is_ok() {
+                    break s;
+                }
+                drop(s);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            };
+            let Some(gateway) = &s.push else { return };
+            if let Err(error) = take_up_pass(&s, gateway, &mut cursor).await {
+                eprintln!(
+                    "phones still to be woken are not looked for, next try in a minute: {}",
+                    crate::groups::failure(&error)
+                );
+            }
+            gateway.drop_expired(s.timing.remind);
+        }
+    });
+}
+
+/// Once around the accounts with marks, in portions, from where the room of
+/// the last pass ran out (`cursor`), so that each has its turn.
+async fn take_up_pass(
+    s: &Arc<Service>,
+    gateway: &crate::push_fcm::Gateway,
+    cursor: &mut String,
+) -> Result<(), sqlx::Error> {
+    let start = cursor.clone();
+    // From there to the end, then from the beginning to there.
+    for (mut after, upto) in [(start.clone(), ""), (String::new(), start.as_str())] {
+        loop {
+            let grouped = s.v3.is_some();
+            let accounts = crate::wake_marks::accounts(&s.pool, grouped, &after, upto).await?;
+            let (due, looked) = gateway.take_up(&accounts);
+            for account in due {
+                tokio::spawn(keep_waking(s.clone(), account));
+            }
+            if let Some(last) = accounts[..looked].last() {
+                after.clone_from(last);
+            }
+            if looked < accounts.len() {
+                *cursor = after;
+                return Ok(());
+            }
+            if accounts.len() < crate::wake_marks::PORTION {
+                break;
+            }
+        }
+        if start.is_empty() {
+            break;
+        }
+    }
+    cursor.clear();
+    Ok(())
 }
 
 /// Those of `accounts` for whom the stored message still waits: no request
@@ -2333,51 +2459,6 @@ async fn unfetched(
         .await
 }
 
-/// Whether the phone of `account` still needs a wake for what is pending: one
-/// of those messages waits, or the administrator has not read what an alert
-/// is about. Nothing else that waits counts, such as a receipt, and a member
-/// removed or replaced meanwhile needs none. A reminder is for messages only:
-/// alerts have their own (`status::Watch`).
-async fn needed(
-    s: &Service,
-    account: &str,
-    pending: &crate::push_fcm::Pending,
-    remind: bool,
-) -> Result<bool, sqlx::Error> {
-    let unread = !remind
-        && pending.alert.is_some()
-        && s.v3
-            .as_ref()
-            .and_then(|v3| v3.status.as_ref())
-            .is_some_and(|monitor| monitor.unread());
-    let active: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM ss_accounts WHERE account=$1 AND mode='active')",
-    )
-    .bind(account)
-    .fetch_one(&s.pool)
-    .await?;
-    if !active || unread {
-        return Ok(active);
-    }
-    for (named, query) in [
-        (&pending.direct, "SELECT EXISTS(SELECT 1 FROM ss_messages WHERE recipient=$1 AND sequence=ANY($2) AND ciphertext IS NOT NULL)"),
-        (&pending.group, "SELECT EXISTS(SELECT 1 FROM gr_inbox WHERE account=$1 AND sequence=ANY($2) AND NOT held)"),
-    ] {
-        if named.is_empty() {
-            continue;
-        }
-        let waits: bool = sqlx::query_scalar(query)
-            .bind(account)
-            .bind(named.iter().copied().collect::<Vec<i64>>())
-            .fetch_one(&s.pool)
-            .await?;
-        if waits {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Notes what the phone of `account` is to be woken for, and starts the task
 /// that sees to it when none runs.
 fn expect(s: &Arc<Service>, account: &str, cause: Cause, at: std::time::Instant) {
@@ -2388,15 +2469,21 @@ fn expect(s: &Arc<Service>, account: &str, cause: Cause, at: std::time::Instant)
     }
 }
 
-/// Sees to what is pending for one account (ADR-0067). The wake itself is
+/// Sees to the phone of one account (ADR-0067, ADR-0102). The first wake is
 /// sent at once elsewhere (`wake_absent`); a push that was sent is not yet a
 /// message that arrived, and one that failed is not sent at all. So this task
-/// looks again: while the relay has taken no wake for the newest of it, after
-/// about 10, 20, 40 and then every 80 seconds, and when it took one,
-/// `Timing::remind` after the newest message, once. It ends when nothing of
-/// it waits any more, the phone has no registration, or an hour has passed.
-/// Everything is decided from the state of that moment, so no other path has
-/// to tell this task that its work is done.
+/// looks again: while the relay has taken no wake for the newest of what is
+/// owed, after about 10, 20, 40 and then every 80 seconds, and when it took
+/// one, `Timing::remind` after the newest message, once.
+///
+/// What is owed is read from the marks in the database at every look, so no
+/// other path has to tell this task that its work is done. It ends when
+/// nothing is owed or the phone has no registration. After an hour, and when
+/// the relay refuses this server, it ends too and leaves the marks to
+/// `take_up_wakes`, not before `Timing::remind`: the memory holds nobody for
+/// as long as a message may wait. A task taken up from there ends whenever
+/// nothing is due for a minute, also between two failures, which makes room
+/// for the next.
 async fn keep_waking(s: Arc<Service>, account: String) {
     use crate::{push_fcm::Admission, push_fcm::Step, push_relay::Outcome};
     use std::time::Instant;
@@ -2407,121 +2494,236 @@ async fn keep_waking(s: Arc<Service>, account: String) {
     // Later than a trailing wake, which has the first turn.
     let first = crate::push_fcm::MIN_INTERVAL + Duration::from_secs(1);
     let longest = Duration::from_secs(80);
+    let remind = s.timing.remind;
+    // The longest wait of a task, and between two looks.
+    let minute = Duration::from_secs(60);
     // The pause after the next failure, and when the next attempt is due:
     // `None` while there was no failure since the last wake that was taken.
-    let mut pause = first;
+    let mut pause = gateway
+        .pending(&account)
+        .map_or(first, |pending| pending.pause.max(first));
     let mut due: Option<Instant> = None;
-    let mut looked = None;
+    let mut looked = 0;
+    // The turn of this attempt among the retries, held while what is owed is
+    // read again.
+    let mut turn = None;
     while let Some(pending) = gateway.pending(&account) {
-        let newest = pending.newest();
         // Something new does not wait as long as what is old.
-        if looked != newest {
-            looked = newest;
-            pause = first;
-            let soon = newest.map(|at| at + first);
-            due = due.min(soon).or(soon);
+        if looked != pending.noted {
+            looked = pending.noted;
+            // Its first wake was sent elsewhere.
+            let soon = pending.at.map(|at| at + first);
+            if pending.taken {
+                // There is no room for what is new: it must not hold this one.
+                due = due.or(soon);
+            } else {
+                pause = first * 2;
+                due = due.min(soon).or(soon);
+            }
         }
-        let now = Instant::now();
-        let step = pending.step(now, s.timing.remind);
-        let still = match step {
-            Step::End => Ok((false, None)),
-            Step::Rest(rest) => {
-                (pause, due) = (first, None);
-                // Looked at every minute, so that what was fetched makes
-                // room; something new may need a wake sooner.
-                let wait = rest.min(Duration::from_secs(60));
-                if tokio::time::timeout(wait, pending.news.notified())
-                    .await
-                    .is_ok()
-                {
-                    continue;
-                }
-                look(&s, &account, &pending, true).await
+        let left = due.map(|due| due.saturating_duration_since(Instant::now()));
+        if let Some(left) = left.filter(|left| !left.is_zero()) {
+            turn = None;
+            let later = Some((Instant::now() + left, pause));
+            if pending.taken && left > minute && gateway.forget(&account, looked, later) {
+                return;
             }
-            Step::Wake | Step::Remind => {
-                if let Some(left) = due.and_then(|due| due.checked_duration_since(now)) {
-                    if !left.is_zero() {
-                        let _ = tokio::time::timeout(left, pending.news.notified()).await;
-                        continue;
-                    }
-                }
-                look(&s, &account, &pending, step == Step::Remind).await
-            }
-        };
-        let handle = match still {
-            Ok((true, Some(handle))) => handle,
-            // Fetched, over, or no phone to wake.
-            Ok(_) => {
-                if gateway.forget(&account, newest) {
+            let _ = tokio::time::timeout(left, pending.news.notified()).await;
+            continue;
+        }
+        let monitor = s.v3.as_ref().and_then(|v3| v3.status.as_ref());
+        let unread = monitor.is_some_and(|monitor| monitor.unread());
+        // Phones cannot sign in to fetch: only an alert to the administrator
+        // goes.
+        if registry_followed(&s).is_err() && !pending.alerts(unread, Instant::now()) {
+            turn = None;
+            due = Some(Instant::now() + first);
+            continue;
+        }
+        let (phone, owed) = match look(&s, &account).await {
+            Ok(Some(found)) => found,
+            // Removed, replaced, or not registered: its marks stay.
+            Ok(None) => {
+                if gateway.forget(&account, looked, None) {
                     return;
                 }
                 continue;
             }
             // The database did not answer: still pending.
             Err(_) => {
+                turn = None;
                 due = Some(Instant::now() + pause);
                 pause = (pause * 2).min(longest);
                 continue;
             }
         };
-        if matches!(step, Step::Rest(_)) {
+        let now = Instant::now();
+        let step = pending.step(&owed, unread, now, remind);
+        match step {
+            Step::End => {
+                if gateway.forget(&account, looked, None) {
+                    return;
+                }
+                continue;
+            }
+            Step::Rest(rest) => {
+                (pause, due, turn) = (first, None, None);
+                if pending.taken && rest > minute {
+                    if gateway.forget(&account, looked, Some((now + rest, pause))) {
+                        return;
+                    }
+                    continue;
+                }
+                // Looked at every minute, so that what was fetched makes
+                // room; something new may need a wake sooner.
+                let wait = rest.min(minute);
+                let _ = tokio::time::timeout(wait, pending.news.notified()).await;
+                continue;
+            }
+            Step::Wake | Step::Remind => {}
+        }
+        // Another path waits for the phone to fetch by itself what was found
+        // just now.
+        if gateway.hears(&account) {
+            turn = None;
+            due = Some(Instant::now() + Duration::from_secs(1));
             continue;
         }
+        let Some(turn) = turn.take() else {
+            // The turn may be long in coming: what is owed is read again.
+            turn = Some(gateway.turn().await);
+            continue;
+        };
+        // No later than a ring is over, which is owed a wake of its own.
+        let over = owed.next.map(|next| now + Duration::from_secs(next as u64));
+        let ring_over = |wait: Duration| {
+            let at = Instant::now() + wait;
+            over.map_or(at, |over| over.min(at))
+        };
         // Another wake went out a moment ago: how it ended is seen next time.
-        if gateway.admission(&account) != Admission::Admitted {
-            due = Some(Instant::now() + first);
+        if gateway.admission_of_turn(&account) != Admission::Admitted {
+            if pending.taken {
+                due = Some(ring_over(pause));
+                pause = (pause * 2).min(longest);
+            } else {
+                due = Some(ring_over(first));
+            }
             continue;
         }
+        turn.spend();
         if step == Step::Remind {
             gateway.count("message", "reminder");
         }
-        match relay_wake(&s.pool, &gateway, relay, &account, "message", &handle, None).await {
+        let told = owed.with(gateway.newest(&account));
+        let outcome = relay_wake(
+            &s,
+            &gateway,
+            relay,
+            &account,
+            "message",
+            &phone.handle,
+            None,
+            &told,
+        )
+        .await;
+        let late = match outcome {
             Outcome::Limited | Outcome::Failed => {
+                due = Some(ring_over(pause));
                 pause = (pause * 2).min(longest);
-                due = Some(Instant::now() + pause);
+                pending.age(&owed, now) >= crate::push_fcm::PENDING
             }
             // The next look finds the handle registered in its place, if any.
-            Outcome::Gone => (pause, due) = (first, Some(Instant::now() + first)),
-            Outcome::Kept | Outcome::Refused => (pause, due) = (first, None),
+            Outcome::Gone => {
+                (pause, due) = (first, Some(ring_over(first)));
+                false
+            }
+            Outcome::Kept => {
+                (pause, due) = (first, None);
+                false
+            }
+            // The marks stay. Before the reminder is due, the next look rests.
+            Outcome::Brief => {
+                (pause, due) = (first, None);
+                owed.age.is_some_and(|age| age >= remind.as_secs() as i64)
+            }
+            Outcome::Refused => true,
+        };
+        if late {
+            gateway.put_off(&account, now, &told);
+            if gateway.forget(&account, looked, Some((ring_over(remind), pause))) {
+                return;
+            }
         }
     }
 }
 
-/// Whether `account` still needs the wake (`needed`), and the handle to wake.
+/// The phone of `account` and what it is owed; `None` for a phone that is not
+/// woken: a member removed or replaced, or one without a registration.
 async fn look(
     s: &Service,
     account: &str,
-    pending: &crate::push_fcm::Pending,
-    remind: bool,
-) -> Result<(bool, Option<String>), sqlx::Error> {
-    let needed = needed(s, account, pending, remind).await?;
-    let handle = sqlx::query_scalar(
-        "SELECT handle FROM ss_push_handles WHERE account=$1 AND kind='message'",
-    )
-    .bind(account)
-    .fetch_optional(&s.pool)
-    .await?;
-    Ok((needed, handle))
+) -> Result<Option<(crate::wake_marks::Phone, crate::wake_marks::Owed)>, sqlx::Error> {
+    let Some(phone) = crate::wake_marks::phone(&s.pool, account).await? else {
+        return Ok(None);
+    };
+    let ring = s.timing.ring.as_secs() as i64;
+    let grouped = s.v3.is_some();
+    let told = s.push.as_ref().map_or(0, |push| push.ringing(account));
+    let owed = crate::wake_marks::owed(&s.pool, grouped, account, &phone, ring, told).await?;
+    Ok(Some((phone, owed)))
 }
 
 /// One wake through the relay, and what follows from its answer: it is
 /// counted, a message wake the relay took is noted, a dead handle is deleted.
+/// `told` is what the database said before the wake is sent: what was stored by
+/// then and is older by `Timing::remind` is owed no other wake once the relay
+/// keeps this one for long (ADR-0102 point 2).
+#[allow(clippy::too_many_arguments)]
 async fn relay_wake(
-    pool: &PgPool,
+    s: &Service,
     gateway: &crate::push_fcm::Gateway,
     relay: &crate::push_relay::Relay,
     recipient: &str,
     kind: &str,
     handle: &str,
     hint: Option<&str>,
+    told: &crate::wake_marks::Owed,
 ) -> crate::push_relay::Outcome {
     use crate::push_relay::Outcome;
     let sending = std::time::Instant::now();
     let outcome = relay.wake(handle, hint).await;
     gateway.count(kind, outcome.name());
     match outcome {
-        Outcome::Kept | Outcome::Refused if kind == "message" => {
-            gateway.answered(recipient, sending, outcome == Outcome::Kept);
+        Outcome::Kept | Outcome::Brief | Outcome::Refused if kind == "message" => {
+            // Said of a handle that was replaced meanwhile, it tells nothing of
+            // the new one.
+            let current = crate::wake_marks::current(&s.pool, recipient, handle).await;
+            match current {
+                Ok(true) => {}
+                Ok(false) => return Outcome::Gone,
+                // Unknown: it is tried again rather than taken for told.
+                Err(_) => return Outcome::Failed,
+            }
+            if outcome == Outcome::Refused {
+                gateway.put_off(recipient, sending, told);
+            } else {
+                gateway.answered(recipient, sending, told);
+            }
+            if outcome == Outcome::Kept {
+                if registry_followed(s).is_err() {
+                    // The phone may find nothing it can fetch: the marks stand.
+                    return Outcome::Brief;
+                }
+                let cut = told.now - s.timing.remind.as_secs() as i64;
+                let grouped = s.v3.is_some();
+                let cleared =
+                    crate::wake_marks::clear(&s.pool, grouped, recipient, handle, cut, told.last)
+                        .await;
+                if cleared.is_err() {
+                    // The marks stand, as after a brief wake.
+                    return Outcome::Brief;
+                }
+            }
         }
         Outcome::Gone => {
             let _ = sqlx::query(
@@ -2530,7 +2732,7 @@ async fn relay_wake(
             .bind(recipient)
             .bind(kind)
             .bind(handle)
-            .execute(pool)
+            .execute(&s.pool)
             .await;
         }
         _ => {}
@@ -2570,12 +2772,34 @@ fn wake_recipient(s: &Arc<Service>, recipient: String, kind: crate::push_relay::
     wake_absent(s, recipient, kind, None, Some(cause));
 }
 
+/// A registration a wake can go to: its kind, handle and wake key, whether the
+/// account serves, and the database's time when it was read.
+type Registered = (String, String, Option<Vec<u8>>, bool, i64);
+
+/// The registration of `account` for a wake of the kind `column`: a phone
+/// without a `call` handle gets a message wake for a call. Whether its account
+/// is still active: a member removed or replaced while a wake waited
+/// (`Timing::heard`) gets a filler in the place of the hint, never a hint it
+/// could open.
+async fn registered(pool: &PgPool, account: &str, column: &str) -> Option<Registered> {
+    sqlx::query_as(
+        "SELECT h.kind,h.handle,h.wake_key,a.mode='active',floor(extract(epoch FROM now()))::bigint FROM ss_push_handles h JOIN ss_accounts a USING(account) WHERE h.account=$1 AND h.kind IN ($2,'message') ORDER BY h.kind=$2 DESC LIMIT 1",
+    )
+    .bind(account)
+    .bind(column)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+}
+
 /// The wake itself, through the legacy FCM gateway and/or the push relay.
 /// Failures never affect the sender. A call wake to a phone's `call` handle
 /// that has a wake key carries `hint`, or a filler in its place, while the
 /// relay takes hints (ADR-0056 point 3); nothing else carries either.
-/// `cause` is what a message wake tells of and when that came: `keep_waking` sees to it from
-/// here on. A trailing wake has none of its own.
+/// `cause` is what the wake tells of and when that came: `keep_waking` sees to
+/// it from here on, after a call wake to what follows it. A trailing wake has
+/// none of its own.
 fn wake_absent(
     s: &Arc<Service>,
     recipient: String,
@@ -2589,8 +2813,9 @@ fn wake_absent(
     let Some(column) = kind.column() else {
         return;
     };
-    if let Some((cause, at)) = cause.filter(|_| kind != crate::push_relay::WakeKind::Call) {
-        expect(s, &recipient, cause, at);
+    if let Some((cause, at)) = cause {
+        let call = kind == crate::push_relay::WakeKind::Call;
+        expect(s, &recipient, if call { Cause::Call } else { cause }, at);
     }
     // Relay call wakes are limited by the relay (five a minute per token),
     // not here: a missed call wake is a missed call. Legacy FCM has no
@@ -2651,34 +2876,36 @@ fn wake_absent(
     if gateway.relay.is_none() {
         return;
     }
-    let pool = s.pool.clone();
     let service = s.clone();
     tokio::spawn(async move {
         let Some(relay) = &gateway.relay else { return };
-        // A phone without a call handle gets a message wake for a call.
-        // Whether its account is still active: a member removed or replaced
-        // while a wake waited (`Timing::heard`) gets a filler in the place of
-        // the hint, never a hint it could open.
-        let handle: Option<(String, String, Option<Vec<u8>>, bool)> = sqlx::query_as(
-            "SELECT h.kind,h.handle,h.wake_key,a.mode='active' FROM ss_push_handles h JOIN ss_accounts a USING(account) WHERE h.account=$1 AND h.kind IN ($2,'message') ORDER BY h.kind=$2 DESC LIMIT 1",
-        )
-        .bind(&recipient)
-        .bind(column)
-        .fetch_optional(&pool)
-        .await
-        .ok()
-        .flatten();
-        let Some((kind, handle, wake_key, active)) = handle else {
-            return;
+        // The database says what a message wake tells of: also of what is not
+        // noted yet, or was not for want of room. The registration is read
+        // after that, right before the wake, and by one query for every kind.
+        let mut owed = None;
+        let (kind, handle, wake_key, active, at) = loop {
+            let Some(found) = registered(&service.pool, &recipient, column).await else {
+                return;
+            };
+            if found.0 != "message" || owed.is_some() {
+                break found;
+            }
+            let looked = look(&service, &recipient).await.ok().flatten();
+            owed = Some(looked.map(|(_, owed)| owed));
         };
         if kind == "message" {
             // A member removed or replaced has nothing to fetch.
             if !active {
                 return;
             }
-            // A call to a phone without a call handle is told as a message.
-            if let Some((cause, at)) = cause.filter(|_| column == "call") {
-                expect(&service, &recipient, cause, at);
+            // A call to a phone without a call handle is told as a message
+            // while it rings.
+            if let Some((cause, came)) = cause.filter(|_| column == "call") {
+                let cause = match cause {
+                    Cause::Message(sequence) => Cause::Ring(sequence),
+                    other => other,
+                };
+                expect(&service, &recipient, cause, came);
             }
         }
         let hint = hint.filter(|_| active);
@@ -2696,14 +2923,24 @@ fn wake_absent(
                     .flatten()
             })
             .map(|key| crate::push_relay::seal_hint(&key, hint.as_ref()));
+        // Without an answer only what the memory knows of is told.
+        let unknown = crate::wake_marks::Owed {
+            now: at,
+            ..Default::default()
+        };
+        let told = owed
+            .flatten()
+            .unwrap_or(unknown)
+            .with(gateway.newest(&recipient));
         relay_wake(
-            &pool,
+            &service,
             &gateway,
             relay,
             &recipient,
             &kind,
             &handle,
             sealed.as_deref(),
+            &told,
         )
         .await;
     });

@@ -75,6 +75,56 @@ engine's relay is taken from it as for any other request
 environment than those given before since the engine started take the place
 of all of them: a kind they leave is unregistered.
 
+## Until the message is fetched
+
+A server remembers whom it still has to wake
+(ADR-0067,
+ADR-0102;
+`server/src/wake_marks.rs`). A stored 1:1 message or copy, and a member's inbox
+entry of a group message, carries a mark, `message` or `call`: the wake the
+server chose for it. A message with `wake: none` gets none, nor does a group
+message held for a phone that has not acknowledged its welcome. The mark goes
+with the ciphertext when the phone has fetched the message or the message is
+dropped, or when the relay took a message wake at least 15 minutes after the
+message came. One that Google keeps for 60 seconds only (`brief` in
+the relay's answer) takes no mark off.
+
+What the marks of a phone with a `message` handle ask for:
+
+- While the relay has taken no message wake since the newest marked message
+  came (`limited`, `failed`, no answer), one is sent again after about 10, 20,
+  40 and then every 80 seconds. After an hour, and when the relay answered
+  `refused`, or `brief` to a wake that was due after the 15 minutes, one is
+  sent about every 15 minutes, for as long as the message waits, also when the
+  phone registers anew meanwhile.
+- When it took one, and a marked message still waits 15 minutes after the
+  newest came, the phone is woken once more. The next message starts this anew.
+- A call wake is sent once, by the request that stores the call. When the call
+  has not been fetched 60 seconds after the server took it, its ring is over,
+  and the phone is owed a message wake for it, with the retries and the
+  reminder of a message, but only if its app said `missed_calls: true` with
+  its handles: that the app tells of a missed call it reads late. No app says
+  so yet. While the call rings, a phone without a `call` handle is woken for
+  it with a message wake, retried as for a message by the process that stored
+  the call; after a restart only what follows the ring is sent.
+
+At its start and every minute the server looks for marks that no task in its
+memory sees to and takes them up (a phone that was given 3 seconds to fetch
+over its [long poll](transport.md#session-operations) keeps them), so a restart
+delays a wake and does not lose it; after one a phone may be woken once more
+for a message of the last 15 minutes. While the server cannot follow the
+registry, so that no phone can open a session, nothing is taken up, retries
+wait and no mark goes. The memory holds at most 4096 accounts with something
+new and 2048 taken up so, besides those tried in the last 15 minutes. One taken
+up leaves the memory whenever it has nothing to do for a minute, also between
+two failures, and is taken up again by a later look. The others wait for room
+in the database, and the next look goes on from the account at which it ran
+out. Retries, reminders and wakes taken up go one in 200 milliseconds, half of
+what the relay takes from one address, so that the first wakes of new messages
+and calls find room. An alert to the administrator has no stored message: its
+wake is tried again for an hour, until the alert is read or the relay answers
+`refused`, from memory only.
+
 ## Call hints
 
 A 1:1 call's knock may come with a call hint
@@ -239,9 +289,7 @@ seconds. So it does for a phone it does not count yet while it counts 200000
 others. A wake counts unless Google refused it or could not be reached. The relay
 tells the server of a wake for 60 seconds (`brief`,
 push relay). Such a wake reaches a phone that is connected, and one that is away is told
-by the server's reminder
-(ADR-0067)
-or the next message.
+by a [later wake](#until-the-message-is-fetched) of the server.
 
 Apple and Google try again for 30 seconds, counted from the relay's request, to
 deliver a call wake to a phone they cannot reach at once (asleep, between

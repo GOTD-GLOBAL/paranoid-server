@@ -919,6 +919,7 @@ async fn legacy_registration_and_unknown_routes_are_absent() {
             "group_attachments",
             "group_calls",
             "groups",
+            "missed_calls",
             "protocol",
             "push_keep",
             "realtime",
@@ -7738,6 +7739,21 @@ async fn a_group_holds_messages_for_a_phone_until_it_acknowledges_its_welcome() 
             .await
             .unwrap();
     assert_eq!(kept, 40, "a hidden history keeps what is held for a member");
+    // Only what is in an inbox is still to wake its phone (ADR-0102).
+    let marks: Vec<(String, Option<String>, i64)> =
+        sqlx::query_as("SELECT account,wake,count(*) FROM gr_inbox GROUP BY account,wake")
+            .fetch_all(&s.db)
+            .await
+            .unwrap();
+    let mark = |member: &Member| {
+        let account = &member.device.credential.account;
+        let mut of = marks.iter().filter(|(a, ..)| a == account);
+        let found = of.next().map(|(_, wake, n)| (wake.as_deref(), *n));
+        assert!(of.next().is_none());
+        found
+    };
+    assert_eq!(mark(&anna), Some((Some("message"), 40)));
+    assert_eq!(mark(&carl), Some((None, 40)));
     // Before the acknowledgement there is nothing to ask for.
     let (status, v) = groups(&s, &carl, json!({"op":"held","group":id})).await;
     assert_eq!(
@@ -14129,6 +14145,17 @@ async fn a_database_from_before_copies_gets_them_and_loses_nothing() {
     let to_laptop = send_message(&s, &boris.device, &laptop.account()).await;
     assert_eq!(to_laptop.0, 200);
     let (_, sent) = send_message(&s, &anna.device, &boris_main).await;
+    // An operator's command on the tables of a build before release 62.
+    let erik = member(&s, "erik_mig").await;
+    let erik_main = erik.device.credential.account.clone();
+    assert_eq!(send_message(&s, &boris.device, &erik_main).await.0, 200);
+    sqlx::raw_sql("ALTER TABLE ss_messages DROP COLUMN wake")
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let ban = paranoid_server::reports::ban(&s.db, "erik_mig").await;
+    assert!(ban.unwrap());
+    assert_eq!(waiting_for(&s, &erik_main).await, []);
     sqlx::raw_sql("ALTER TABLE ss_messages DROP COLUMN accepted, DROP COLUMN request, DROP COLUMN record, DROP CONSTRAINT ss_messages_pkey, DROP CONSTRAINT ss_messages_sender_message_id_recipient_key, ADD PRIMARY KEY(sequence), ADD UNIQUE(sender,message_id); DROP TABLE id_device_clients")
         .execute(&s.db)
         .await
@@ -14149,7 +14176,7 @@ async fn a_database_from_before_copies_gets_them_and_loses_nothing() {
             .fetch_one(&s.db)
             .await
             .unwrap();
-    assert_eq!(records, 2, "the removed device's stays");
+    assert_eq!(records, 3, "the removed device's and erik's stay");
 
     let tablet = linked();
     let anna_session = open_session(&s, &anna.device).await;
@@ -14176,9 +14203,9 @@ async fn a_database_from_before_copies_gets_them_and_loses_nothing() {
         .await
         .unwrap();
     assert_eq!(delivered.rows_affected(), 1);
-    assert_eq!(stored(&s).await, 4);
+    assert_eq!(stored(&s).await, 5);
     let s = restarted(s, None).await;
-    assert_eq!(stored(&s).await, 3);
+    assert_eq!(stored(&s).await, 4);
     assert_eq!(waiting_for(&s, &boris_main).await.len(), 1);
     assert_eq!(waiting_for(&s, &tablet.account()).await.len(), 1);
 }

@@ -44,6 +44,9 @@
 //! server) instead of being summed over the table for every submission. They
 //! are counted again from the table at start and after an account deletion.
 //!
+//! A message that waits carries in `wake` that its phone is still to be woken
+//! for it (ADR-0102, `wake_marks`). The mark goes with the ciphertext.
+//!
 //! `prepare` takes the `ss_meta` lock itself. Every other function runs in
 //! the caller's transaction, which holds it.
 use sha2::Digest;
@@ -87,7 +90,9 @@ const RECORD_PORTION: i64 = 10_000;
 /// stores gets it by default, what waits without one gets the time of this
 /// start, and what an older build delivered loses it. The claims on group messages (`groups::SCHEMA`) begin their time in the same
 /// transaction, so that no key among the 1:1 messages is older than they are.
-const SCHEMA: &str = "ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS digest BYTEA, ADD COLUMN IF NOT EXISTS size INTEGER, ADD COLUMN IF NOT EXISTS delivered BIGINT, ALTER COLUMN ciphertext DROP NOT NULL; UPDATE ss_messages SET digest=sha256(ciphertext),size=octet_length(ciphertext) WHERE digest IS NULL AND ciphertext IS NOT NULL; CREATE INDEX IF NOT EXISTS ss_messages_waiting ON ss_messages(recipient,sequence) WHERE ciphertext IS NOT NULL; CREATE TABLE IF NOT EXISTS ss_message_totals(sender TEXT PRIMARY KEY,rows BIGINT NOT NULL CHECK(rows>=0),bytes BIGINT NOT NULL CHECK(bytes>=0),records BIGINT NOT NULL CHECK(records>=0)); ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS request BYTEA, ADD COLUMN IF NOT EXISTS record BOOLEAN NOT NULL DEFAULT true; DO $$BEGIN IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='ss_messages'::regclass AND contype='p' AND array_length(conkey,1)=1) THEN ALTER TABLE ss_messages DROP CONSTRAINT ss_messages_pkey, DROP CONSTRAINT ss_messages_sender_message_id_key, ADD PRIMARY KEY(sequence,recipient), ADD UNIQUE(sender,message_id,recipient); END IF; END$$; DELETE FROM ss_messages WHERE NOT record AND ciphertext IS NULL; CREATE TABLE IF NOT EXISTS ss_repeat_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account)); CREATE INDEX IF NOT EXISTS ss_messages_delivered ON ss_messages(recipient,delivered,sequence) WHERE ciphertext IS NULL AND request IS NULL; ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS accepted BIGINT, ALTER COLUMN accepted SET DEFAULT extract(epoch FROM now())::bigint; UPDATE ss_messages SET accepted=CASE WHEN ciphertext IS NOT NULL THEN extract(epoch FROM now())::bigint END WHERE (ciphertext IS NULL)<>(accepted IS NULL); ALTER TABLE IF EXISTS gr_inbox ADD COLUMN IF NOT EXISTS accepted BIGINT NOT NULL DEFAULT extract(epoch FROM now())::bigint";
+/// The marks of whom to wake come last (ADR-0102): an older build does not know
+/// them and leaves them on what was fetched while it ran.
+const SCHEMA: &str = "ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS digest BYTEA, ADD COLUMN IF NOT EXISTS size INTEGER, ADD COLUMN IF NOT EXISTS delivered BIGINT, ALTER COLUMN ciphertext DROP NOT NULL; UPDATE ss_messages SET digest=sha256(ciphertext),size=octet_length(ciphertext) WHERE digest IS NULL AND ciphertext IS NOT NULL; CREATE INDEX IF NOT EXISTS ss_messages_waiting ON ss_messages(recipient,sequence) WHERE ciphertext IS NOT NULL; CREATE TABLE IF NOT EXISTS ss_message_totals(sender TEXT PRIMARY KEY,rows BIGINT NOT NULL CHECK(rows>=0),bytes BIGINT NOT NULL CHECK(bytes>=0),records BIGINT NOT NULL CHECK(records>=0)); ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS request BYTEA, ADD COLUMN IF NOT EXISTS record BOOLEAN NOT NULL DEFAULT true; DO $$BEGIN IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='ss_messages'::regclass AND contype='p' AND array_length(conkey,1)=1) THEN ALTER TABLE ss_messages DROP CONSTRAINT ss_messages_pkey, DROP CONSTRAINT ss_messages_sender_message_id_key, ADD PRIMARY KEY(sequence,recipient), ADD UNIQUE(sender,message_id,recipient); END IF; END$$; DELETE FROM ss_messages WHERE NOT record AND ciphertext IS NULL; CREATE TABLE IF NOT EXISTS ss_repeat_clients(account TEXT PRIMARY KEY REFERENCES ss_accounts(account)); CREATE INDEX IF NOT EXISTS ss_messages_delivered ON ss_messages(recipient,delivered,sequence) WHERE ciphertext IS NULL AND request IS NULL; ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS accepted BIGINT, ALTER COLUMN accepted SET DEFAULT extract(epoch FROM now())::bigint; UPDATE ss_messages SET accepted=CASE WHEN ciphertext IS NOT NULL THEN extract(epoch FROM now())::bigint END WHERE (ciphertext IS NULL)<>(accepted IS NULL); ALTER TABLE IF EXISTS gr_inbox ADD COLUMN IF NOT EXISTS accepted BIGINT NOT NULL DEFAULT extract(epoch FROM now())::bigint; ALTER TABLE ss_messages ADD COLUMN IF NOT EXISTS wake TEXT; CREATE INDEX IF NOT EXISTS ss_messages_wake ON ss_messages(recipient) WHERE wake IS NOT NULL; UPDATE ss_messages SET wake=NULL WHERE wake IS NOT NULL AND ciphertext IS NULL";
 
 /// Messages and bytes that wait, and records kept.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -261,11 +266,12 @@ pub(crate) fn fits(server: Totals, sent: Totals, copies: i64, size: i64) -> bool
         && sent.records < SENDER_RECORDS
 }
 
-/// One submission: the ciphertext for each recipient, the record first.
+/// One submission: the ciphertext for each recipient and the wake it asks
+/// for, the record first.
 pub(crate) struct Upload<'a> {
     pub sender: &'a str,
     pub id: &'a str,
-    pub copies: Vec<(&'a str, &'a [u8])>,
+    pub copies: Vec<(&'a str, &'a [u8], crate::push_relay::WakeKind)>,
     /// The digest of the whole submission when it is one for several
     /// devices; `None` for a plain message to one account.
     pub request: Option<Vec<u8>>,
@@ -282,7 +288,7 @@ pub(crate) async fn store(
         copies,
         request,
     } = upload;
-    let size: i64 = copies.iter().map(|(_, bytes)| bytes.len() as i64).sum();
+    let size: i64 = copies.iter().map(|(_, bytes, _)| bytes.len() as i64).sum();
     // Only messages that wait count against the storage quotas; the
     // records of all messages have a bound of their own (issue #405).
     let (server, sent) = totals(conn, sender).await?;
@@ -296,7 +302,7 @@ pub(crate) async fn store(
     let (sequence, accepted): (i64, i64) = sqlx::query_as("UPDATE ss_meta SET sequence=sequence+1 WHERE id=1 RETURNING sequence,floor(extract(epoch FROM clock_timestamp()))::bigint")
         .fetch_one(&mut *conn)
         .await?;
-    for (index, (recipient, bytes)) in copies.iter().copied().enumerate() {
+    for (index, (recipient, bytes, wake)) in copies.iter().copied().enumerate() {
         let (a, b) = if sender < recipient {
             (sender, recipient)
         } else {
@@ -307,7 +313,7 @@ pub(crate) async fn store(
             .bind(b)
             .execute(&mut *conn)
             .await?;
-        sqlx::query("INSERT INTO ss_messages(sequence,sender,recipient,message_id,ciphertext,first_account,second_account,digest,size,request,record,accepted) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
+        sqlx::query("INSERT INTO ss_messages(sequence,sender,recipient,message_id,ciphertext,first_account,second_account,digest,size,request,record,accepted,wake) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)")
             .bind(sequence)
             .bind(sender)
             .bind(recipient)
@@ -320,6 +326,7 @@ pub(crate) async fn store(
             .bind(&request)
             .bind(index == 0)
             .bind(accepted)
+            .bind(wake.column())
             .execute(&mut *conn)
             .await?;
     }
@@ -345,12 +352,14 @@ macro_rules! freed {
     };
 }
 /// Everything for a recipient up to a sequence.
-const FREE: &str = freed!("recipient=$1 AND sequence<=$2", "accepted=NULL,");
+const FREE: &str = freed!("recipient=$1 AND sequence<=$2", "accepted=NULL,wake=NULL,");
 /// The messages for these recipients with these sequences, in pairs.
 const FREE_THESE: &str = freed!(
     "(recipient,sequence) IN (SELECT * FROM unnest($1::text[],$2::bigint[]))",
-    "accepted=NULL,"
+    "accepted=NULL,wake=NULL,"
 );
+/// As `FREE`, in a table without marks of whom to wake (before release 62).
+const FREE_UNMARKED: &str = freed!("recipient=$1 AND sequence<=$2", "accepted=NULL,");
 /// As `FREE`, in a table without times of acceptance (before release 55).
 const FREE_UNTIMED: &str = freed!("recipient=$1 AND sequence<=$2", "");
 /// As `FREE_UNTIMED`, in a table that holds no copies yet either.
@@ -377,15 +386,17 @@ pub(crate) async fn acknowledge(
 /// database that no server of this release has opened yet. One from before
 /// this store has no totals; its first `sweep_unfetched` frees it.
 pub(crate) async fn discard(conn: &mut PgConnection, recipient: &str) -> Result<(), sqlx::Error> {
-    let (counted, timed): (bool, bool) = sqlx::query_as("SELECT to_regclass('public.ss_message_totals') IS NOT NULL,EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.ss_messages') AND attname='accepted' AND NOT attisdropped)")
+    let (counted, timed, marked): (bool, bool, bool) = sqlx::query_as("SELECT to_regclass('public.ss_message_totals') IS NOT NULL,EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.ss_messages') AND attname='accepted' AND NOT attisdropped),EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.ss_messages') AND attname='wake' AND NOT attisdropped)")
         .fetch_one(&mut *conn)
         .await?;
     crate::groups::discard(conn, recipient).await?;
     if !counted {
         return Ok(());
     }
-    let query = if timed {
+    let query = if marked {
         FREE
+    } else if timed {
+        FREE_UNMARKED
     } else if holds_copies(conn).await? {
         FREE_UNTIMED
     } else {

@@ -6,17 +6,36 @@
 //! Boundaries: no message bytes, sender, or call metadata ever reach Google —
 //! the push payload is the constant `{"t":"wake"}`. Wakes are rate-limited per
 //! account and suppressed while the account holds a live long-poll waiter.
+use crate::wake_marks::Owed;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ring::{rand, signature};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";
 pub(crate) const MIN_INTERVAL: Duration = Duration::from_secs(10);
-/// How long a message wake is tried again after the newest thing it tells of.
-const PENDING: Duration = Duration::from_secs(3600);
+/// How long after the newest thing it tells of a message wake that failed is
+/// tried again soon; later every 15 minutes (`Timing::remind`).
+pub(crate) const PENDING: Duration = Duration::from_secs(3600);
+/// How many accounts with something new the memory sees to at a time.
+const ROOM: usize = 4096;
+/// How many more it sees to that were taken up from the database: room of
+/// their own, so that neither kind ever waits for the other.
+const TAKEN: usize = 2048;
+/// How many wakes of phones that no task sees to are remembered: more than the
+/// relay takes from one address, 600 in a minute, in `Timing::remind`.
+const ANSWERS: usize = 16384;
+/// How long an admitted wake is remembered: longer than `MIN_INTERVAL` and
+/// `Timing::heard`, for which it matters. At most 4096 are, more than the relay
+/// takes from one address in that time, and those that had their `turn`.
+const RECENT: Duration = Duration::from_secs(60);
+/// Retries and wakes taken up from the database are so far apart: 300 in a
+/// minute, half of what the relay takes from one address
+/// (docs/api/push-relay.md#limits), so the other half is left to new calls and
+/// messages.
+const TURN: Duration = Duration::from_millis(200);
 pub const MAX_TOKEN: usize = 4096;
 
 /// Push configuration: the legacy FCM gateway (RFC-0020) and/or the push relay
@@ -54,9 +73,9 @@ pub struct Gateway {
     /// Accounts with a trailing wake scheduled, and when the newest message
     /// it must cover was held back.
     trailing: Mutex<HashMap<String, Instant>>,
-    /// What the phones of these accounts were to be woken for, each kept by
-    /// one task (`keep_waking`), which alone takes it out again.
-    pending: Mutex<HashMap<String, Pending>>,
+    phones: Mutex<Phones>,
+    /// When the next retry may go (`turn`).
+    turns: tokio::sync::Mutex<tokio::time::Instant>,
     /// Relay wakes since `totals` was last asked, by kind and outcome.
     totals: Mutex<BTreeMap<String, u64>>,
 }
@@ -115,7 +134,8 @@ impl PushConfig {
                 .transpose()?,
             recent: Mutex::new(HashMap::new()),
             trailing: Mutex::new(HashMap::new()),
-            pending: Mutex::default(),
+            phones: Mutex::default(),
+            turns: tokio::sync::Mutex::new(tokio::time::Instant::now()),
             totals: Mutex::default(),
         })
     }
@@ -244,31 +264,51 @@ impl FcmGateway {
     }
 }
 
-/// What a message wake tells the phone of: a message in one of its inboxes,
-/// by its sequence there, or an alert to the administrator.
+/// What a phone is to be woken for: a stored message, by its sequence, a call,
+/// or an alert to the administrator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cause {
-    Direct(i64),
-    Group(i64),
+    Message(i64),
+    /// Its own wake is not a message wake; what follows it is
+    /// (ADR-0102 point 6).
+    Call,
+    /// A call told with a message wake, to a phone without a `call` handle, by
+    /// its sequence.
+    Ring(i64),
     Alert,
 }
 
-/// How many messages of each inbox a [`Pending`] names: the newest ones.
-const NAMED: usize = 64;
-
-/// Everything the phone of one account was to be woken for.
+/// What the memory knows of the phone of one account besides the marks on its
+/// messages (`wake_marks`), while a task sees to it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Pending {
-    /// The sequences of its messages in each inbox. The last one alone would
-    /// not do: it can be deleted while others wait.
-    pub(crate) direct: BTreeSet<i64>,
-    pub(crate) group: BTreeSet<i64>,
-    /// When its newest message and the newest alert came.
-    pub(crate) message: Option<Instant>,
+    /// The highest sequence of a message noted for it.
+    newest: i64,
+    /// The highest of a call among them that was told with a message wake.
+    ringing: i64,
+    /// Every message up to this sequence was stored before a wake that the
+    /// relay took was sent.
+    told: i64,
+    /// The same for the calls whose ring was over by then.
+    missed: i64,
+    /// When the last of what was noted came: its first wake is sent
+    /// elsewhere.
+    pub(crate) at: Option<Instant>,
+    /// When the newest alert came.
     pub(crate) alert: Option<Instant>,
-    /// When the last wake the relay took was sent, and the last it refused.
+    /// When the last wake the relay took was sent.
     sent: Option<Instant>,
-    refused: Option<Instant>,
+    /// The last try after which what was owed waits as long as for a reminder,
+    /// and what was owed: the relay refused it, or keeps it only briefly, or it
+    /// failed after an hour of tries. A registration does not shorten that.
+    put_off: Option<(Instant, Owed)>,
+    /// Taken up from the database, and nothing new since.
+    pub(crate) taken: bool,
+    /// The pause after its next failure, kept while it is left to the
+    /// database.
+    pub(crate) pause: Duration,
+    /// Counts what was noted.
+    pub(crate) noted: u64,
     /// Signalled when something new comes.
     pub(crate) news: Arc<tokio::sync::Notify>,
 }
@@ -280,38 +320,101 @@ pub(crate) enum Step {
     Wake,
     /// One was, but none since the messages are due for their reminder.
     Remind,
-    /// One was, and the reminder is due in so long.
+    /// Nothing is due for so long.
     Rest(Duration),
-    /// Told and reminded of, refused, or too old.
+    /// Nothing is owed.
     End,
 }
 
 impl Pending {
-    /// When the newest of it came.
-    pub(crate) fn newest(&self) -> Option<Instant> {
-        self.message.max(self.alert)
+    /// How long ago the newest of what is owed came.
+    pub(crate) fn age(&self, owed: &Owed, now: Instant) -> Duration {
+        let message = owed.age.map(seconds);
+        let alert = self.alert.map(|at| now.saturating_duration_since(at));
+        message.into_iter().chain(alert).min().unwrap_or_default()
     }
-    pub(crate) fn step(&self, now: Instant, remind: Duration) -> Step {
-        let Some(newest) = self.newest() else {
-            return Step::End;
-        };
-        if self.refused >= Some(newest) || now.saturating_duration_since(newest) >= PENDING {
-            return Step::End;
-        }
-        if self.sent < Some(newest) {
+    /// Whether an alert is owed a wake; `unread`: the administrator has not
+    /// read what it is about. It has reminders of its own (`status::Watch`).
+    pub(crate) fn alerts(&self, unread: bool, now: Instant) -> bool {
+        self.alert.is_some_and(|at| {
+            unread
+                && self.sent.max(self.put_off.map(|(at, _)| at)) < Some(at)
+                && now.saturating_duration_since(at) < PENDING
+        })
+    }
+    /// What to do now; `unread` as in `alerts`.
+    pub(crate) fn step(&self, owed: &Owed, unread: bool, now: Instant, remind: Duration) -> Step {
+        if self.alerts(unread, now) {
             return Step::Wake;
         }
-        // An alert has reminders of its own (`status::Watch`).
-        let Some(due) = self.message.map(|message| message + remind) else {
-            return Step::End;
-        };
-        if self.sent >= Some(due) {
-            Step::End
-        } else if now >= due {
-            Step::Remind
-        } else {
-            Step::Rest(due - now)
+        let put_off = self
+            .put_off
+            .filter(|(_, then)| owed.newest <= then.newest && owed.missed <= then.missed)
+            .map(|(at, _)| remind.saturating_sub(now.saturating_duration_since(at)))
+            .filter(|left| owed.age.is_some() && !left.is_zero());
+        if put_off.is_none() && (owed.missed > self.missed || owed.newest > self.told) {
+            return Step::Wake;
         }
+        let left = put_off.or(owed.age.map(|age| remind.saturating_sub(seconds(age))));
+        if left == Some(Duration::ZERO) {
+            return Step::Remind;
+        }
+        let next = owed.next.map(seconds);
+        left.into_iter()
+            .chain(next)
+            .min()
+            .map_or(Step::End, Step::Rest)
+    }
+}
+
+fn seconds(count: i64) -> Duration {
+    Duration::from_secs(count.max(0) as u64)
+}
+
+/// The accounts whose phones are to be woken.
+#[derive(Default)]
+struct Phones {
+    /// Each kept by one task (`keep_waking`), which alone takes it out again.
+    pending: HashMap<String, Pending>,
+    /// How many of them are `taken`.
+    taken: usize,
+    /// Left to the marks in the database, to be taken up from that moment on,
+    /// with what is known of the wakes until then.
+    later: HashMap<String, (Instant, Pending)>,
+    /// Phones that were given time to fetch over a long poll
+    /// (`Timing::heard`), and for how many messages at once: the path that
+    /// waits for them wakes them after it if need be.
+    heard: HashMap<String, usize>,
+}
+
+/// While it lives, the phones of `accounts` are given time to fetch by
+/// themselves (`Gateway::hear`).
+pub(crate) struct Hearing {
+    gateway: Arc<Gateway>,
+    accounts: Vec<String>,
+}
+
+impl Drop for Hearing {
+    fn drop(&mut self) {
+        let mut phones = self.gateway.phones.lock().unwrap();
+        for account in &self.accounts {
+            if let Some(count) = phones.heard.get_mut(account) {
+                *count -= 1;
+                if *count == 0 {
+                    phones.heard.remove(account);
+                }
+            }
+        }
+    }
+}
+
+/// The one retry whose turn it is. Dropped, it leaves the turn to the next.
+pub(crate) struct Turn<'a>(tokio::sync::MutexGuard<'a, tokio::time::Instant>);
+
+impl Turn<'_> {
+    /// The wake goes now; the next may go `TURN` later.
+    pub(crate) fn spend(mut self) {
+        *self.0 = tokio::time::Instant::now() + TURN;
     }
 }
 
@@ -350,66 +453,201 @@ impl Gateway {
         held.is_some_and(|held| !self.admitted_since(account, held))
     }
     /// The phone of `account` is to be woken for `cause`, which came at `at`.
-    /// `true`: the caller starts the task that keeps it.
+    /// `true`: the caller starts the task that keeps it. Without room for it
+    /// the mark on the message is found later (`take_up`).
     pub(crate) fn expect(&self, account: &str, cause: Cause, at: Instant) -> bool {
-        let mut pending = self.pending.lock().unwrap();
-        let new = !pending.contains_key(account);
-        if new && pending.len() >= 4096 {
+        let mut phones = self.phones.lock().unwrap();
+        let phones = &mut *phones;
+        let new = !phones.pending.contains_key(account);
+        let room = phones.pending.len() - phones.taken < ROOM;
+        if new && !room {
+            if let Some((until, _)) = phones.later.get_mut(account) {
+                *until = (*until).min(at);
+            }
             return false;
         }
-        let entry = pending.entry(account.to_owned()).or_default();
-        let name = |named: &mut BTreeSet<i64>, sequence: i64| {
-            named.insert(sequence);
-            if named.len() > NAMED {
-                named.pop_first();
-            }
-        };
-        match cause {
-            Cause::Direct(sequence) => name(&mut entry.direct, sequence),
-            Cause::Group(sequence) => name(&mut entry.group, sequence),
-            Cause::Alert => {}
+        let entry = phones.pending.entry(account.to_owned()).or_insert_with(|| {
+            let left = phones.later.remove(account);
+            left.map(|(_, left)| left).unwrap_or_default()
+        });
+        if entry.taken && room {
+            entry.taken = false;
+            phones.taken -= 1;
         }
-        let came = match cause {
-            Cause::Alert => &mut entry.alert,
-            _ => &mut entry.message,
-        };
-        *came = (*came).max(Some(at));
+        match cause {
+            Cause::Message(sequence) => entry.newest = entry.newest.max(sequence),
+            Cause::Ring(sequence) => {
+                entry.newest = entry.newest.max(sequence);
+                entry.ringing = entry.ringing.max(sequence);
+            }
+            Cause::Call => {}
+            Cause::Alert => entry.alert = entry.alert.max(Some(at)),
+        }
+        entry.at = entry.at.max(Some(at));
+        entry.noted += 1;
         entry.news.notify_one();
         new
     }
-    pub(crate) fn pending(&self, account: &str) -> Option<Pending> {
-        self.pending.lock().unwrap().get(account).cloned()
-    }
-    /// The relay took a message wake for `account` that was sent at `at`, or
-    /// refused it for this server's address, which another try cannot help.
-    pub(crate) fn answered(&self, account: &str, at: Instant, taken: bool) {
-        if let Some(pending) = self.pending.lock().unwrap().get_mut(account) {
-            let last = if taken {
-                &mut pending.sent
-            } else {
-                &mut pending.refused
+    /// The database holds marks for `accounts`. Returns those that no task
+    /// sees to and that are due, for each of which the caller starts a task,
+    /// and how many of `accounts` were looked at: fewer when there is no more
+    /// room.
+    pub(crate) fn take_up(&self, accounts: &[String]) -> (Vec<String>, usize) {
+        let mut phones = self.phones.lock().unwrap();
+        let phones = &mut *phones;
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for (looked, account) in accounts.iter().enumerate() {
+            if phones.taken >= TAKEN {
+                return (due, looked);
+            }
+            if phones.pending.contains_key(account)
+                || matches!(phones.later.get(account), Some((until, _)) if *until > now)
+            {
+                continue;
+            }
+            let left = phones.later.remove(account).map(|(_, left)| left);
+            let pending = Pending {
+                at: None,
+                noted: 0,
+                taken: true,
+                ..left.unwrap_or_default()
             };
-            *last = (*last).max(Some(at));
+            phones.pending.insert(account.clone(), pending);
+            phones.taken += 1;
+            due.push(account.clone());
+        }
+        (due, accounts.len())
+    }
+    /// Once in a pass: forgets the phones whose time came a while ago. A pass
+    /// that has no room may take long to reach one of them, so what is known of
+    /// its last wake is kept for as long as it counts: `remind` after that wake
+    /// everything it told of is due for its reminder anyway. The wakes have
+    /// their pace (`turn`, the relay's limit), so they are few.
+    pub(crate) fn drop_expired(&self, remind: Duration) {
+        let now = Instant::now();
+        let mut phones = self.phones.lock().unwrap();
+        phones.later.retain(|_, (until, left)| {
+            let last = left.sent.max(left.put_off.map(|(at, _)| at));
+            now.saturating_duration_since(*until) < 2 * RECENT
+                || last.is_some_and(|at| now.saturating_duration_since(at) < remind)
+        });
+    }
+    /// The phone of `account` registered anew: what it is owed may have
+    /// changed and is looked at in the next pass.
+    pub(crate) fn registered(&self, account: &str) {
+        if let Some((until, _)) = self.phones.lock().unwrap().later.get_mut(account) {
+            *until = (*until).min(Instant::now());
         }
     }
-    /// Whether a wake was taken after the newest thing `account` is to be
-    /// woken for.
-    pub(crate) fn announced(&self, account: &str) -> bool {
-        self.pending(account)
-            .is_some_and(|pending| pending.sent.is_some() && pending.sent >= pending.newest())
+    /// Another path sees to the phones of `accounts`: something for them is
+    /// being stored now, or was, and they have a long poll and may fetch it by
+    /// themselves. Until the answer is dropped `keep_waking` leaves them alone.
+    pub(crate) fn hear(self: &Arc<Self>, accounts: &[String]) -> Hearing {
+        let mut phones = self.phones.lock().unwrap();
+        for account in accounts {
+            *phones.heard.entry(account.clone()).or_default() += 1;
+        }
+        Hearing {
+            gateway: self.clone(),
+            accounts: accounts.to_vec(),
+        }
     }
-    /// Takes out what is pending for `account`, unless something came after
-    /// `newest`, the last its task has looked at: `false` then.
-    pub(crate) fn forget(&self, account: &str, newest: Option<Instant>) -> bool {
-        let mut pending = self.pending.lock().unwrap();
-        if pending
+    pub(crate) fn hears(&self, account: &str) -> bool {
+        self.phones.lock().unwrap().heard.contains_key(account)
+    }
+    pub(crate) fn pending(&self, account: &str) -> Option<Pending> {
+        self.phones.lock().unwrap().pending.get(account).cloned()
+    }
+    /// The relay took a message wake for `account` that was sent at `at`, after
+    /// `told` was read. Without a task for `account` it is kept for the next
+    /// pass.
+    pub(crate) fn answered(&self, account: &str, at: Instant, told: &Owed) {
+        self.note(account, at, |pending| {
+            pending.sent = pending.sent.max(Some(at));
+            pending.told = pending.told.max(told.newest);
+            pending.missed = pending.missed.max(told.missed);
+            // What was put off before has had its wake.
+            pending.put_off = pending.put_off.filter(|(before, _)| *before > at);
+        });
+    }
+    /// After the try at `at` what was `owed` waits as long as for a reminder.
+    pub(crate) fn put_off(&self, account: &str, at: Instant, owed: &Owed) {
+        self.note(account, at, |pending| {
+            if pending.put_off.is_none_or(|(before, _)| before <= at) {
+                pending.put_off = Some((at, *owed));
+            }
+        });
+    }
+    fn note(&self, account: &str, at: Instant, change: impl FnOnce(&mut Pending)) {
+        let mut phones = self.phones.lock().unwrap();
+        let phones = &mut *phones;
+        if let Some(pending) = phones.pending.get_mut(account) {
+            return change(pending);
+        }
+        if phones.later.len() >= ANSWERS && !phones.later.contains_key(account) {
+            return;
+        }
+        let left = phones.later.entry(account.to_owned());
+        change(&mut left.or_insert_with(|| (at, Pending::default())).1);
+    }
+    /// The highest sequence noted for `account`: a wake sent now tells of
+    /// everything up to it.
+    pub(crate) fn newest(&self, account: &str) -> i64 {
+        self.pending(account).map_or(0, |pending| pending.newest)
+    }
+    /// The highest sequence of a call that `account` was told of with a message
+    /// wake by this process.
+    pub(crate) fn ringing(&self, account: &str) -> i64 {
+        self.pending(account).map_or(0, |pending| pending.ringing)
+    }
+    /// Whether a wake was taken after the newest message and the newest alert
+    /// noted for `account`.
+    pub(crate) fn announced(&self, account: &str) -> bool {
+        self.pending(account).is_some_and(|pending| {
+            pending.sent.is_some()
+                && pending.told >= pending.newest
+                && pending.sent >= pending.alert
+        })
+    }
+    /// The task of `account` ends, unless something was noted after `noted`,
+    /// the last it has looked at: `false` then. With `later` the marks that
+    /// are left are taken up from that moment on, with this pause after the
+    /// next failure.
+    pub(crate) fn forget(
+        &self,
+        account: &str,
+        noted: u64,
+        later: Option<(Instant, Duration)>,
+    ) -> bool {
+        let mut phones = self.phones.lock().unwrap();
+        if phones
+            .pending
             .get(account)
-            .is_some_and(|pending| pending.newest() != newest)
+            .is_some_and(|pending| pending.noted != noted)
         {
             return false;
         }
-        pending.remove(account);
+        if let Some(pending) = phones.pending.remove(account) {
+            phones.taken -= usize::from(pending.taken);
+            if let Some((until, pause)) = later {
+                let left = Pending {
+                    taken: false,
+                    pause,
+                    ..pending
+                };
+                phones.later.insert(account.to_owned(), (until, left));
+            }
+        }
         true
+    }
+    /// Waits for the turn of one retry or one wake taken up from the
+    /// database, first come first served. Nobody else has one until it is
+    /// spent or dropped.
+    pub(crate) async fn turn(&self) -> Turn<'_> {
+        let next = self.turns.lock().await;
+        tokio::time::sleep_until(*next).await;
+        Turn(next)
     }
     /// One relay wake more that ended so; never whose.
     pub(crate) fn count(&self, kind: &str, outcome: &str) {
@@ -445,16 +683,24 @@ impl Gateway {
     }
     /// Whether a wake for `account` may go now, and if not, why.
     pub(crate) fn admission(&self, account: &str) -> Admission {
+        self.admission_within(account, 4096)
+    }
+    /// The same for a wake that has its `turn`: that pace alone bounds these,
+    /// so that however many others are woken, they go.
+    pub(crate) fn admission_of_turn(&self, account: &str) -> Admission {
+        self.admission_within(account, usize::MAX)
+    }
+    fn admission_within(&self, account: &str, room: usize) -> Admission {
         let mut recent = self.recent.lock().unwrap();
         let now = Instant::now();
-        recent.retain(|_, at| now.duration_since(*at) < Duration::from_secs(600));
+        recent.retain(|_, at| now.duration_since(*at) < RECENT);
         match recent.get(account) {
             Some(at) if now.duration_since(*at) < MIN_INTERVAL => Admission::Interval,
             Some(_) => {
                 recent.insert(account.to_owned(), now);
                 Admission::Admitted
             }
-            None if recent.len() >= 4096 => Admission::Full,
+            None if recent.len() >= room => Admission::Full,
             None => {
                 recent.insert(account.to_owned(), now);
                 Admission::Admitted
@@ -546,56 +792,95 @@ mod tests {
             }
         }
         assert_eq!(gateway.admission("new"), super::Admission::Full);
+        // What has its turn goes all the same.
+        assert_eq!(gateway.admission_of_turn("b"), super::Admission::Admitted);
+        assert_eq!(gateway.admission_of_turn("b"), super::Admission::Interval);
+        // It is one for a minute only.
+        for at in gateway.recent.lock().unwrap().values_mut() {
+            *at -= super::RECENT;
+        }
+        assert_eq!(gateway.admission("new"), super::Admission::Admitted);
     }
 
     #[test]
-    fn what_is_pending_is_woken_for_reminded_of_once_and_ends() {
-        use super::{Pending, Step};
+    fn what_is_owed_is_woken_for_and_reminded_of_once() {
+        use super::{Owed, Pending, Step};
         use std::time::{Duration, Instant};
         let remind = Duration::from_secs(900);
         let start = Instant::now();
         let at = |seconds: u64| start + Duration::from_secs(seconds);
-        let mut pending = Pending {
-            message: Some(at(10)),
+        let rest = |seconds| Step::Rest(Duration::from_secs(seconds));
+        let message = |newest, age| Owed {
+            newest,
+            age: Some(age),
             ..Default::default()
         };
-        assert_eq!(pending.step(at(20), remind), Step::Wake);
+        let mut pending = Pending::default();
+        let step = |pending: &Pending, owed: &Owed, now| pending.step(owed, true, at(now), remind);
+        assert_eq!(step(&pending, &message(7, 10), 20), Step::Wake);
         // A wake sent before the newest message came tells nothing of it.
-        pending.sent = Some(start);
-        assert_eq!(pending.step(at(20), remind), Step::Wake);
-        pending.sent = Some(at(30));
-        let rest = |seconds| Step::Rest(Duration::from_secs(seconds));
-        assert_eq!(pending.step(at(40), remind), rest(870));
+        (pending.sent, pending.told) = (Some(at(20)), 6);
+        assert_eq!(step(&pending, &message(7, 11), 21), Step::Wake);
+        pending.told = 7;
+        assert_eq!(step(&pending, &message(7, 30), 40), rest(870));
+        assert_eq!(step(&pending, &message(7, 900), 910), Step::Remind);
+        // It is owed for as long as the mark is there.
+        assert_eq!(step(&pending, &message(7, 90_000), 90_010), Step::Remind);
+        assert_eq!(step(&pending, &Owed::default(), 50), Step::End);
+
         // An alert is told of, and does not move the messages' reminder.
         pending.alert = Some(at(850));
-        assert_eq!(pending.step(at(860), remind), Step::Wake);
-        pending.sent = Some(at(860));
-        assert_eq!(pending.step(at(870), remind), rest(40));
-        assert_eq!(pending.step(at(910), remind), Step::Remind);
-        // A reminder that fails is tried again, within the hour.
-        assert_eq!(pending.step(at(1000), remind), Step::Remind);
-        assert_eq!(pending.step(at(4450), remind), Step::End);
-        pending.sent = Some(at(1000));
-        assert_eq!(pending.step(at(1001), remind), Step::End);
-        // A refusal ends what came before it.
-        pending.message = Some(at(1100));
-        pending.refused = Some(at(1101));
-        assert_eq!(pending.step(at(1102), remind), Step::End);
-        pending.message = Some(at(1200));
-        assert_eq!(pending.step(at(1201), remind), Step::Wake);
-        // An alert alone has no reminder here.
-        let mut alert = Pending {
-            alert: Some(at(10)),
+        assert_eq!(step(&pending, &message(7, 850), 860), Step::Wake);
+        let read = pending.step(&message(7, 850), false, at(860), remind);
+        assert_eq!(read, rest(50));
+        pending.put_off = Some((at(861), message(7, 850)));
+        assert_eq!(step(&pending, &Owed::default(), 870), Step::End);
+        // What the relay refused waits as long, what came after that does not.
+        pending.told = 6;
+        assert_eq!(step(&pending, &message(7, 860), 871), rest(890));
+        assert_eq!(step(&pending, &message(7, 1750), 1761), Step::Wake);
+        assert_eq!(step(&pending, &message(8, 5), 871), Step::Wake);
+        (pending.sent, pending.told) = (Some(at(862)), 7);
+        pending.put_off = None;
+        assert_eq!(step(&pending, &message(7, 900), 910), Step::Remind);
+        assert_eq!(step(&pending, &Owed::default(), 850 + 3600), Step::End);
+
+        pending.alert = None;
+        // A call whose ring is not over is waited for; then it is owed a wake
+        // of its own, whatever was sent while it rang.
+        let ringing = Owed {
+            next: Some(20),
             ..Default::default()
         };
-        assert_eq!(alert.step(at(11), remind), Step::Wake);
-        alert.sent = Some(at(12));
-        assert_eq!(alert.step(at(13), remind), Step::End);
+        assert_eq!(step(&pending, &ringing, 1000), rest(20));
+        let both = Owed {
+            next: Some(20),
+            ..message(7, 100)
+        };
+        assert_eq!(step(&pending, &both, 1000), rest(20));
+        pending.sent = Some(at(1019));
+        let missed = |age| Owed {
+            missed: 9,
+            age: Some(age),
+            ..Default::default()
+        };
+        // However shortly before the end of the ring that wake was sent.
+        assert_eq!(step(&pending, &missed(60), 1020), Step::Wake);
+        assert_eq!(step(&pending, &missed(70), 1030), Step::Wake);
+        pending.missed = 9;
+        assert_eq!(step(&pending, &missed(70), 1030), rest(830));
+        assert_eq!(step(&pending, &missed(900), 1860), Step::Remind);
+        // A reminder that the platform keeps only briefly is not sent again
+        // sooner, except for what is new.
+        pending.put_off = Some((at(1860), missed(900)));
+        assert_eq!(step(&pending, &missed(960), 1920), rest(840));
+        assert_eq!(step(&pending, &message(8, 1), 1920), Step::Wake);
+        assert_eq!(step(&pending, &missed(1800), 2760), Step::Remind);
     }
 
     #[test]
     fn what_came_later_is_not_forgotten() {
-        use super::Cause;
+        use super::{Cause, ROOM, TAKEN};
         use std::time::{Duration, Instant};
         let relay = RelayConfig::from_option(Some("http://127.0.0.1:9"), true).unwrap();
         let gateway = PushConfig::with_relay(None, relay)
@@ -604,33 +889,128 @@ mod tests {
             .unwrap();
         let start = Instant::now();
         let at = |seconds: u64| start + Duration::from_secs(seconds);
-        assert!(gateway.expect("a", Cause::Direct(4), at(1)));
+        let told = |newest| super::Owed {
+            newest,
+            ..Default::default()
+        };
+        assert!(gateway.expect("a", Cause::Message(4), at(1)));
         assert!(
-            !gateway.expect("a", Cause::Group(9), at(2)),
+            !gateway.expect("a", Cause::Message(9), at(2)),
             "one task per account"
         );
-        let looked = gateway.pending("a").unwrap().newest();
-        gateway.answered("a", at(3), true);
+        let take_up = |account: &str| gateway.take_up(&[account.into()]).0.len() == 1;
+        assert!(!take_up("a"), "one task per account");
+        let looked = gateway.pending("a").unwrap().noted;
+        gateway.answered("a", at(3), &told(gateway.newest("a")));
         assert!(gateway.announced("a"));
-        // One that came before that wake and is noted after it is told too.
-        assert!(!gateway.expect("a", Cause::Direct(3), at(0)));
+        // One stored before that wake and noted after it is told too.
+        assert!(!gateway.expect("a", Cause::Message(3), at(4)));
         assert!(gateway.announced("a"));
-        assert!(!gateway.expect("a", Cause::Direct(6), at(4)));
+        assert!(!gateway.expect("a", Cause::Message(10), at(4)));
         assert!(!gateway.announced("a"));
-        let pending = gateway.pending("a").unwrap();
+        assert!(!gateway.forget("a", looked, None));
+        let noted = gateway.pending("a").unwrap().noted;
+        assert!(gateway.forget("a", noted, Some((at(900), Duration::ZERO))));
+        // Left for later, unless something new comes.
+        assert!(!take_up("a"));
+        assert!(gateway.expect("a", Cause::Alert, at(5)));
+        let known = gateway.pending("a").unwrap();
         assert_eq!(
-            pending.direct.iter().copied().collect::<Vec<_>>(),
-            [3, 4, 6]
+            (known.newest, known.told),
+            (10, 9),
+            "what was told is known"
         );
-        assert!(!gateway.forget("a", looked));
-        assert!(gateway.forget("a", pending.newest()));
-        assert!(
-            gateway.expect("a", Cause::Alert, at(5)),
-            "the next task may start"
+        let noted = gateway.pending("a").unwrap().noted;
+        assert!(gateway.forget("a", noted, None));
+        assert!(take_up("a"), "the next task may start");
+        assert!(gateway.forget("a", 0, None));
+        // What comes new and what is taken up have room of their own.
+        for i in 0..ROOM {
+            assert!(gateway.expect(&format!("new{i}"), Cause::Call, at(6)));
+        }
+        assert!(!gateway.expect("b", Cause::Call, at(6)));
+        // The wake of one without room is known when it is taken up.
+        gateway.answered("b", Instant::now(), &told(12));
+        assert!(take_up("b"));
+        assert_eq!(gateway.pending("b").unwrap().told, 12);
+        assert!(gateway.forget("b", 0, None));
+        let marked: Vec<String> = (0..TAKEN + 5).map(|i| format!("x{i}")).collect();
+        let (due, looked) = gateway.take_up(&marked);
+        assert_eq!((&due[..], looked), (&marked[..TAKEN], TAKEN));
+        assert_eq!(gateway.take_up(&marked).1, 0, "no room");
+        // Whoever left the room for later is passed over until then, or until
+        // the phone registers anew, and what was told stays known.
+        let soon = (
+            Instant::now() + Duration::from_secs(900),
+            Duration::from_secs(80),
         );
+        gateway.answered("x0", at(7), &told(5));
+        assert!(gateway.forget("x0", 0, Some(soon)));
+        assert!(gateway.forget("x1", 0, Some(soon)));
+        let (due, looked) = gateway.take_up(&marked);
+        assert_eq!((&due[..], looked), (&marked[TAKEN..TAKEN + 2], TAKEN + 2));
+        assert!(gateway.forget("x2", 0, None));
+        gateway.registered("x0");
+        gateway.drop_expired(Duration::from_secs(900));
+        assert_eq!(gateway.take_up(&marked).0, ["x0"]);
+        let known = gateway.pending("x0").unwrap();
+        assert_eq!((known.told, known.pause), (5, soon.1));
+        // What a wake told is known until the reminder, however long the pass
+        // takes to come to the phone, and no longer.
+        let ago = |seconds| Instant::now().checked_sub(Duration::from_secs(seconds));
+        gateway.answered("late", ago(600).unwrap(), &told(5));
+        gateway.answered("old", ago(901).unwrap(), &told(5));
+        gateway.drop_expired(Duration::from_secs(900));
+        let kept = |account: &str| gateway.phones.lock().unwrap().later.contains_key(account);
+        assert!(kept("late") && !kept("old"));
+        // What is put off stays so when the phone registers anew, until a wake
+        // sent later is taken.
+        gateway.put_off("late", at(8), &told(6));
+        gateway.registered("late");
+        assert_eq!(gateway.take_up(&["late".into()]).1, 0, "no room");
+        assert!(gateway.forget("x3", 0, None));
+        assert_eq!(gateway.take_up(&["late".into()]).0, ["late"]);
+        assert_eq!(gateway.pending("late").unwrap().put_off.unwrap().0, at(8));
+        gateway.answered("late", at(7), &told(6));
+        assert!(gateway.pending("late").unwrap().put_off.is_some());
+        gateway.answered("late", at(9), &told(6));
+        assert!(gateway.pending("late").unwrap().put_off.is_none());
+        // A phone that is given time to fetch is, until the last wait ends.
+        let gateway = std::sync::Arc::new(gateway);
+        let first = gateway.hear(&["h".into(), "i".into()]);
+        let second = gateway.hear(&["h".into()]);
+        drop(first);
+        assert!(gateway.hears("h") && !gateway.hears("i"));
+        drop(second);
+        assert!(!gateway.hears("h"));
+        // Something new moves to the room of what is new.
+        assert!(gateway.forget("new0", 1, None));
+        assert!(!gateway.expect("x100", Cause::Call, at(7)));
+        assert_eq!(gateway.take_up(&marked).0.len(), 1);
         gateway.count("message", "failed");
         gateway.count("message", "failed");
         assert_eq!(gateway.totals().as_deref(), Some("message_failed=2"));
         assert_eq!(gateway.totals(), None);
+    }
+
+    #[tokio::test]
+    async fn retries_take_half_of_the_relays_budget() {
+        let gateway = PushConfig::with_relay(
+            None,
+            RelayConfig::from_option(Some("http://127.0.0.1:9"), true).unwrap(),
+        )
+        .unwrap()
+        .gateway()
+        .unwrap();
+        let start = tokio::time::Instant::now();
+        for _ in 0..11 {
+            gateway.turn().await.spend();
+        }
+        let took = start.elapsed();
+        assert!(took >= std::time::Duration::from_secs(2), "{took:?}");
+        // One that is not used costs nothing.
+        let next = *gateway.turns.lock().await;
+        drop(gateway.turn().await);
+        assert_eq!(*gateway.turns.lock().await, next);
     }
 }

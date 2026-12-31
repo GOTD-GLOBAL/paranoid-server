@@ -143,6 +143,9 @@ pub(crate) enum Outcome {
     Limited,
     /// Accepted by the relay: nothing more to do for this wake.
     Kept,
+    /// Accepted, but kept for 60 seconds only (ADR-0102 point 5): a phone out
+    /// of reach for longer gets nothing of it.
+    Brief,
     /// Refused for this server's address: keep the handle, and do not try
     /// this wake again.
     Refused,
@@ -157,6 +160,7 @@ impl Outcome {
             Outcome::Gone => "gone",
             Outcome::Limited => "limited",
             Outcome::Kept => "taken",
+            Outcome::Brief => "brief",
             Outcome::Refused => "refused",
             Outcome::Failed => "failed",
         }
@@ -214,6 +218,8 @@ impl Relay {
         match result.as_str() {
             Some("gone") => Outcome::Gone,
             Some("limited") => Outcome::Limited,
+            // A relay from before `brief` says nothing of it: kept for long.
+            Some("sent") if body["brief"][0] == true => Outcome::Brief,
             Some("sent") => Outcome::Kept,
             Some("refused") => Outcome::Refused,
             _ => Outcome::Failed,

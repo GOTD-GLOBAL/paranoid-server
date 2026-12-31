@@ -614,6 +614,17 @@ async fn fake_relay_timed(
                             .map(|h| h.as_str().unwrap().to_owned())
                             .collect();
                         assert_eq!(body.as_object().unwrap().len(), 1, "only handles");
+                        // What Google keeps for a minute only: the first wake of
+                        // such a handle.
+                        let brief: Vec<bool> = handles
+                            .iter()
+                            .map(|h| {
+                                let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                                    .decode(h)
+                                    .unwrap();
+                                raw.ends_with(b"brief") && !s.lock().unwrap().contains(h)
+                            })
+                            .collect();
                         let results: Vec<&str> = handles
                             .iter()
                             .map(|h| {
@@ -647,8 +658,21 @@ async fn fake_relay_timed(
                             .lock()
                             .unwrap()
                             .extend(handles.iter().map(|_| arrived));
+                        let slow = handles.iter().any(|h| {
+                            let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                                .decode(h)
+                                .unwrap();
+                            raw.ends_with(b"slow")
+                        });
                         s.lock().unwrap().extend(handles);
-                        Json(json!({ "results": results }))
+                        if slow {
+                            tokio::time::sleep(Duration::from_secs(4)).await;
+                        }
+                        let mut answer = json!({ "results": results });
+                        if brief.contains(&true) {
+                            answer["brief"] = json!(brief);
+                        }
+                        Json(answer)
                     }
                 },
             ),
@@ -1556,13 +1580,17 @@ async fn a_message_is_not_lost_with_its_wake() {
     );
     let dave = seed(&db).await;
     let sd = session(&http, &url, &dave).await;
-    // Every first wake fails.
+    let erin = seed(&db).await;
+    let se = session(&http, &url, &erin).await;
+    let (slow, new) = (handle("slow"), handle("new"));
+    // Every first wake fails, but for Erin's.
     let (failing, fetched) = (handle("failing"), handle("fetched-failing"));
     let removed = handle("removed-failing");
     for (who, session, handle) in [
         (&bob, &sb, &failing),
         (&carol, &sc, &fetched),
         (&dave, &sd, &removed),
+        (&erin, &se, &slow),
     ] {
         let body = json!({"relay":{"message":handle,"call":""}}).to_string();
         let r = call(&http, &url, who, session, "POST", "/v2/push", &body).await;
@@ -1603,6 +1631,12 @@ async fn a_message_is_not_lost_with_its_wake() {
     let count = |handle: &String| seen.lock().unwrap().iter().filter(|h| *h == handle).count();
     // Dave is removed before his wake is tried again.
     assert_eq!(relay_seen(&seen, 3).await.len(), 3);
+    // Erin's handle is replaced while the relay takes the wake for it.
+    send(&erin, "message").await;
+    assert_eq!(relay_seen(&seen, 4).await[3], slow);
+    let body = json!({"relay":{"message":new,"call":""}}).to_string();
+    let r = call(&http, &url, &erin, &se, "POST", "/v2/push", &body).await;
+    assert_eq!(r.status(), 200);
     sqlx::query("UPDATE ss_accounts SET mode='revoked' WHERE account=$1")
         .bind(&dave.credential.account)
         .execute(&db)
@@ -1611,6 +1645,7 @@ async fn a_message_is_not_lost_with_its_wake() {
     // Failed, then tried again after 11 seconds, then the one reminder.
     tokio::time::sleep(Duration::from_secs(15)).await;
     assert_eq!(count(&failing), 2, "a failed wake was given up");
+    assert_eq!((count(&slow), count(&new)), (1, 1), "the new handle");
     for _ in 0..200 {
         if count(&failing) >= 3 {
             break;
@@ -1622,6 +1657,331 @@ async fn a_message_is_not_lost_with_its_wake() {
     assert_eq!(count(&failing), 3, "reminded more than once");
     assert_eq!(count(&fetched), 1, "a phone that has the message was woken");
     assert_eq!(count(&removed), 1, "a removed member was woken");
+}
+
+/// A registry whose first pass does not end until it is told so.
+#[derive(Default)]
+struct Unread(std::sync::atomic::AtomicBool);
+impl paranoid_server::identity_v3::RegistryVerifier for Unread {
+    fn verify<'a>(
+        &'a self,
+        _name: &'a str,
+        _device: [u8; 32],
+        _generation: u64,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<(), paranoid_server::identity_v3::RegistryFailure>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async { Err(paranoid_server::identity_v3::RegistryFailure::Invalid) })
+    }
+    fn feed(&self) -> Option<&dyn paranoid_server::registry_feed::RegistryFeed> {
+        Some(self)
+    }
+}
+impl paranoid_server::registry_feed::RegistryFeed for Unread {
+    fn page<'a>(
+        &'a self,
+        _before: Option<&'a str>,
+    ) -> paranoid_server::registry_feed::Reading<'a, Vec<paranoid_server::registry_feed::Entry>>
+    {
+        Box::pin(async {
+            while !self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok(vec![paranoid_server::registry_feed::Entry {
+                signature: "genesis".into(),
+                slot: 1,
+                failed: false,
+            }])
+        })
+    }
+    fn accounts<'a>(
+        &'a self,
+        _signature: &'a str,
+    ) -> paranoid_server::registry_feed::Reading<'a, Vec<String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn current<'a>(
+        &'a self,
+        _names: &'a [&'a str],
+        _min_slot: Option<u64>,
+    ) -> paranoid_server::registry_feed::Reading<
+        'a,
+        Vec<
+            Result<
+                paranoid_server::registry_feed::Current,
+                paranoid_server::identity_v3::RegistryFailure,
+            >,
+        >,
+    > {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// The mark on the first message that waits for `who`.
+async fn mark(db: &PgPool, who: &Identity) -> Option<String> {
+    sqlx::query_scalar("SELECT wake FROM ss_messages WHERE recipient=$1 AND ciphertext IS NOT NULL ORDER BY sequence LIMIT 1")
+        .bind(&who.credential.account)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// What a server was to wake phones for when it stopped is on the messages
+/// (ADR-0102): the next start wakes for a message once, tells a missed call
+/// with a message wake where the app knows what to do with it, never rings,
+/// and tries again when Google keeps the wake for a minute only.
+#[tokio::test]
+async fn a_restart_loses_no_wake() {
+    use paranoid_server::self_service::RelayConfig;
+    let db = database().await;
+    let http = reqwest::Client::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let relay_url = fake_relay(seen.clone()).await;
+    let push = || {
+        PushConfig::with_relay(
+            None,
+            RelayConfig::from_option(Some(&relay_url), true).unwrap(),
+        )
+    };
+    let registry = Arc::new(Unread::default());
+    // The phones register, and that server stops.
+    let (url, first) = common::serve(&db, common::app(&db, None, push()).await).await;
+    let alice = seed(&db).await;
+    let call_handle = handle("call");
+    let mut phones = Vec::new();
+    // Bob's app and Dave's know nothing of missed calls; Frank has no phone
+    // that can be woken for a message, Henry one that knows no call wake.
+    for (tail, wake, missed) in [
+        ("bob", "message", false),
+        ("carol", "call", true),
+        ("dave", "call", false),
+        ("erin-brief", "message", true),
+        ("", "message", true),
+        ("grace", "none", true),
+        ("henry", "call", false),
+    ] {
+        let phone = seed(&db).await;
+        let session = session(&http, &url, &phone).await;
+        let message = match tail {
+            "" => String::new(),
+            tail => handle(tail),
+        };
+        let mut relay = json!({"message":message,"call":call_handle});
+        if tail == "henry" {
+            relay["call"] = json!("");
+        }
+        if missed {
+            relay["missed_calls"] = json!(true);
+        }
+        let body = json!({ "relay": relay }).to_string();
+        let r = call(&http, &url, &phone, &session, "POST", "/v2/push", &body).await;
+        assert_eq!(r.status(), 200);
+        phones.push((phone, message, wake));
+    }
+    first.abort();
+    // The messages come to a server that wakes nobody, and then wait.
+    let (url, second) = common::serve(&db, common::app(&db, None, None).await).await;
+    let sa = session(&http, &url, &alice).await;
+    for (phone, _, wake) in &phones {
+        let body = json!({"id":uuid::Uuid::new_v4().to_string(),
+            "recipient":phone.credential.account,"ciphertext":"AQID","wake":wake})
+        .to_string();
+        let r = call(&http, &url, &alice, &sa, "POST", "/v2/messages", &body).await;
+        assert_eq!(r.status(), 200);
+        let kept = Some(*wake).filter(|wake| *wake != "none");
+        assert_eq!(mark(&db, phone).await.as_deref(), kept);
+    }
+    // Henry's call came a moment ago and still rings.
+    sqlx::query(
+        "UPDATE ss_messages SET accepted=accepted-CASE recipient WHEN $1 THEN 0 ELSE 120 END",
+    )
+    .bind(&phones[6].0.credential.account)
+    .execute(&db)
+    .await
+    .unwrap();
+    // Bob gets another one, which the wake for the first tells of too.
+    let body = json!({"id":uuid::Uuid::new_v4().to_string(),
+        "recipient":phones[0].0.credential.account,"ciphertext":"AQID","wake":"message"})
+    .to_string();
+    let r = call(&http, &url, &alice, &sa, "POST", "/v2/messages", &body).await;
+    assert_eq!(r.status(), 200);
+    second.abort();
+    // A build from before the marks left one on a message that was fetched.
+    let gone = seed(&db).await;
+    sqlx::query("INSERT INTO ss_messages(sequence,sender,recipient,message_id,first_account,second_account,wake) SELECT 1000,sender,$1,message_id,first_account,second_account,'message' FROM ss_messages LIMIT 1")
+        .bind(&gone.credential.account)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let timing = paranoid_server::identity_v3::Timing {
+        remind: Duration::from_secs(40),
+        registry_period: Duration::from_millis(200),
+        ring: Duration::from_secs(120),
+        ..Default::default()
+    };
+    let router = paranoid_server::identity_v3::app_with_timing(
+        db.clone(),
+        None,
+        push(),
+        registry.clone(),
+        timing,
+    )
+    .await
+    .unwrap();
+    let _server = common::serve(&db, router).await;
+    let left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ss_messages WHERE wake IS NOT NULL AND ciphertext IS NULL",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(left, 0, "a fetched message kept its mark");
+    let count = |handle: &String| seen.lock().unwrap().iter().filter(|h| *h == handle).count();
+    let woken = || -> Vec<usize> { phones.iter().map(|(_, handle, _)| count(handle)).collect() };
+    // No phone could sign in and fetch before the registry was read.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(woken(), [0; 7]);
+    registry.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    relay_seen(&seen, 3).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(woken(), [1, 1, 0, 1, 0, 0, 0]);
+    let mut marks = Vec::new();
+    for (phone, ..) in &phones {
+        marks.push(mark(&db, phone).await);
+    }
+    let marks: Vec<Option<&str>> = marks.iter().map(Option::as_deref).collect();
+    assert_eq!(
+        marks,
+        [
+            None,
+            None,
+            Some("call"),
+            Some("message"),
+            Some("message"),
+            None,
+            Some("call")
+        ]
+    );
+    // The brief wake is followed by another, which the relay keeps.
+    for _ in 0..800 {
+        if count(&phones[3].1) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Bob was reminded of his second message meanwhile. Henry's call was not
+    // told again by a server that did not take it.
+    assert_eq!(woken(), [2, 1, 0, 2, 0, 0, 0]);
+    assert_eq!(mark(&db, &phones[6].0).await.as_deref(), Some("call"));
+    assert_eq!(mark(&db, &phones[3].0).await, None);
+    assert_eq!(count(&call_handle), 0, "a restart rang");
+}
+
+/// A call nobody fetched is followed by a message wake once its ring is over,
+/// for an app that tells of missed calls only (ADR-0102 points 6 and 7); a
+/// phone that has the call gets nothing more.
+#[tokio::test]
+async fn a_call_nobody_answered_is_followed_by_a_message_wake() {
+    use paranoid_server::self_service::RelayConfig;
+    let db = database().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let relay_url = fake_relay(seen.clone()).await;
+    let relay = RelayConfig::from_option(Some(&relay_url), true).unwrap();
+    let timing = paranoid_server::identity_v3::Timing {
+        ring: Duration::from_secs(14),
+        ..Default::default()
+    };
+    let router = paranoid_server::identity_v3::app_with_timing(
+        db.clone(),
+        None,
+        PushConfig::with_relay(None, relay),
+        Arc::new(common::NoRegistry),
+        timing,
+    )
+    .await
+    .unwrap();
+    let url = common::serve(&db, router).await.0;
+    let http = reqwest::Client::new();
+    let health: Value = http
+        .get(format!("{url}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["missed_calls"], "missed-calls-v1");
+    let alice = seed(&db).await;
+    let sa = session(&http, &url, &alice).await;
+    let mut phones = Vec::new();
+    for (name, missed) in [
+        ("away", true),
+        ("there", true),
+        ("older", false),
+        ("replaced", true),
+    ] {
+        let phone = seed(&db).await;
+        let session = session(&http, &url, &phone).await;
+        let (message, ring) = (handle(name), handle(&format!("{name}-call")));
+        // What an app says counts until it registers again.
+        for missed in [!missed, missed] {
+            let mut relay = json!({"message":message,"call":ring});
+            if missed {
+                relay["missed_calls"] = json!(true);
+            }
+            let body = json!({ "relay": relay }).to_string();
+            let r = call(&http, &url, &phone, &session, "POST", "/v2/push", &body).await;
+            assert_eq!(r.status(), 200);
+        }
+        phones.push((phone, session, message, ring));
+    }
+    // A server from before release 62 stored another app's handle here.
+    phones[3].2 = handle("other");
+    sqlx::query("UPDATE ss_push_handles SET handle=$2 WHERE account=$1 AND kind='message'")
+        .bind(&phones[3].0.credential.account)
+        .bind(&phones[3].2)
+        .execute(&db)
+        .await
+        .unwrap();
+    for (phone, ..) in &phones {
+        let body = json!({"id":uuid::Uuid::new_v4().to_string(),
+            "recipient":phone.credential.account,"ciphertext":"AQID","wake":"call"})
+        .to_string();
+        let r = call(&http, &url, &alice, &sa, "POST", "/v2/messages", &body).await;
+        assert_eq!(r.status(), 200);
+    }
+    let (there, session, ..) = &phones[1];
+    let mut after = 0;
+    for _ in 0..2 {
+        let path = format!("/v2/messages?after={after}&limit=20");
+        let page: Value = call(&http, &url, there, session, "GET", &path, "")
+            .await
+            .json()
+            .await
+            .unwrap();
+        after = page["cursor"].as_i64().unwrap();
+    }
+    assert!(after > 0);
+    let woken = || -> Vec<(usize, usize)> {
+        let seen = seen.lock().unwrap();
+        let count = |handle: &String| seen.iter().filter(|h| *h == handle).count();
+        phones
+            .iter()
+            .map(|(_, _, message, ring)| (count(message), count(ring)))
+            .collect()
+    };
+    relay_seen(&seen, 4).await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(woken(), [(0, 1); 4], "told while it rang");
+    tokio::time::sleep(Duration::from_secs(16)).await;
+    assert_eq!(woken(), [(1, 1), (0, 1), (0, 1), (0, 1)]);
 }
 
 /// A phone moving from a direct FCM token to relay handles is woken once,
