@@ -610,5 +610,24 @@
         "Копии ключа архива нельзя заменить все сразу."
       ]
     }
+  },
+  {
+    "release": 61,
+    "new": {
+      "en": [
+        "The server says how long each message waited there, so a message that came late shows when it was sent."
+      ],
+      "ru": [
+        "Сервер сообщает, сколько у него ждало каждое сообщение, поэтому дошедшее поздно показывает, когда его отправили."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "A message that came late shows the time it arrived, not the time it was sent."
+      ],
+      "ru": [
+        "Дошедшее поздно сообщение показывает время получения, а не время отправки."
+      ]
+    }
   }
 ]

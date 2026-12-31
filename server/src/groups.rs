@@ -680,7 +680,7 @@ pub(crate) async fn control(
             }
             // What the phone says it has is no longer held for it.
             release(conn, &credential.account, &group, after).await?;
-            let rows: Vec<(String, i64, String, Vec<u8>)> = sqlx::query_as("SELECT m.message_id,m.sequence,m.account,m.ciphertext FROM gr_inbox i JOIN gr_messages m ON m.sequence=i.sequence WHERE i.account=$1 AND i.held AND m.group_id=$2 AND i.sequence>$3 AND m.ciphertext IS NOT NULL ORDER BY i.sequence LIMIT $4")
+            let rows: Vec<(String, i64, String, Vec<u8>, i64)> = sqlx::query_as("SELECT m.message_id,m.sequence,m.account,m.ciphertext,greatest(floor(extract(epoch FROM now()))::bigint-i.accepted,0) FROM gr_inbox i JOIN gr_messages m ON m.sequence=i.sequence WHERE i.account=$1 AND i.held AND m.group_id=$2 AND i.sequence>$3 AND m.ciphertext IS NOT NULL ORDER BY i.sequence LIMIT $4")
                 .bind(&credential.account)
                 .bind(&group)
                 .bind(after)
@@ -688,11 +688,13 @@ pub(crate) async fn control(
                 .fetch_all(&mut *conn)
                 .await?;
             let cursor = rows.last().map_or(after, |r| r.1);
-            let messages: Vec<Value> = rows
+            let (waited, messages): (Vec<i64>, Vec<Value>) = rows
                 .into_iter()
-                .map(|(id, sequence, sender, bytes)| json!({"id":id,"sequence":sequence,"sender":sender,"group":group,"ciphertext":STANDARD.encode(bytes)}))
-                .collect();
-            Ok(Outcome::of(json!({"messages": messages, "cursor": cursor})))
+                .map(|(id, sequence, sender, bytes, waited)| (waited, json!({"id":id,"sequence":sequence,"sender":sender,"group":group,"ciphertext":STANDARD.encode(bytes)})))
+                .unzip();
+            Ok(Outcome::of(
+                json!({"messages": messages, "waited": waited, "cursor": cursor}),
+            ))
         }
         Request::History {
             group,
@@ -1200,7 +1202,7 @@ async fn send(
     }
     // One time for every member's claim: they also go together
     // (`sweep_unfetched`).
-    let (sequence, accepted): (i64, i64) = sqlx::query_as("UPDATE ss_meta SET sequence=sequence+1 WHERE id=1 RETURNING sequence,extract(epoch FROM clock_timestamp())::bigint")
+    let (sequence, accepted): (i64, i64) = sqlx::query_as("UPDATE ss_meta SET sequence=sequence+1 WHERE id=1 RETURNING sequence,floor(extract(epoch FROM clock_timestamp()))::bigint")
         .fetch_one(&mut *conn)
         .await?;
     sqlx::query("UPDATE gr_meta SET records=records+1 WHERE id=1")
@@ -1344,15 +1346,16 @@ pub(crate) async fn acknowledge(
 }
 
 /// Group messages waiting for `account` after `after`, for the inbox page of
-/// `GET /v2/messages`, which acknowledges everything up to there.
+/// `GET /v2/messages`, which acknowledges everything up to there; last, for
+/// how many seconds each has waited.
 pub(crate) async fn inbox(
     conn: &mut PgConnection,
     account: &str,
     after: i64,
     limit: i64,
-) -> Result<Vec<(String, i64, String, Vec<u8>, String)>, sqlx::Error> {
+) -> Result<Vec<(String, i64, String, Vec<u8>, String, i64)>, sqlx::Error> {
     acknowledge(conn, account, after).await?;
-    sqlx::query_as("SELECT m.message_id,m.sequence,m.account,m.ciphertext,m.group_id FROM gr_inbox i JOIN gr_messages m ON m.sequence=i.sequence WHERE i.account=$1 AND NOT i.held AND i.sequence>$2 AND m.ciphertext IS NOT NULL ORDER BY i.sequence LIMIT $3")
+    sqlx::query_as("SELECT m.message_id,m.sequence,m.account,m.ciphertext,m.group_id,greatest(floor(extract(epoch FROM now()))::bigint-i.accepted,0) FROM gr_inbox i JOIN gr_messages m ON m.sequence=i.sequence WHERE i.account=$1 AND NOT i.held AND i.sequence>$2 AND m.ciphertext IS NOT NULL ORDER BY i.sequence LIMIT $3")
         .bind(account)
         .bind(after)
         .bind(limit)

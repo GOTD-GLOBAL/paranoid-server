@@ -293,7 +293,7 @@ pub(crate) async fn store(
         ));
     }
     // One time for all copies: they also go together (`sweep_unfetched`).
-    let (sequence, accepted): (i64, i64) = sqlx::query_as("UPDATE ss_meta SET sequence=sequence+1 WHERE id=1 RETURNING sequence,extract(epoch FROM clock_timestamp())::bigint")
+    let (sequence, accepted): (i64, i64) = sqlx::query_as("UPDATE ss_meta SET sequence=sequence+1 WHERE id=1 RETURNING sequence,floor(extract(epoch FROM clock_timestamp()))::bigint")
         .fetch_one(&mut *conn)
         .await?;
     for (index, (recipient, bytes)) in copies.iter().copied().enumerate() {

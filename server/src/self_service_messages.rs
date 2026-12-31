@@ -55,23 +55,31 @@ pub(crate) async fn messages(
         if c.repeats == Some(1) {
             crate::message_store::passes_repeats(tx, sender).await?;
         }
-        let rows:Vec<(String,i64,String,Vec<u8>)>=sqlx::query_as("SELECT message_id,sequence,sender,ciphertext FROM ss_messages WHERE recipient=$1 AND sequence>$2 AND ciphertext IS NOT NULL ORDER BY sequence LIMIT $3").bind(sender).bind(c.after).bind(limit).fetch_all(&mut **tx).await?;
-        let mut page: Vec<(i64, Value)> = rows.into_iter().map(|(id,sequence,sender,bytes)|(sequence,json!({"id":id,"sequence":sequence,"sender":sender,"ciphertext":STANDARD.encode(bytes)}))).collect();
+        let rows:Vec<(String,i64,String,Vec<u8>,i64)>=sqlx::query_as("SELECT message_id,sequence,sender,ciphertext,coalesce(greatest(floor(extract(epoch FROM now()))::bigint-accepted,0),0) FROM ss_messages WHERE recipient=$1 AND sequence>$2 AND ciphertext IS NOT NULL ORDER BY sequence LIMIT $3").bind(sender).bind(c.after).bind(limit).fetch_all(&mut **tx).await?;
+        // With each, for how many seconds it has waited here, up to one
+        // moment for the whole page: the start of the transaction.
+        let mut page: Vec<(i64, i64, Value)> = rows.into_iter().map(|(id,sequence,sender,bytes,waited)|(sequence,waited,json!({"id":id,"sequence":sequence,"sender":sender,"ciphertext":STANDARD.encode(bytes)}))).collect();
         // Group messages share the inbox and its sequence (ADR-0029); an
         // entry of a group names it. Only a phone whose app takes groups
         // is ever a member, so no other phone sees the extra field.
         if v3 {
-            for (id, sequence, account, bytes, group) in
+            for (id, sequence, account, bytes, group, waited) in
                 crate::groups::inbox(tx, sender, c.after, limit).await?
             {
-                page.push((sequence, json!({"id":id,"sequence":sequence,"sender":account,"group":group,"ciphertext":STANDARD.encode(bytes)})));
+                page.push((sequence, waited, json!({"id":id,"sequence":sequence,"sender":account,"group":group,"ciphertext":STANDARD.encode(bytes)})));
             }
             page.sort_by_key(|entry| entry.0);
             page.truncate(limit as usize);
         }
         let cursor = page.last().map(|x| x.0).unwrap_or(c.after);
-        let messages: Vec<Value> = page.into_iter().map(|entry| entry.1).collect();
-        return Ok((json!({"messages":messages,"cursor":cursor}), false));
+        // Beside the messages, not in them: a phone refuses a message with a
+        // field it does not know, and passes over one of the answer.
+        let (waited, messages): (Vec<i64>, Vec<Value>) =
+            page.into_iter().map(|entry| (entry.1, entry.2)).unzip();
+        return Ok((
+            json!({"messages":messages,"waited":waited,"cursor":cursor}),
+            false,
+        ));
     }
     if method != "POST" || uri.query().is_some() {
         return Err(invalid());

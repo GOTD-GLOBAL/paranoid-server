@@ -102,7 +102,7 @@ def run():
     path = "/v2/events?after=0&limit=20"
     start = time.monotonic()
     code, page = request("GET", path, auth=session_proof(path))
-    assert code == 200 and page == {"messages": [], "cursor": 0}, (code, page)
+    assert code == 200 and page == {"messages": [], "waited": [], "cursor": 0}, (code, page)
     assert 19 <= time.monotonic() - start < 24, "both nested deadlines must allow actual20s wait"
     assert connection.sock is original_socket, "long-poll must survive old15s absolute socket limit"
     print("PASS: same actual pinned TLS socket handles two signed requests and20s idle wait", flush=True)
@@ -120,7 +120,7 @@ def run():
     # answered in full, and its answer closes the connection.
     start = time.monotonic()
     code, page = request("GET", path, auth=session_proof(path))
-    assert code == 200 and page == {"messages": [], "cursor": 0}, (code, page)
+    assert code == 200 and page == {"messages": [], "waited": [], "cursor": 0}, (code, page)
     assert 19 <= time.monotonic() - start < 24, "the wait across the retirement must run its 20s"
     age = time.monotonic() - opened
     assert age >= lifetime, f"the wait must end after the socket retired: {age}"

@@ -7755,6 +7755,8 @@ async fn a_group_holds_messages_for_a_phone_until_it_acknowledges_its_welcome() 
         .is_empty());
     let (_, v) = groups(&s, &carl, json!({"op":"list"})).await;
     assert_eq!(v["groups"][0]["held"].as_i64(), Some(40));
+    waited(&s, 3600).await;
+    assert!(all_waited(&inbox(&s, &anna, 0).await, 40, 3600));
     let (mut after, mut read) = (0, Vec::new());
     loop {
         let (status, page) = groups(
@@ -7771,8 +7773,12 @@ async fn a_group_holds_messages_for_a_phone_until_it_acknowledges_its_welcome() 
             json!({"op":"held","group":id,"after":after,"limit":15}),
         )
         .await;
-        assert_eq!(again, page);
+        assert_eq!(
+            (&again["messages"], &again["cursor"]),
+            (&page["messages"], &page["cursor"])
+        );
         let messages = page["messages"].as_array().unwrap().clone();
+        assert!(all_waited(&page, messages.len(), 3600), "{page}");
         if messages.is_empty() {
             assert_eq!(page["cursor"].as_i64(), Some(after));
             break;
@@ -14202,6 +14208,15 @@ async fn a_report_stored_under_a_device_goes_with_its_deleted_member() {
     assert_eq!(reports, 0);
 }
 
+/// Whether `page` has `count` messages and says of each that it has waited
+/// `seconds`, and no more than the few this test takes besides.
+fn all_waited(page: &Value, count: usize, seconds: i64) -> bool {
+    let waited = page["waited"].as_array().unwrap();
+    let near = |w: &Value| (seconds..seconds + 60).contains(&w.as_i64().unwrap());
+    page["messages"].as_array().unwrap().len() == count
+        && waited.len() == count
+        && waited.iter().all(near)
+}
 /// Ages what waits by `seconds`.
 async fn waited(s: &Server, seconds: i64) {
     for shift in [
@@ -14267,6 +14282,8 @@ async fn a_message_nobody_fetched_goes_after_45_days() {
     waited(&s, 45 * 86400 - 60).await;
     sweep().await.unwrap();
     assert_eq!(waiting_for(&s, &account).await.len(), 2);
+    // The recipient is told for how long each has waited.
+    assert!(all_waited(&inbox(&s, &boris, 0).await, 2, 45 * 86400 - 60));
 
     // What came later has not waited long enough.
     waited(&s, 120).await;
@@ -14276,6 +14293,7 @@ async fn a_message_nobody_fetched_goes_after_45_days() {
     let left = inbox(&s, &boris, 0).await;
     assert_eq!(left["messages"].as_array().unwrap().len(), 1, "{left}");
     assert_eq!(left["messages"][0]["sequence"], last["sequence"]);
+    assert!(all_waited(&left, 1, 0), "{left}");
     // Only the last one takes a place; each submission keeps its record.
     assert_eq!(totals_of(&s, &main).await, (1, 3, 3));
     assert_eq!(totals_of(&s, "server").await, (1, 3, 3));

@@ -607,7 +607,7 @@ async fn realtime_empty_wait_returns_after_bounded_timeout_without_advancing_cur
         "long wait must survive the historical 10s middleware timeout"
     );
     let page: Value = response.json().await.unwrap();
-    assert_eq!(page, json!({"messages":[],"cursor":0}));
+    assert_eq!(page, json!({"messages":[],"waited":[],"cursor":0}));
     assert!(start.elapsed() >= Duration::from_secs(19));
     assert!(start.elapsed() < Duration::from_secs(24));
     for path in [
