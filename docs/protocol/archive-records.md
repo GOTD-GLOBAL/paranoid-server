@@ -6,8 +6,9 @@ keeps for it
 the keys from the recovery words, a sealed record and what it says. Code:
 `crates/engine/src/archive.rs` (keys and sealing) and
 `crates/core/src/archive_v1.rs` (the contents). Test vectors:
-`archive-records-v1-vectors.json`. This is the format alone: the engine opens
-no archive, writes no record and restores nothing yet.
+`archive-records-v1-vectors.json`. Of this the engine uses the keys
+([a phone's archive](archive.md#a-phones-archive)); it writes no record and
+restores nothing yet.
 
 `LP(...)` is the length-prefixed transcript of [identity](identity.md): each
 field as a big-endian `u32` of its length and its bytes. Numbers are

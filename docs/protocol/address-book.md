@@ -200,7 +200,9 @@ one of its accounts is on a server in the list or among the chosen.
    and at a start before any server delivers anything,
    the blocks of the copy hold on every server the phone has, and the
    switches for online, typing and the exact time are set: during set-up to
-   the values of the copy, on a phone in use to the stricter of the two. A
+   the values of the copy, on a phone in use to the stricter of the two. The
+   phone shows the switches so from the moment the restore begins, and one the
+   person sets from then on stays as they set it. A
    person or a conversation blocked on this phone is blocked with every
    account of the copy too, and a conversation the copy blocks without a
    nickname blocks its person if this phone has linked it. From then on the
@@ -211,17 +213,19 @@ one of its accounts is on a server in the list or among the chosen.
    Two copies that name one
    account, one with a nickname and one without, give one contact; no contact of the copy is looked for before. Without this step the restore does not end, also
    when no server was chosen.
-2. **Coming back to a server.** Each chosen server is asked once per run, one
-   after another, with a login that only takes over the membership the
+2. **Coming back to a server.** Each chosen server is asked once per run, all
+   of them at the same time, with a login that only takes over the membership the
    nickname has there and never begins one ([identity](identity.md#commit)).
    It ends as *returned*, *not a member* or *banned*; the last two leave no
-   entry in the list. Any other failure leaves it *waiting*, and the rest are
+   entry in the list. The `403 not_admitted` of an open server that names no
+   end of a trial is *not a member* too: it says so of a membership whose stay ended. Any other failure leaves it *waiting*, and the rest are
    asked all the same. The person may give a waiting server up; removing it
    from the list does the same: no `replace` is sent from then on, also no
    repeat of one the server put off, and an answer to an earlier one does not
    undo it. The routes of the copy are only
    tried: the server's first list takes their place, whatever its key
-   ([routes](routes.md)). One given up leaves the list before the restore ends, unless it was
+   ([routes](routes.md)). The restore notes which entry of the list it is
+   about to add before it adds it. One given up leaves the list before the restore ends, unless it was
    there before the restore or the person added it again since (while something else is asked of it the restore
    does not end: `server_busy`), or the list notes that a commit of any login was
    sent to it and got no answer: then its entry and its keys stay
@@ -229,7 +233,8 @@ one of its accounts is on a server in the list or among the chosen.
    that was in the list keeps the name the person gave it.
 3. **A block before the conversation.** An account of a blocked contact is
    known before the contact's card is. The core keeps such accounts, at most
-   4096 per server, apart from the conversations (`block_contact_v2` with
+   4096 per server, those it has already among them (`contact_limit` refuses
+   a copy with more; an account with a conversation takes no place), apart from the conversations (`block_contact_v2` with
    `ahead`): what one of them sends is refused as a blocked contact's, and a
    conversation that begins with it, whoever begins it, begins blocked. They
    are set when the server is opened, before anything is delivered there. A
@@ -251,16 +256,22 @@ one of its accounts is on a server in the list or among the chosen.
    server the copy had chosen for sending is chosen again once the contact
    has a route there, however it was linked, unless the person has chosen on
    this phone. One whose nickname is paused for now, or whose registry record
-   the nodes did not give or give well enough, holds up no other: the
-   listing of that server is read from its start again. A contact whose only conversation was deleted unanswered before
+   the nodes did not give or give well enough, or give older than the entry's, holds up no other: the
+   listing of that server is read from its start again, once the reading
+   under way came to its end. Where the registry as a whole does not answer
+   (its nodes do not even agree about the pinned program), or its nodes are of another cluster, no other contact is looked up until
+   the listings are read the next time, which goes on with the same page. An account linked already is proved
+   again when its entry is of a newer registry record, or when it has no
+   conversation on the phone; its chat stays as it is then, deleted,
+   unanswered or neither. A contact whose only conversation was deleted unanswered before
    the restore comes back the same way; deleting such a one later deletes the
    kept contact too. A blocked contact is not looked for; once it is
    unblocked the listings are read from their start. One that no
    listing names stays under its kept name, with its block and its choice
    about notifications, until the person deletes it; a blocked one has to be
    unblocked first. The kept contacts outlive the restore, stand in the next
-   copy of the phone, and go with the last server they were on, except a
-   blocked person's.
+   copy of the phone, and go with the last server they were on, by an
+   account of the copy or a link made since, except a blocked person's.
 6. **No copy meanwhile.** Until the restore ends the phone makes no copy of
    its own lists. When the words change in that time, `book_again` seals the
    last complete copy, which the app hands back, under the keys of the
