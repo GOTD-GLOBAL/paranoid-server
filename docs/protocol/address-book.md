@@ -7,7 +7,10 @@ Code: the engine, `crates/engine/src/address_book.rs` (the format),
 `src/own_book.rs` (the copy of a phone) and `src/servers/restoring.rs` (the
 restore). Test vectors: `address-book-v1-vectors.json`. The engine makes the
 copy of a phone's own lists, opens one to show what it says and restores from
-one; no app keeps a copy or offers any of it. No server ever gets a copy.
+one. The Android app can keep a copy of a phone
+(Android client),
+and does not offer it yet; no app restores from one. No server ever gets a
+copy.
 
 `LP(...)` is the length-prefixed transcript of
 [identity](identity.md): each field as a big-endian `u32` of its length and
@@ -170,6 +173,18 @@ words withdrawn since may open, never lands over a newer one.
   report of an older copy does not settle that; one that comes after a
   newer copy was reported makes another copy due, since the app may have
   written the older one over it.
+- **Lost.** An app that no longer holds the copy it reported (the person
+  turned the copies off, or the file is gone), or that saves a file which is
+  to say what the phone has now, says so (`book_lost`): the next answer is a
+  copy, also when nothing changed or the last one is less than a minute old.
+- **Words in doubt.** The app takes its copy out of its backup's sight before
+  it asks for new words, cancels a request or carries one out.
+  `book_words_changed` then tells whether the words are other ones, by what the
+  registry was last read to say, also where that could not be written down, no
+  copy can be made or the phone has no key: the copy comes back, or it goes.
+  While a cancellation or a completion that was given to the registrar or sent
+  may still land, also after a lost answer or a restart, there is no such answer and no copy is made (`registry_unread`):
+  the copy stays out until the registry tells the outcome.
 - A copy is not made while the state of a server cannot be read: it never
   leaves out what the phone only could not read.
 
