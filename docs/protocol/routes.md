@@ -72,7 +72,9 @@ on the administrator's phone, the list saved there.
   The first list's key is trusted from then on; a list signed by another key
   is refused, since no server gives a statement of a new key yet. A list is
   taken only with a higher version, or the same version unchanged; a lower
-  one is refused, and what is held stays.
+  one is refused, and what is held stays. A list from
+  [a copy of the servers](address-book.md#restoring-from-a-copy) (`copied`) is
+  only tried until the server gives its first: its key is not trusted.
 - **Trying routes.** The order is the route that worked last while the
   list names it, then the list in its order, then the realm's own address if
   the list leaves it out; an expired list starts at the realm. Until a route

@@ -3,12 +3,11 @@
 What a phone keeps outside the app so that the servers and the contacts
 survive a reinstallation, and how it is sealed
 (ADR-0098).
-Code: the engine, `crates/engine/src/address_book.rs` (the format) and
-`src/own_book.rs` (the copy of a phone). Test vectors:
-`address-book-v1-vectors.json`. The engine makes the copy of a phone's own
-lists and opens one to show what it says; it restores none yet, and no app
-keeps a copy or offers either. No
-server ever gets a copy.
+Code: the engine, `crates/engine/src/address_book.rs` (the format),
+`src/own_book.rs` (the copy of a phone) and `src/servers/restoring.rs` (the
+restore). Test vectors: `address-book-v1-vectors.json`. The engine makes the
+copy of a phone's own lists, opens one to show what it says and restores from
+one; no app keeps a copy or offers any of it. No server ever gets a copy.
 
 `LP(...)` is the length-prefixed transcript of
 [identity](identity.md): each field as a big-endian `u32` of its length and
@@ -181,20 +180,89 @@ wrapping key the phone keeps, or with recovery words the person types: those
 of a copy from before new words are not the nickname's any more, and are not
 kept. Each outcome of "Opening" is a failure of its own. While the state of a
 server of the list cannot be read it opens nothing: that state may hold the
-only word that the nickname is another phone's. It asks no server and
-changes nothing, and gives what the person is shown first: when the copy was
+only word that the nickname is another phone's. Nor does it
+before the phone, since it started or last left a server, read in the
+registry that the nickname is its own, as for making a copy. It asks no
+server and changes nothing, and gives what the person is shown first: when the copy was
 made, its servers with the ones already in the phone's list, how many contacts
 it has and how many servers more the list takes.
 
-The engine has what a restore needs of a server and of a block, which no app
-calls yet:
+## Restoring from a copy
 
-- **Coming back to a server.** A login that only takes over the membership
-  the nickname has there and never begins one
-  ([identity](identity.md#commit)). The nickname may be no member (any more):
-  the login then says so and leaves no entry in the list; nor does a ban.
-- **A block before the conversation.** An account of a blocked contact is
-  known before the contact's card is. The core keeps such accounts, at most
-  4096, apart from the conversations (`block_contact_v2` with `ahead`): what
-  one of them sends is refused as a blocked contact's, and a conversation that
-  begins with it, whoever begins it, begins blocked.
+The person chooses servers of the opened copy, or none. `book_restore` keeps
+that choice and the contacts of the copy in the slot `restore` and asks
+nobody; `restore_run` does the work and is called again, also after a
+restart, while a server waits; `restore_end` closes it. One restore is under
+way at a time. A contact without a nickname is taken only if it is blocked or
+one of its accounts is on a server in the list or among the chosen.
+
+1. **First, on the phone.** Before a server of the copy is asked anything,
+   and at a start before any server delivers anything,
+   the blocks of the copy hold on every server the phone has, and the
+   switches for online, typing and the exact time are set: during set-up to
+   the values of the copy, on a phone in use to the stricter of the two. A
+   person or a conversation blocked on this phone is blocked with every
+   account of the copy too, and a conversation the copy blocks without a
+   nickname blocks its person if this phone has linked it. From then on the
+   phone's own list of people says whether a person is blocked, as it does
+   without a restore, and a block of a conversation without a person is that
+   server's core's once the phone is on the server. Until this step is done
+   no block already set on a server is lifted, unless the person lifts it.
+   Two copies that name one
+   account, one with a nickname and one without, give one contact; no contact of the copy is looked for before. Without this step the restore does not end, also
+   when no server was chosen.
+2. **Coming back to a server.** Each chosen server is asked once per run, one
+   after another, with a login that only takes over the membership the
+   nickname has there and never begins one ([identity](identity.md#commit)).
+   It ends as *returned*, *not a member* or *banned*; the last two leave no
+   entry in the list. Any other failure leaves it *waiting*, and the rest are
+   asked all the same. The person may give a waiting server up; removing it
+   from the list does the same: no `replace` is sent from then on, also no
+   repeat of one the server put off, and an answer to an earlier one does not
+   undo it. The routes of the copy are only
+   tried: the server's first list takes their place, whatever its key
+   ([routes](routes.md)). One given up leaves the list before the restore ends, unless it was
+   there before the restore or the person added it again since (while something else is asked of it the restore
+   does not end: `server_busy`), or the list notes that a commit of any login was
+   sent to it and got no answer: then its entry and its keys stay
+   (ADR-0016). A server
+   that was in the list keeps the name the person gave it.
+3. **A block before the conversation.** An account of a blocked contact is
+   known before the contact's card is. The core keeps such accounts, at most
+   4096 per server, apart from the conversations (`block_contact_v2` with
+   `ahead`): what one of them sends is refused as a blocked contact's, and a
+   conversation that begins with it, whoever begins it, begins blocked. They
+   are set when the server is opened, before anything is delivered there. A
+   block of a nickname also holds for an account linked to it later.
+4. **Found by search.** While the restore is under way no server is told that
+   the person is found. The engine reads what each server of the list shows,
+   keeps that first answer, and then asks the server to hide the person. Once
+   no server waits, the restore gives the value from then on: found only if
+   the phone (during set-up: the copy alone), the copy and every server the
+   phone returned to said so. A server given up counts as hidden; one where
+   the nickname is no member or is banned shows nobody and has no say. The
+   app stores the value and ends the restore, and only then are the servers
+   told it.
+5. **Contacts.** A kept contact is shown under its kept name and nothing can
+   be sent to it until the phone proves it. The phone looks for the kept
+   nicknames in the pages of the listing every member gets, asks no server
+   about any of them, and proves and links each one it meets as any candidate
+   of ADR-0033. The
+   server the copy had chosen for sending is chosen again once the contact
+   has a route there, however it was linked, unless the person has chosen on
+   this phone. One whose nickname is paused for now, or whose registry record
+   the nodes did not give or give well enough, holds up no other: the
+   listing of that server is read from its start again. A contact whose only conversation was deleted unanswered before
+   the restore comes back the same way; deleting such a one later deletes the
+   kept contact too. A blocked contact is not looked for; once it is
+   unblocked the listings are read from their start. One that no
+   listing names stays under its kept name, with its block and its choice
+   about notifications, until the person deletes it; a blocked one has to be
+   unblocked first. The kept contacts outlive the restore, stand in the next
+   copy of the phone, and go with the last server they were on, except a
+   blocked person's.
+6. **No copy meanwhile.** Until the restore ends the phone makes no copy of
+   its own lists. When the words change in that time, `book_again` seals the
+   last complete copy, which the app hands back, under the keys of the
+   present words; once the new words are in force it opens only with the
+   earlier ones, typed for this and not kept.
