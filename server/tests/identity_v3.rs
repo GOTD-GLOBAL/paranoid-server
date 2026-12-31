@@ -14662,7 +14662,7 @@ fn append_of(name: &str, before: &[Vec<u8>], records: &[Vec<u8>]) -> Value {
 async fn opening(s: &Server, m: &Member) -> Value {
     let (status, v) = archive(s, m, json!({"op": "state"})).await;
     assert_eq!(status, 200, "{v}");
-    json!({"op": "key", "id": "1".repeat(64), "wrapped": base64(&[9; 72]), "turn": v["turn"]})
+    json!({"op": "keys", "keys": [{"id": "1".repeat(64), "wrapped": base64(&[9; 72])}], "turn": v["turn"]})
 }
 
 async fn open_archive(s: &Server, m: &Member, name: &str) -> String {
@@ -14695,7 +14695,7 @@ async fn a_server_keeps_no_chats_until_its_administrator_turns_that_on() {
         health.unwrap().json::<Value>().await.unwrap()
     };
     let told = health().await;
-    assert_eq!(told["archive"], "archive-v2");
+    assert_eq!(told["archive"], "archive-v3");
     assert_eq!(told["archive_mode"], "nothing");
 
     let nothing =
@@ -14830,9 +14830,8 @@ async fn a_server_keeps_no_chats_until_its_administrator_turns_that_on() {
 async fn a_member_keeps_sealed_records_in_a_chain_and_reads_them_back() {
     let (s, admin, guest) = archive_server("chain", true).await;
     let name = "guest_chain";
-    for op in ["read", "unkey", "append"] {
+    for op in ["read", "append"] {
         let body = match op {
-            "unkey" => json!({"op": op, "id": "1".repeat(64), "turn": 0}),
             "append" => append_of(name, &[], &[record_bytes(1, 256)]),
             _ => json!({"op": op}),
         };
@@ -14843,52 +14842,49 @@ async fn a_member_keeps_sealed_records_in_a_chain_and_reads_them_back() {
         );
     }
 
-    // The first wrapped key opens the archive, in the member's turn.
+    // The first copies of the key open the archive, in the member's turn.
     let (first, second) = ("1".repeat(64), "2".repeat(64));
-    let key = |id: &str, byte: u8, turn: &Value| json!({"op": "key", "id": id, "wrapped": base64(&[byte; 72]), "turn": turn});
-    let unkey = |id: &str, turn: &Value| json!({"op": "unkey", "id": id, "turn": turn});
+    let copy = |id: &str, byte: u8| json!({"id": id, "wrapped": base64(&[byte; 72])});
+    let keys = |copies: &[Value], turn: &Value| json!({"op": "keys", "keys": copies, "turn": turn});
     let before = archive_turn(&s, &guest).await;
     assert_eq!(before, 0);
-    let (status, v) = archive(&s, &guest, key(&first, 9, &before)).await;
+    let (status, v) = archive(&s, &guest, keys(&[copy(&first, 9)], &before)).await;
     assert_eq!(status, 200, "{v}");
     let id = archive_told(&s, &guest, name).await;
     let empty = json!({"id": id, "head": 0, "chain": chain_after(name, &[]), "bytes": 0,
-        "keys": [{"id": first, "wrapped": base64(&[9; 72])}]});
+        "keys": [copy(&first, 9)]});
     assert_eq!((&v["turn"], &v["archive"]), (&json!(1), &empty));
     // The turn has moved: the same request once more is late, and so is
     // any other made for the turn before.
-    for late in [
-        key(&first, 9, &before),
-        key(&second, 0, &before),
-        unkey(&first, &before),
-    ] {
+    for late in [&first, &second] {
         assert_eq!(
-            error(&archive(&s, &guest, late).await),
+            error(&archive(&s, &guest, keys(&[copy(late, 9)], &before)).await),
             (409, "archive_stale")
         );
     }
-    // In the present turn the same copy changes nothing; other bytes under
-    // the ID are refused.
+    // The same copies in the present turn change nothing but the turn.
     let turn = archive_turn(&s, &guest).await;
-    let (_, v) = archive(&s, &guest, key(&first, 9, &turn)).await;
-    assert_eq!((&v["turn"], &v["archive"]), (&turn, &empty));
-    assert_eq!(
-        error(&archive(&s, &guest, key(&first, 8, &turn)).await),
-        (409, "idempotency_conflict")
-    );
+    let (_, v) = archive(&s, &guest, keys(&[copy(&first, 9)], &turn)).await;
+    assert_eq!((&v["turn"], &v["archive"]), (&json!(2), &empty));
+    let turn = &v["turn"];
+    let five: Vec<Value> = ["1", "2", "3", "4", "5"]
+        .iter()
+        .map(|id| copy(&id.repeat(64), 1))
+        .collect();
     for bad in [
-        json!({"op": "key", "id": "1".repeat(63), "wrapped": base64(&[9; 72]), "turn": turn}),
-        json!({"op": "key", "id": "A".repeat(64), "wrapped": base64(&[9; 72]), "turn": turn}),
-        json!({"op": "key", "id": first, "wrapped": "", "turn": turn}),
-        json!({"op": "key", "id": first, "wrapped": base64(&[9; 129]), "turn": turn}),
-        json!({"op": "key", "id": first, "wrapped": "not base64", "turn": turn}),
-        json!({"op": "key", "id": first, "turn": turn}),
-        json!({"op": "key", "id": first, "wrapped": base64(&[9; 72])}),
-        json!({"op": "key", "id": first, "wrapped": base64(&[9; 72]), "turn": null}),
-        json!({"op": "key", "id": first, "wrapped": base64(&[9; 72]), "turn": "1"}),
-        json!({"op": "key", "id": first, "wrapped": base64(&[9; 72]), "turn": turn, "archive": id}),
-        json!({"op": "unkey", "id": first}),
-        json!({"op": "unkey", "id": "A".repeat(64), "turn": turn}),
+        keys(&[], turn),
+        keys(&five, turn),
+        keys(&[copy(&first, 9), copy(&first, 9)], turn),
+        keys(&[copy(&"1".repeat(63), 9)], turn),
+        keys(&[copy(&"A".repeat(64), 9)], turn),
+        keys(&[json!({"id": first, "wrapped": ""})], turn),
+        keys(&[json!({"id": first, "wrapped": base64(&[9; 129])})], turn),
+        keys(&[json!({"id": first, "wrapped": "not base64"})], turn),
+        keys(&[copy(&second, 9), json!({"id": first})], turn),
+        keys(&[copy(&first, 9)], &Value::Null),
+        keys(&[copy(&first, 9)], &json!("2")),
+        json!({"op": "keys", "keys": [copy(&first, 9)]}),
+        json!({"op": "keys", "keys": [copy(&first, 9)], "turn": turn, "archive": id}),
         json!({"op": "delete"}),
         json!({"op": "delete", "turn": turn, "archive": id}),
         json!({"op": "open"}),
@@ -14897,65 +14893,30 @@ async fn a_member_keeps_sealed_records_in_a_chain_and_reads_them_back() {
         let answer = archive(&s, &guest, bad.clone()).await;
         assert_eq!(error(&answer), (400, "invalid_envelope"), "{bad}");
     }
-    assert_eq!(
-        error(&archive(&s, &guest, unkey(&first, &turn)).await),
-        (409, "archive_last_key")
-    );
-    // Up to four copies, and never none. Each change moves the turn.
-    for (index, key_id) in [&second, &"3".repeat(64), &"4".repeat(64)]
-        .iter()
-        .enumerate()
-    {
-        let turn = archive_turn(&s, &guest).await;
-        let (status, v) = archive(&s, &guest, key(key_id, index as u8, &turn)).await;
-        assert_eq!(status, 200, "{v}");
-        assert_eq!(v["turn"], turn.as_i64().unwrap() + 1);
-    }
-    let turn = archive_turn(&s, &guest).await;
-    assert_eq!(
-        error(&archive(&s, &guest, key(&"5".repeat(64), 5, &turn)).await),
-        (409, "archive_keys_full")
-    );
-    for key_id in [&first, &"3".repeat(64), &"4".repeat(64), &"4".repeat(64)] {
-        let turn = archive_turn(&s, &guest).await;
-        let (status, v) = archive(&s, &guest, unkey(key_id, &turn)).await;
-        assert_eq!(status, 200, "{v}");
-    }
     let (_, v) = archive(&s, &guest, json!({"op": "state"})).await;
+    assert_eq!((&v["turn"], &v["archive"]), (turn, &empty));
+
+    // Four copies give way to others at once, whatever they were: under an
+    // ID that stays, its bytes are the new ones.
+    let (status, v) = archive(&s, &guest, keys(&five[..4], turn)).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["archive"]["keys"], json!(five[..4]));
+    let brought = [copy(&second, 0), copy(&"6".repeat(64), 6)];
+    let request = keys(&brought, &v["turn"]);
+    let (status, v) = archive(&s, &guest, request.clone()).await;
+    assert_eq!((status, &v["turn"]), (200, &json!(4)));
+    assert_eq!(v["archive"]["keys"], json!(brought));
+    // What was replaced since does not come back with the request that
+    // arrives last.
+    let left = [copy(&second, 0)];
+    let (_, v) = archive(&s, &guest, keys(&left, &v["turn"])).await;
+    assert_eq!(v["archive"]["keys"], json!(left));
     assert_eq!(
-        v["archive"]["keys"],
-        json!([{"id": second, "wrapped": base64(&[0; 72])}])
-    );
-    // A copy brought twice and then removed does not come back with the
-    // request that arrives last.
-    let turn = archive_turn(&s, &guest).await;
-    let brought = key(&"6".repeat(64), 6, &turn);
-    assert_eq!(archive(&s, &guest, brought.clone()).await.0, 200);
-    let turn = archive_turn(&s, &guest).await;
-    assert_eq!(
-        archive(&s, &guest, unkey(&"6".repeat(64), &turn)).await.0,
-        200
-    );
-    assert_eq!(
-        error(&archive(&s, &guest, brought).await),
-        (409, "archive_stale")
-    );
-    // Nor does one whose removal arrives first.
-    let turn = archive_turn(&s, &guest).await;
-    let (status, v) = archive(&s, &guest, unkey(&"7".repeat(64), &turn)).await;
-    assert_eq!(
-        (status, &v["turn"]),
-        (200, &json!(turn.as_i64().unwrap() + 1))
-    );
-    assert_eq!(
-        error(&archive(&s, &guest, key(&"7".repeat(64), 7, &turn)).await),
+        error(&archive(&s, &guest, request).await),
         (409, "archive_stale")
     );
     let (_, v) = archive(&s, &guest, json!({"op": "state"})).await;
-    assert_eq!(
-        v["archive"]["keys"],
-        json!([{"id": second, "wrapped": base64(&[0; 72])}])
-    );
+    assert_eq!(v["archive"]["keys"], json!(left));
 
     // Records are appended where the chain stands.
     let records: Vec<Vec<u8>> = (0..5)

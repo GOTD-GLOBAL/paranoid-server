@@ -1,6 +1,6 @@
 # Archive protocol
 
-How a server keeps a member's chats for the member's next phone (ADR-0099): the administrator's mode, a member's archive with its wrapped keys and its chain of sealed records, the limits and the deletions. Version `archive-v2`, on `identity-v3` servers only; in `archive-v1` (release 58) a record did not travel with a message or an acknowledgement. Code: `server/src/archive.rs`.
+How a server keeps a member's chats for the member's next phone (ADR-0099): the administrator's mode, a member's archive with its wrapped keys and its chain of sealed records, the limits and the deletions. Version `archive-v3`, on `identity-v3` servers only; in `archive-v2` (release 59) copies of the key were brought and removed one by one (`key`, `unkey`), and in `archive-v1` (release 58) a record did not travel with a message or an acknowledgement either. Code: `server/src/archive.rs`.
 
 This is the server's side. Not implemented: the server keeps no files (`chats_and_files`); the client engine derives no key, writes no record and restores nothing, and the content of a record has no format yet; no app shows any of it. Until the engine writes records, nothing is kept anywhere.
 
@@ -23,29 +23,28 @@ A server keeps nothing by default. An archive exists only where the administrato
 
 Anything else is `400`. The answer is `{version, mode, member_mb, server_mb, ends, archives, bytes, full}`: `version` grows by one with each change taken; `archives` and `bytes` are how many archives there are and what they count together; `full` says why the server takes no record that empties nothing from anybody while it keeps, `"server"` (the smallest of them, 256 bytes, would pass `server_mb`) or `"disk"` ([limits](#limits)), and is `null` otherwise; `ends` is below.
 
-- **Turned on.** Members' phones may open archives. The mode is announced to everybody as `archive_mode` in `GET /health`, beside `"archive":"archive-v2"`.
+- **Turned on.** Members' phones may open archives. The mode is announced to everybody as `archive_mode` in `GET /health`, beside `"archive":"archive-v3"`.
 - **Turned off.** From that request on no record that adds to an archive is taken and no archive is opened. The archives there are stay for 7 days, counted from the request that turned keeping off while one existed: `ends` is that time in Unix seconds, and `null` when no archive waits for it. Members still read, delete records and delete their archives. Turning keeping on within the 7 days ends the count and nothing is deleted; turning it off again begins a new one. From `ends` on every archive is gone: the first cleanup after it (at start and every hour), or before that the first request to either route that comes after `ends`, whatever that request is answered, ends them all at once, so turning keeping on again then saves nothing. Ended archives are found by no request and count no more; their rows are deleted by the cleanup, in portions.
 - **Limits.** A limit lowered below what is kept deletes nothing: limits refuse and never evict.
 
 ## A member's archive
 
-`POST /v3/archive`, in the signed session of the member's main phone, with a body of at most 200 KiB. A [linked device](devices.md) is `403 archive_main_only`: it never gets a key of the archive. The archive belongs to the membership: the person's next phone, once it has taken the membership over, finds it as the replaced phone left it, and the replaced phone has no session any more. The body is `{op, ...}`; an unknown field or `op` is `400`. Without an archive, `unkey`, `append` and `read` are `404 archive_unknown`.
+`POST /v3/archive`, in the signed session of the member's main phone, with a body of at most 200 KiB. A [linked device](devices.md) is `403 archive_main_only`: it never gets a key of the archive. The archive belongs to the membership: the person's next phone, once it has taken the membership over, finds it as the replaced phone left it, and the replaced phone has no session any more. The body is `{op, ...}`; an unknown field or `op` is `400`. Without an archive, `append` and `read` are `404 archive_unknown`.
 
 Requests of one phone may reach the server late, twice and out of order, so each request that changes an archive says which state it was made for, and one made for a state that is gone changes nothing:
 
-- A member has a `turn`, a number `state` tells, also to a member without an archive. It grows with every change of the member's archive apart from its records: a copy of the key brought or removed, the archive opened or deleted, and the end of every archive when keeping has been off for 7 days. `key`, `unkey` and `delete` name the turn they were made in; with another it is `409 archive_stale`, also for the same request sent once more after it was taken. The phone then asks `state` and sees what stands.
+- A member has a `turn`, a number `state` tells, also to a member without an archive. It grows with every change of the member's archive apart from its records: the copies of the key named, the archive opened or deleted, and the end of every archive when keeping has been off for 7 days. `keys` and `delete` name the turn they were made in; with another it is `409 archive_stale`, also for the same request sent once more after it was taken. The phone then asks `state` and sees what stands.
 - An archive has a name, `id`: 32 lowercase hex digits the server draws at random when the archive is opened. A member who deletes an archive and opens one again gets another name. An `append` is bound by the chain, which begins with the name.
 
 | `op` | Fields | Effect |
 | --- | --- | --- |
 | `state` | none | `{mode, member_mb, ends, turn, archive}`: `archive` is `null` or `{id, head, chain, bytes, keys: [{id, wrapped}]}`; `ends` is the administrator's, told only to a member who has an archive |
-| `key` | `id`, `wrapped`, `turn` | Stores a wrapped copy of the archive key. For a member without an archive it opens one with this first copy (`409 archive_off` unless the mode keeps); an archive that exists takes one more in any mode. The copy the archive already has changes nothing and leaves the turn. Answers as `state` |
-| `unkey` | `id`, `turn` | Removes that copy and ends the turn, also when the copy is not there, so that a request to bring it that is still on its way stores none; the last copy stays (`409 archive_last_key`). Answers as `state` |
+| `keys` | `keys`, a list of 1 to 4 `{id, wrapped}`, each with another `id`; `turn` | The wrapped copies of the archive key there are from now on, in place of all there were, and the turn ends, also when they are the same ones. For a member without an archive it opens one with them (`409 archive_off` unless the mode keeps); those of an archive that exists are replaced in any mode. Answers as `state` |
 | `append` | `position`, `chain`, `records`, `after?`, `held?` | Adds records, see [records](#records), and with `after` or `held` [acknowledges](#with-an-acknowledgement) what they are the records of |
 | `read` | `from?` (default 0), `limit?` (1..100, default 100) | A page for a restore, see [reading](#reading) |
 | `delete` | `turn` | Deletes the caller's archive and ends the turn; `{deleted: true}`. Without an archive it only ends the turn, so that a request to open one that is still on its way opens none |
 
-A wrapped copy is opaque to the server: `id` is 64 lowercase hex digits by which the phone knows which recovery words open the copy, `wrapped` 1 to 128 bytes in canonical standard base64 with padding. An archive holds at most 4 copies (`409 archive_keys_full`): under the present words, under requested ones, and under earlier ones while the phone replaces them. The same `id` with the same bytes changes nothing; with other bytes it is `409 idempotency_conflict`.
+A wrapped copy is opaque to the server: `id` is 64 lowercase hex digits the phone draws at random (which recovery words open a copy it finds by trying), `wrapped` 1 to 128 bytes in canonical standard base64 with padding. An archive holds at most 4 copies: under the present words, under requested ones, and under earlier ones. The phone names all of them in one request, so a change of the words that a lost connection broke off is finished from whatever state it left: there is no moment without a copy that is needed, and old copies never stand in the way of a new one.
 
 ## Records
 

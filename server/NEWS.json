@@ -589,5 +589,26 @@
         "Записи хранимой переписки не могут прийти вместе с сообщениями."
       ]
     }
+  },
+  {
+    "release": 60,
+    "new": {
+      "en": [
+        "Where a server keeps chats, a phone replaces the copies of the archive's key all at once.",
+        "The apps do not use it yet."
+      ],
+      "ru": [
+        "Где сервер хранит переписку, телефон заменяет копии ключа архива все сразу.",
+        "Приложения этим пока не пользуются."
+      ]
+    },
+    "breaks": {
+      "en": [
+        "Copies of the archive's key cannot be replaced all at once."
+      ],
+      "ru": [
+        "Копии ключа архива нельзя заменить все сразу."
+      ]
+    }
   }
 ]

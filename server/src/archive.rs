@@ -38,7 +38,7 @@ use sqlx::PgConnection;
 use std::collections::HashMap;
 
 /// What `GET /health` announces on a server that has the routes.
-pub(crate) const ANNOUNCED: &str = "archive-v2";
+pub(crate) const ANNOUNCED: &str = "archive-v3";
 /// Largest body of `POST /v3/archive`: the records of one `append` in
 /// base64, the positions they empty and the rest of the request. A request
 /// that sends a message has as much room beside the message.
@@ -56,7 +56,7 @@ const BATCH_EMPTIES: usize = 1024;
 const ROW: i64 = 128;
 /// Wrapped copies of the archive key: under the present recovery words, under
 /// requested ones, and under earlier ones while the phone replaces them.
-const KEYS: i64 = 4;
+const KEYS: usize = 4;
 const WRAPPED: usize = 128;
 /// Records and their bytes in one answer of `read`.
 const PAGE: i64 = 100;
@@ -348,15 +348,11 @@ impl<'de> serde::Deserialize<'de> for Sealed {
 enum Request {
     /// The mode, and the caller's archive with its wrapped keys.
     State {},
-    /// A wrapped copy of the archive key, in the member's turn `turn`: the
-    /// first one opens the archive.
-    Key {
-        id: String,
-        wrapped: String,
-        turn: i64,
-    },
-    /// A wrapped copy is removed, never the last one.
-    Unkey { id: String, turn: i64 },
+    /// Every wrapped copy of the archive key there is to be, in the member's
+    /// turn `turn`, in place of the ones there are: all at once, so that no
+    /// lost answer leaves the archive without a copy it needs or full of old
+    /// ones. The first ones open the archive.
+    Keys { keys: Vec<KeyCopy>, turn: i64 },
     /// Records at `position`, where the chain is `chain`; with `after` and
     /// `held`, what they are the records of is acknowledged with them.
     Append {
@@ -380,6 +376,27 @@ enum Request {
     /// The caller's archive is deleted, and what was sent to open one in
     /// this turn opens none.
     Delete { turn: i64 },
+}
+
+/// A JSON object `{id, wrapped}` and nothing else.
+struct KeyCopy {
+    id: String,
+    wrapped: String,
+}
+
+impl<'de> serde::Deserialize<'de> for KeyCopy {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            id: String,
+            wrapped: String,
+        }
+        match strict(deserializer)? {
+            Some(Fields { id, wrapped }) => Ok(Self { id, wrapped }),
+            None => Err(serde::de::Error::missing_field("id")),
+        }
+    }
 }
 
 /// What was held for the phone in `group` is stored there up to `after`, as
@@ -609,8 +626,8 @@ async fn caller(
 }
 
 /// The member's turn: it moves on with every change of the member's archive
-/// apart from its records (a copy of the key brought or removed, the
-/// archive opened or deleted) and with every `lapse`. Each of those requests
+/// apart from its records (the copies of the key named, the archive opened
+/// or deleted) and with every `lapse`. Each of those requests
 /// names the turn it was made in, so one that arrives after another change,
 /// a repeated one too, changes nothing: the phone reads the state and sees
 /// what stands. Records are bound by the chain instead.
@@ -627,7 +644,7 @@ async fn turn(
     Ok(found.epoch.saturating_add(own.unwrap_or(0)))
 }
 
-/// What `state`, `key` and `unkey` answer.
+/// What `state` and `keys` answer.
 async fn described(
     conn: &mut PgConnection,
     found: &Settings,
@@ -676,11 +693,17 @@ pub(crate) async fn control(
     let now = turn(conn, &found, &membership).await?;
     let answer = match request {
         Request::State {} => (described(conn, &found, &membership).await?, false),
-        Request::Key { id, wrapped, turn } => {
-            if !hex32(&id) {
+        Request::Keys { keys, turn } => {
+            let mut ids = std::collections::BTreeSet::new();
+            if !(1..=KEYS).contains(&keys.len())
+                || !keys.iter().all(|key| hex32(&key.id) && ids.insert(&key.id))
+            {
                 return Err(invalid());
             }
-            let wrapped = decoded(&wrapped, WRAPPED)?;
+            let wrapped = keys
+                .iter()
+                .map(|key| decoded(&key.wrapped, WRAPPED))
+                .collect::<Result<Vec<_>, _>>()?;
             if turn != now {
                 return Err(stale());
             }
@@ -704,56 +727,22 @@ pub(crate) async fn control(
                         .await?
                 }
             };
-            let stored: Vec<(String, Vec<u8>)> =
-                sqlx::query_as("SELECT id,wrapped FROM public.id_archive_keys WHERE archive=$1")
-                    .bind(number)
-                    .fetch_all(&mut *conn)
-                    .await?;
-            match stored.iter().find(|(known, _)| *known == id) {
-                Some((_, bytes)) if *bytes == wrapped => {}
-                Some(_) => return Err(Failure(StatusCode::CONFLICT, "idempotency_conflict")),
-                None if stored.len() as i64 >= KEYS => {
-                    return Err(Failure(StatusCode::CONFLICT, "archive_keys_full"))
-                }
-                None => {
-                    sqlx::query(
-                        "INSERT INTO public.id_archive_keys(archive,id,wrapped) VALUES($1,$2,$3)",
-                    )
-                    .bind(number)
-                    .bind(&id)
-                    .bind(&wrapped)
-                    .execute(&mut *conn)
-                    .await?;
-                    turned(conn, &membership).await?;
-                }
-            }
-            (described(conn, &found, &membership).await?, false)
-        }
-        Request::Unkey { id, turn } => {
-            if !hex32(&id) {
-                return Err(invalid());
-            }
-            let archive = archive_of(conn, &membership).await?.ok_or_else(unknown)?;
-            if turn != now {
-                return Err(stale());
-            }
-            let others: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM public.id_archive_keys WHERE archive=$1 AND id<>$2",
-            )
-            .bind(archive.number)
-            .bind(&id)
-            .fetch_one(&mut *conn)
-            .await?;
-            if others == 0 {
-                return Err(Failure(StatusCode::CONFLICT, "archive_last_key"));
-            }
-            sqlx::query("DELETE FROM public.id_archive_keys WHERE archive=$1 AND id=$2")
-                .bind(archive.number)
-                .bind(&id)
+            sqlx::query("DELETE FROM public.id_archive_keys WHERE archive=$1")
+                .bind(number)
                 .execute(&mut *conn)
                 .await?;
-            // The turn ends also when the copy was not there: a request
-            // that brings it and is still on its way then stores none.
+            for (key, wrapped) in keys.iter().zip(&wrapped) {
+                sqlx::query(
+                    "INSERT INTO public.id_archive_keys(archive,id,wrapped) VALUES($1,$2,$3)",
+                )
+                .bind(number)
+                .bind(&key.id)
+                .bind(wrapped)
+                .execute(&mut *conn)
+                .await?;
+            }
+            // Also where they are the ones there were: a request made before
+            // this one and still on its way changes nothing.
             turned(conn, &membership).await?;
             (described(conn, &found, &membership).await?, false)
         }
@@ -1334,6 +1323,9 @@ mod tests {
         assert!(parsed(r#"{"op":"read","from":3,"limit":10}"#));
         assert!(parsed(r#"{"op":"delete","turn":1}"#));
         assert!(parsed(
+            r#"{"op":"keys","keys":[{"wrapped":"2","id":"1"}],"turn":0}"#
+        ));
+        assert!(parsed(
             r#"{"op":"append","position":0,"chain":"","records":[{"record":"cg=="},{"empties":[1],"record":"cg=="}]}"#
         ));
         assert!(parsed(
@@ -1354,9 +1346,17 @@ mod tests {
             r#"{"op":"delete"}"#,
             r#"{"op":"delete","turn":null}"#,
             r#"{"op":"delete","turn":1,"archive":"1"}"#,
-            r#"{"op":"key","id":"1","wrapped":"2"}"#,
-            r#"{"op":"key","id":"1","wrapped":"2","turn":"0"}"#,
-            r#"{"op":"unkey","id":"1"}"#,
+            r#"{"op":"keys","keys":[]}"#,
+            r#"{"op":"keys","keys":[],"turn":"0"}"#,
+            r#"{"op":"keys","keys":[],"turn":0,"id":"1"}"#,
+            r#"{"op":"keys","keys":null,"turn":0}"#,
+            r#"{"op":"keys","keys":[["1","2"]],"turn":0}"#,
+            r#"{"op":"keys","keys":[null],"turn":0}"#,
+            r#"{"op":"keys","keys":[{"id":"1"}],"turn":0}"#,
+            r#"{"op":"keys","keys":[{"id":"1","id":"1","wrapped":"2"}],"turn":0}"#,
+            r#"{"op":"keys","keys":[{"id":"1","wrapped":"2","x":1}],"turn":0}"#,
+            r#"{"op":"key","id":"1","wrapped":"2","turn":0}"#,
+            r#"{"op":"unkey","id":"1","turn":0}"#,
             r#"{"op":"append","position":0,"chain":"","records":{}}"#,
             r#"{"op":"append","position":0,"chain":"","records":[["cg=="]]}"#,
             r#"{"op":"append","position":0,"chain":"","records":[{"record":"cg==","record":"cg=="}]}"#,
