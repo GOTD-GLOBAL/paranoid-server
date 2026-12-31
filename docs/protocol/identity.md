@@ -192,24 +192,33 @@ A person who has the phone and has lost the words gets new ones from the
 phone that holds the nickname
 (ADR-0027):
 
-1. `new_recovery_words` makes 12 new words and returns them, the same ones
-   on every call. They are confirmed like the first ones (`new_word_check`,
-   `confirm_new_words` or `skip_new_word_check`); until a request was sent
-   they can be given up (`discard_new_words`).
-2. `request_new_words` sends `RequestMaster`: the device key and the key of
-   the new words sign, the registrar pays. When the registry shows the
-   request, the phone forgets the new words and
-   `OwnerProfile.words_request` gives `{since, effective}`, Unix seconds
-   by the cluster clock; `effective` is 7 days after `since`.
+1. `new_recovery_words` makes 12 new words and returns them, the same ones on
+   every call; none while an end (point 5) is untold (`words_end_untold`).
+   Confirmed like the first ones (`new_word_check`, `confirm_new_words`,
+   `skip_new_word_check`), they can be given up until a request was sent
+   (`discard_new_words`), and go when an earlier one ends.
+2. `request_new_words` sends `RequestMaster`: the device key and the key of the
+   new words sign, the registrar pays. When the registry shows the request, the
+   phone forgets the new words and `OwnerProfile.words_request` gives `{since,
+   effective}`, Unix seconds by the cluster clock; `effective` is 7 days after
+   `since`.
 3. Until the request is carried out the present words cancel it:
-   `cancel_new_words` takes them as typed, signs `Cancel` and keeps
-   nothing of them. Moving the nickname to another phone with them
-   (`take_nickname`) drops the request as well; a phone on which the words
-   were typed shows the request before that.
-4. `finish_new_words` sends `FinishMaster` once `effective` has passed
-   (`409 request_not_due` before): the new words hold the nickname, the old
-   ones nothing, and the record's generation grows by one with the same
-   device key.
+   `cancel_new_words` takes them as typed, signs `Cancel` and keeps nothing of
+   them. Moving the nickname to another phone with them (`take_nickname`) drops
+   the request as well; a phone on which the words were typed shows the request
+   before that.
+4. `finish_new_words` sends `FinishMaster` once `effective` has passed (`409
+   request_not_due` before): the new words hold the nickname, the old ones
+   nothing, and the generation grows by one with the same device key.
+5. The nickname's phone keeps in `OwnerProfile.words_ended` how the request
+   ended, once `check_nickname` or a step of new words shows it, until the app
+   has told it (`words_end_seen`; `request` is the key asked for).
+   `TookEffect`: the record names this phone and another master key than
+   recorded, whoever did it; `EarlierTookEffect`: that key is of other words
+   than the last ones given, as far as it knows; `Withdrawn`: the request is
+   gone without that, or never arrived. Nothing is told while a request is open
+   or the last words can still be requested; a new one drops `Withdrawn`, a
+   move any end. A membership proof records only a move.
 
 Each step answers `Done` (the registry shows it, finally), `Sent` or `Waiting`, and is safe to repeat: its transaction is stored before it is sent, sent again unchanged while it can land, and replaced only after a record read past the end of its lifetime shows that it did not land, as for a move. `check_nickname` records a request or its end whoever made it. The phone keeps the slot of the newest bank it recorded the nickname's record from, and reads that record from no older bank, in these steps as in `check_nickname`: every answer must name its bank, and one that does not, or names an older one, is refused (`rpc_behind`), so a node that still shows the record from before a request can neither pass for a cancelled request nor make the phone forget one it has seen. A reading is recorded before the step that made it goes on, whatever becomes of the step. A request counts as sent from the moment its signatures leave the phone for the registrar, whatever the registrar answers, a refusal included, and also when its answer is lost: until it is settled the new words cannot be given up, and `request_new_words` answers `Waiting` and signs nothing else. The phone does not take the registrar's word for how long a signed step can land: it signs nothing whose named lifetime ends more than 300 blocks past the finalized height it read itself, nor a blockhash the finalized bank it reads does not call valid, and a signed step is over only when the finalized height is 300 blocks past that reading and the cluster, from a bank not older than the one that knew the blockhash, says that it is no longer valid. New words whose request was executed and is gone from the record, or was sent or went to the registrar and can no longer land without the record showing it, are let go: nothing tells a request that never arrived from one the present words cancelled, and asking again takes new words, confirmed anew. A step whose transactions were executed, or can no longer land, is over at the next `check_nickname`, and is dropped only together with a record read from a bank that has seen that: the words of a request that never landed go with it. Every reading of the record that a step makes is recorded, also one that does not show what the step was sent for. After a renewal the phone replaces its own entry for groups before it signs a group change, and signs none with a proof of an earlier generation ([groups](groups.md)). What makes, confirms or gives up new words answers `owner_busy` while a registry step of the same phone runs, so words that were given up are never asked for.
 
