@@ -220,7 +220,7 @@ carries one. Nothing else varies.
 
 | Kind | APNs | FCM `data` | Huawei Push `data` |
 | --- | --- | --- | --- |
-| `message` | `apns-push-type: alert`, topic = bundle id, expiration 7 days, `{"aps":{"alert":{"loc-key":"PUSH_NEW_MESSAGE"},"sound":"default","mutable-content":1,"content-available":1},"s":tag}` | `{"t":"wake","s":tag}`, high priority, TTL 7 days with the collapse key `wake`, or 60 s without one (below) | `{"t":"wake","s":tag}` as a string, urgency `HIGH`, TTL 60 s |
+| `message` | `apns-push-type: alert`, topic = bundle id, expiration 28 days, `{"aps":{"alert":{"loc-key":"PUSH_NEW_MESSAGE"},"sound":"default","mutable-content":1,"content-available":1},"s":tag}` | `{"t":"wake","s":tag}`, high priority, TTL 28 days with the collapse key `wake`, or 60 s without one (below) | `{"t":"wake","s":tag}` as a string, urgency `HIGH`, TTL 60 s |
 | `call` | `apns-push-type: voip`, topic = bundle id + `.voip`, expiration 30 s, `{"t":"call","s":tag}` | `{"t":"call","s":tag}`, high priority, TTL 30 s | `{"t":"call","s":tag}` as a string, urgency `HIGH`, TTL 30 s |
 
 `content-available` in a message wake asks iOS to run the app in the
@@ -229,15 +229,16 @@ app that does not declare the `remote-notification` background mode is not
 run.
 
 Google keeps a message wake for a phone it cannot reach (switched off, without
-a network) as long as Apple does. Only the newest one waits, whichever server
+a network) for 28 days, the longest it allows, and Apple is asked for the same. Only the newest one waits, whichever server
 it is from: all message wakes of a phone share one collapse key, since Google
 drops everything that waits for a phone once there are more than 100 wakes.
 Google holds back wakes with a collapse key beyond 20 at once and one in three
 minutes for each phone, so the relay sends a phone at most 10 at once and one
 in three minutes, and the message wakes beyond that without the key and for 60
 seconds. So it does for a phone it does not count yet while it counts 200000
-others. A wake counts unless Google refused it or could not be reached. A wake
-for 60 seconds reaches a phone that is connected, and one that is away is told
+others. A wake counts unless Google refused it or could not be reached. The relay
+tells the server of a wake for 60 seconds (`brief`,
+push relay). Such a wake reaches a phone that is connected, and one that is away is told
 by the server's reminder
 (ADR-0067)
 or the next message.
