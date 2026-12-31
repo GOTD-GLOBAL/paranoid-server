@@ -2,7 +2,7 @@
 
 How a server keeps a member's chats for the member's next phone (ADR-0099): the administrator's mode, a member's archive with its wrapped keys and its chain of sealed records, the limits and the deletions. Version `archive-v3`, on `identity-v3` servers only; in `archive-v2` (release 59) copies of the key were brought and removed one by one (`key`, `unkey`), and in `archive-v1` (release 58) a record did not travel with a message or an acknowledgement either. Code: `server/src/archive.rs`.
 
-This is the server's side. Not implemented: the server keeps no files (`chats_and_files`); the client engine derives no key, writes no record and restores nothing, and the content of a record has no format yet; no app shows any of it. Until the engine writes records, nothing is kept anywhere.
+This is the server's side. Not implemented: the server keeps no files (`chats_and_files`); the client engine has the format of the keys and of a [record](archive-records.md), but opens no archive, writes no record and restores nothing; no app shows any of it. Until the engine writes records, nothing is kept anywhere.
 
 ## What the server sees
 
