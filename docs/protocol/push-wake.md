@@ -135,9 +135,9 @@ wake is tried again for an hour, until the alert is read or the relay answers
 
 A 1:1 call the person did not take is told of, however late its `knock` is
 read (ADR-0102
-points 7 to 9). An app that does this says so before it opens its servers
+points 7 to 10), and so is a [group's call](#missed-calls-of-groups). An app that does this says so before it opens its servers
 (`set_missed_calls`). Neither app does yet: until one does, no call is noted
-and no server hears of it. A group's calls are not noted.
+and no server hears of it.
 
 - The state write that takes a `knock` notes its call in the conversation
   (`noted_calls`): the call ID, when it was made (the knock's `sent_ms`, not
@@ -167,9 +167,12 @@ and no server hears of it. A group's calls are not noted.
   `Servers::missed_calls`, also when it starts. Each call is given again until
   the app says that it has it in its list and dealt with its notice
   (`Servers::missed_call_told`); it knows one it has already by the server, the
-  account and the call ID. While a server's calls cannot be read, or written as
+  account (or the `group` of a group's call), the call ID and its
+  `ring_end_ms`, which alone tells two invitations into one call apart. While a server's calls cannot be read, or written as
   missed, the answer is not `complete`, and the app asks again, after a longer
-  pause each time.
+  pause each time. What the engine could not settle when a ring's time ended
+  is such a case: it says `conversations_changed` all the same. A nickname that
+  moved to another phone does not stop these writes.
 - A block takes the contact's notes away and nothing is told of them, also
   while a conversation does not carry its person's block yet: such a block is
   lifted only once the notes are gone, except on a server whose state cannot
@@ -179,6 +182,51 @@ and no server hears of it. A group's calls are not noted.
   The notes are in the phone's sealed state only.
 
 A state that has notes is not opened by a build from before them.
+
+### Missed calls of groups
+
+A call started in an ordinary group is noted too, under the same switch and
+told by the same functions; its `MissedCall` names the `group`.
+
+- The note is part of the start's [line](calls.md#group-calls-on-the-phone)
+  (`crates/core/src/clean_service/groups/calls.rs`): made by the state write in
+  which a confirmed start is delivered to the phone, through the inbox, from
+  what the server held for it (`group_held_v1`) or once its key came, also in
+  `group_settle_v1` (both take `notes_calls`). A start read from the group's
+  history makes none, nor does one of this phone's own nickname, of a blocked
+  person, of a call the person took part in on this phone, or of one it was
+  told is over. The last 64 calls taken part in are kept by group and call ID
+  (`calls_taken`, written by `group_call_settled_v1` without a `ring_end_ms`, and
+  by `group_call_join_v1` with `notes_calls`), also
+  once the phone is out of the group or has forgotten it.
+- Whoever answers, declines or joins the call on the phone takes the note away
+  (`group_call_settled_v1`) before the microphone starts, as in a 1:1 call.
+  Who answers or joins takes part from then on: a start or a welcome that comes
+  later makes no note.
+- The call is missed once its ring here is over: read after its time, not let
+  ring by the core (`group_call_ring_v1`), let ring with nothing to take it (the
+  phone is in a call, the group has more than 16 members), ended or not
+  answered while it rang (`group_call_missed_v1`), or cut off by the end of the
+  app. One the phone never asked the server about is missed by the time of its
+  ring. Once missed it does not ring. The call itself may still run: the person
+  can join it later.
+- A welcome that invites into a running call
+  (ADR-0046) is noted in the
+  conversation of the contact who sent it, within the same 64 and with the
+  group and its ring's end. It is told as a missed call of that contact,
+  without a `group`; the call group is neither read nor joined for it, and the
+  note outlives the group. A later welcome for the same call takes its place,
+  one for a call the person took part in makes none, and what became of an
+  earlier ring, named by its `ring_end_ms`, leaves the later note as it is. It is missed by its time,
+  by the core's answer, or as soon as the group is gone: dropped from the
+  server's list before the phone asked (`group_gone_v1`), or left out of a list
+  asked after the welcome came (`Device::settle_gone_welcomes` in
+  `crates/engine/src/groups.rs`), which a push wake waits for. Where the
+  server answers the question about the call with `group_unknown`, the next
+  round asks for the list again. Missed, it brings
+  back a chat the person had deleted, as a 1:1 call does.
+- A block takes away the notes of the calls the person started, and of their
+  invitations. A line that gives way to newer ones takes its note along.
 
 ## Call hints
 

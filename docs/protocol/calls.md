@@ -297,7 +297,7 @@ message only together with its author; of a signed second start the phone
 remembers the message (the last 64), so that an unconfirmed copy of it in
 the history adds nothing either. A start of the phone's own that
 the history gives back confirmed is `accepted`, at the server's place.
-Edits, deletions and reactions do not name a start.
+Edits, deletions and reactions do not name a start. A line also holds the note of a [missed call](push-wake.md#missed-calls-of-groups).
 
 **The ring.** A line's `ring` says that the phone has still to ask whether it rings. It is set
 for a start of a confirmed author that came through the phone's inbox or was held for it, when
@@ -483,7 +483,7 @@ reason: `hangup`, `reject`, `cancel`, `timeout`, `ended`, `full`, `busy`,
   an answer that says neither count as nothing. A phone that the server
   (`group_unknown`) or its own stored state finds out of the group, when
   the server (`call_view`, by the call that asked, or `call_join`, also
-  one withdrawn because the stored state gave the call up) or the
+  one withdrawn because the stored state gave the call up; asked before an invitation into the call that came since, `call_view` is asked once more, at once) or the
   core's keys are asked, ends `ended` as one that left
   the group: the call is not over for the core, and the phone may join it
   again when it is back. The media layer is given the keys the core
