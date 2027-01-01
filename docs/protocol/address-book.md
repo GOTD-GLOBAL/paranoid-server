@@ -7,9 +7,10 @@ Code: the engine, `crates/engine/src/address_book.rs` (the format),
 `src/own_book.rs` (the copy of a phone) and `src/servers/restoring.rs` (the
 restore). Test vectors: `address-book-v1-vectors.json`. The engine makes the
 copy of a phone's own lists, opens one to show what it says and restores from
-one. The Android app can keep a copy of a phone
-(Android client),
-and does not offer it yet; no app restores from one. No server ever gets a
+one. The apps can keep a copy of a phone
+(Android client,
+iPhone client),
+and do not offer it yet; no app restores from one. No server ever gets a
 copy.
 
 `LP(...)` is the length-prefixed transcript of
