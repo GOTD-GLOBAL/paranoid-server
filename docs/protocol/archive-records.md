@@ -11,8 +11,8 @@ the keys from the recovery words, a sealed record and what it says. Code:
 contents ([what a phone records](archive.md#what-a-phone-records)), and the
 engine seals and sends them
 ([how a phone writes them](archive.md#how-a-phone-writes-them)). The core
-builds the chats from them again ([restoring](archive.md#restoring)); the
-engine does not read them yet.
+builds the chats from them again from what the engine of a new phone reads
+([restoring](archive.md#restoring)).
 
 `LP(...)` is the length-prefixed transcript of [identity](identity.md): each
 field as a big-endian `u32` of its length and its bytes. Numbers are
