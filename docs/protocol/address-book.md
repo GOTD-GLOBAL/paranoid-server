@@ -7,11 +7,11 @@ Code: the engine, `crates/engine/src/address_book.rs` (the format),
 `src/own_book.rs` (the copy of a phone) and `src/servers/restoring.rs` (the
 restore). Test vectors: `address-book-v1-vectors.json`. The engine makes the
 copy of a phone's own lists, opens one to show what it says and restores from
-one. The apps can keep a copy of a phone
-(Android client,
-iPhone client),
-and do not offer it yet; no app restores from one. No server ever gets a
-copy.
+one. The Android app keeps a copy of a phone and restores from one
+(Android client);
+the iPhone app can keep one
+(iPhone client),
+does not offer it yet and does not restore. No server ever gets a copy.
 
 `LP(...)` is the length-prefixed transcript of
 [identity](identity.md): each field as a big-endian `u32` of its length and
@@ -194,7 +194,8 @@ words withdrawn since may open, never lands over a newer one.
 `book_open` opens a copy on a phone that holds the nickname, with every
 wrapping key the phone keeps, or with recovery words the person types: those
 of a copy from before new words are not the nickname's any more, and are not
-kept. Each outcome of "Opening" is a failure of its own. While the state of a
+kept: `earlier_words` gives the key they open their copies with, and the app
+holds only that while it is at the copy. Each outcome of "Opening" is a failure of its own. While the state of a
 server of the list cannot be read it opens nothing: that state may hold the
 only word that the nickname is another phone's. Nor does it
 before the phone, since it started or last left a server, read in the
@@ -216,7 +217,8 @@ one of its accounts is on a server in the list or among the chosen.
    and at a start before any server delivers anything,
    the blocks of the copy hold on every server the phone has, and the
    switches for online, typing and the exact time are set: during set-up to
-   the values of the copy, on a phone in use to the stricter of the two. The
+   the values of the copy, on a phone in use, or where the person has set one
+   already, to the stricter of the two. The
    phone shows the switches so from the moment the restore begins, and one the
    person sets from then on stays as they set it. A
    person or a conversation blocked on this phone is blocked with every
@@ -274,7 +276,8 @@ one of its accounts is on a server in the list or among the chosen.
    this phone. One whose nickname is paused for now, or whose registry record
    the nodes did not give or give well enough, or give older than the entry's, holds up no other: the
    listing of that server is read from its start again, once the reading
-   under way came to its end. Where the registry as a whole does not answer
+   under way came to its end, and `read_listings` names that server among
+   those to be read again soon. Where the registry as a whole does not answer
    (its nodes do not even agree about the pinned program), or its nodes are of another cluster, no other contact is looked up until
    the listings are read the next time, which goes on with the same page. An account linked already is proved
    again when its entry is of a newer registry record, or when it has no
@@ -289,7 +292,8 @@ one of its accounts is on a server in the list or among the chosen.
    copy of the phone, and go with the last server they were on, by an
    account of the copy or a link made since, except a blocked person's.
 6. **No copy meanwhile.** Until the restore ends the phone makes no copy of
-   its own lists. When the words change in that time, `book_again` seals the
+   its own lists. When the words change in that time, or later while the copy
+   still waits for the person's answer about keeping copies, `book_again` seals the
    last complete copy, which the app hands back, under the keys of the
    present words; once the new words are in force it opens only with the
    earlier ones, typed for this and not kept.
