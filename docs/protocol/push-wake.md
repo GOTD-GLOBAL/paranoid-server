@@ -147,7 +147,9 @@ and no server hears of it.
 - An answer or a decline on the phone, also one on the system call of an
   [announced call](#call-hints), takes the note away in a state write of its
   own before anything else follows from it (`call_settled_v1`); one that is
-  not stored ends the call, and no microphone starts. The call ID and the
+  not stored ends the call, and no microphone starts. An answer for which the
+  phone could not take the microphone counts as one: the app reports
+  `call_media_failed` while the call rings only then. The call ID and the
   digest of its knock (from the hint, while the knock has not come) are kept
   instead, up to 64 of a contact whose knock has not come and the last 8 whose
   knock has: that knock is not noted when it comes, or comes again. A block
@@ -203,6 +205,8 @@ told by the same functions; its `MissedCall` names the `group`.
   (`group_call_settled_v1`) before the microphone starts, as in a 1:1 call.
   Who answers or joins takes part from then on: a start or a welcome that comes
   later makes no note.
+  An answer that ends in `group_call_media_failed` while the call rings took no
+  part: it takes away the note of that ring only, like a decline.
 - The call is missed once its ring here is over: read after its time, not let
   ring by the core (`group_call_ring_v1`), let ring with nothing to take it (the
   phone is in a call, the group has more than 16 members), ended or not
