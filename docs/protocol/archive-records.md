@@ -10,8 +10,9 @@ the keys from the recovery words, a sealed record and what it says. Code:
 ([a phone's archive](archive.md#a-phones-archive)), the core makes the
 contents ([what a phone records](archive.md#what-a-phone-records)), and the
 engine seals and sends them
-([how a phone writes them](archive.md#how-a-phone-writes-them)); it restores
-nothing yet.
+([how a phone writes them](archive.md#how-a-phone-writes-them)). The core
+builds the chats from them again ([restoring](archive.md#restoring)); the
+engine does not read them yet.
 
 `LP(...)` is the length-prefixed transcript of [identity](identity.md): each
 field as a big-endian `u32` of its length and its bytes. Numbers are
@@ -91,8 +92,8 @@ named by one. The contact and members never meet in one record.
 A field that is empty, false, 0 or not known is left out, except these, which
 are always there: `chat` (also 0), `id`, the `edits` of an `edit`, the `emoji`
 of a reaction (also empty), the `target` of a `line`, the `pinned` of a pin
-(also `false`), and every field of `album`; a `place` of a message or of
-`read`, `after` and `at`, are written where they are known, also as 0. An
+(also `false`), and every field of `album`; the `place` of a `read`, `after`
+and `at` are written where they are known, also as 0. An
 empty `by` is the contact and an empty `forwarded` a message forwarded from
 nobody named, so neither is left out then. A reader takes `false`, an empty
 list, an empty `text`, and 0 as the `ms`, the `edits` of a message or the
@@ -107,7 +108,7 @@ a later build adds either.
 | `reactions` | `chat`, `id`, `by`: the message; `reactions`: 1 to 50 of `{by, emoji, seq}`, one for an author, the last of each; `emoji` is one of the [listed](messaging.md#reactions), or empty for one taken back |
 | `pins` | one operation as [pins](pins.md) orders them: `chat`; `by`, who made it; in a 1:1 chat always `order`, its stamp (1 to 2^53), and `account`, the account that sent it, which orders two of one stamp; in a group `order`, its sequence, which only the person's own may be without, and no `account`; `ms`; and `clear: true`, or `pins`: 1 to 20 of `{id, by, album, pinned, place}`, where `place`, 0 to 19 and another for each, is the target's place in the operation and `album`, only in a 1:1 chat, says that `id` names an album |
 | `line` | the line «… pinned a message» of the chat ([pins](pins.md)), which stays when the pin has ended and changes no pin; `pins` alone draws none: `chat`; `by`, who pinned; `target`, `{id, by}` of the message, and `album`, as in `pins`; `ms`; in a group always `seq`, the sequence of the pin, where the line stands, and never in a 1:1 chat; in a 1:1 chat `after`, the `place` of the message shown last when the phone took the pin, after which the line stands, also once that message is deleted (none: before every message) |
-| `ended` | what orders the pin operations of the chat and outlives its pins and its messages ([pins](pins.md)): `chat`; `clock`, only in a 1:1 chat, the greatest stamp the phone saw (1 to 2^53): the person's next one is greater; `floor`, the operation up to which every pin has ended; `dropped`, the one up to which the phone keeps nothing more of an operation unless its message is there; at least one of the three. `floor` and `dropped` are `{order, account, place}` as in `pins`, with `account` always in a 1:1 chat and never in a group. Of all `ended` and `pins` of a chat the greatest of each holds |
+| `ended` | what orders the pin operations of the chat and outlives its pins and its messages ([pins](pins.md)): `chat`; `clock`, only in a 1:1 chat, the greatest stamp the phone saw (1 to 2^53): the person's next one is greater; `floor`, the operation up to which every pin has ended; `dropped`, the one up to which the phone keeps nothing more of an operation unless its message is there; at least one of the three. `floor` and `dropped` are `{order, account, place}` as in `pins`, with `account` always in a 1:1 chat and never in a group. Of all `ended` and `pins` of a group the greatest of each holds. In a 1:1 chat a restored phone begins a conversation of its own with the contact: there the greatest `clock` and stamp hold, and a `floor` ends the pins recorded before it |
 | `marks` | what became of the person's own messages in a 1:1 chat: `chat`; `delivered`, at most 100 IDs, each once; `read`, `{id, place, seq}` of the message up to which the contact read, with `place` or `seq` or both; one of `delivered` and `read` at least, [below](#marks) |
 
 The deletion of all messages of a chat (`kind` 3) ends every pin and line
@@ -127,7 +128,7 @@ milliseconds since 1970.
 | Field | Meaning |
 | --- | --- |
 | `chat`, `id`, `by` | the chat, the canonical UUID and the author |
-| `place` | always there in a 1:1 chat, never in a group, so it tells which of the two a message is of: a later message of the chat has a greater one, in whatever order the records stand. A group's messages stand by `seq` |
+| `place` | 1 to 2^31 - 1, always there in a 1:1 chat, never in a group, so it tells which of the two a message is of: a later message of the chat has a greater one, in whatever order the records stand. A group's messages stand by `seq` |
 | `seq` | the server's sequence |
 | `ms` | when it was written, or came to the phone |
 | `text` | 1 to 2048 bytes; with `attachment` its caption, at most 1024 |

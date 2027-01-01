@@ -58,7 +58,8 @@ shows, oldest key first, each `{id, author, album, by, pending, local_ms}`
 the server, `local_ms` the phone's clock when the operation that pinned it
 was taken: applied, or made here while it waits; 0 when unknown), and
 `lines`, the lines of messages the phone shows. A line's `after` is given as
-the chat shows it: a message deleted since is replaced by the nearest
+the chat shows it: a message deleted since, also one that an
+[archive](archive.md#restoring) has no more, is replaced by the nearest
 message before it in the history that the phone shows (none when there is
 no such message), and the line is marked `after_deleted`, so that a chat
 joining several conversations can place it by its time instead; one the
