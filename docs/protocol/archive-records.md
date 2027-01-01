@@ -7,9 +7,11 @@ the keys from the recovery words, a sealed record and what it says. Code:
 `crates/engine/src/archive.rs` (keys and sealing) and
 `crates/core/src/archive_v1.rs` (the contents). Test vectors:
 `archive-records-v1-vectors.json`. Of this the engine uses the keys
-([a phone's archive](archive.md#a-phones-archive)), and the core makes the
-contents ([what a phone records](archive.md#what-a-phone-records)); the engine
-seals and sends none of them and restores nothing yet.
+([a phone's archive](archive.md#a-phones-archive)), the core makes the
+contents ([what a phone records](archive.md#what-a-phone-records)), and the
+engine seals and sends them
+([how a phone writes them](archive.md#how-a-phone-writes-them)); it restores
+nothing yet.
 
 `LP(...)` is the length-prefixed transcript of [identity](identity.md): each
 field as a big-endian `u32` of its length and its bytes. Numbers are
