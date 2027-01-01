@@ -75,6 +75,12 @@ engine's relay is taken from it as for any other request
 environment than those given before since the engine started take the place
 of all of them: a kind they leave is unregistered.
 
+The engine of an app that tells of [missed calls](#missed-calls) adds
+`missed_calls: true` to a registration that gives a handle, only to a server
+that announces `"missed_calls":"missed-calls-v1"` in `GET /health` (as with
+`push_keep`, only a "yes" is kept). One that refuses the request (`400`, a
+server taken back) gets it again at once without the field.
+
 ## Until the message is fetched
 
 A server remembers whom it still has to wake
@@ -103,8 +109,8 @@ What the marks of a phone with a `message` handle ask for:
   has not been fetched 60 seconds after the server took it, its ring is over,
   and the phone is owed a message wake for it, with the retries and the
   reminder of a message, but only if its app said `missed_calls: true` with
-  its handles: that the app tells of a missed call it reads late. No app says
-  so yet. While the call rings, a phone without a `call` handle is woken for
+  its handles: that the app tells of a missed call it reads late
+  ([missed calls](#missed-calls)); no app does yet. While the call rings, a phone without a `call` handle is woken for
   it with a message wake, retried as for a message by the process that stored
   the call; after a restart only what follows the ring is sent.
 
@@ -124,6 +130,55 @@ what the relay takes from one address, so that the first wakes of new messages
 and calls find room. An alert to the administrator has no stored message: its
 wake is tried again for an hour, until the alert is read or the relay answers
 `refused`, from memory only.
+
+## Missed calls
+
+A 1:1 call the person did not take is told of, however late its `knock` is
+read (ADR-0102
+points 7 to 9). An app that does this says so before it opens its servers
+(`set_missed_calls`). Neither app does yet: until one does, no call is noted
+and no server hears of it. A group's calls are not noted.
+
+- The state write that takes a `knock` notes its call in the conversation
+  (`noted_calls`): the call ID, when it was made (the knock's `sent_ms`, not
+  after the phone's own clock) and whether it is a video call
+  (`crates/core/src/clean_service/noted_calls.rs`, `notes_calls` of
+  `receive_v2`). A contact has at most 64; one more replaces the oldest.
+- An answer or a decline on the phone, also one on the system call of an
+  [announced call](#call-hints), takes the note away in a state write of its
+  own before anything else follows from it (`call_settled_v1`); one that is
+  not stored ends the call, and no microphone starts. The call ID and the
+  digest of its knock (from the hint, while the knock has not come) are kept
+  instead, up to 64 of a contact whose knock has not come and the last 8 whose
+  knock has: that knock is not noted when it comes, or comes again. A block
+  does not take them away. A missed call the app has told of is kept so too,
+  among those 8.
+- Any other noted call is missed as soon as nothing can ring it: the call
+  machine holds neither its readiness nor the call, and no control stored by an
+  earlier run of the message loop waits to be applied (`Calls::tell_missed` in
+  `crates/engine/src/voice.rs`). So it is with a call given up or not answered
+  in time, one refused `busy`, one read after its time, which is still answered
+  nothing, and one whose app ended while it rang: what the state holds when the
+  engine starts can ring no more. The state then says `missed`
+  (`call_missed_v1`), and the caller becomes a conversation, as one whose call
+  rang does. Neither this write nor the one of an answer fails for lack of
+  room among the texts.
+- The app hears of it with `conversations_changed` and reads
+  `Servers::missed_calls`, also when it starts. Each call is given again until
+  the app says that it has it in its list and dealt with its notice
+  (`Servers::missed_call_told`); it knows one it has already by the server, the
+  account and the call ID. While a server's calls cannot be read, or written as
+  missed, the answer is not `complete`, and the app asks again, after a longer
+  pause each time.
+- A block takes the contact's notes away and nothing is told of them, also
+  while a conversation does not carry its person's block yet: such a block is
+  lifted only once the notes are gone, except on a server whose state cannot
+  be read then. A block that cannot be stored leaves them. A chat that gives
+  way to newer unanswered ones loses its missed calls; one the person deletes
+  stays while it has a missed call the app has not taken, as with a new message.
+  The notes are in the phone's sealed state only.
+
+A state that has notes is not opened by a build from before them.
 
 ## Call hints
 

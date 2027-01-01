@@ -41,7 +41,7 @@ sequenceDiagram
   A->>B: end (reason)
 ```
 
-The phone rings only after a valid `knock`, also one from an account it had no channel with, which becomes a conversation when the phone answers the knock (one past its time by the clock below is answered nothing, and its channel stays hidden) (ADR-0060); the microphone and camera start only after an explicit user action. The engine's view says whether a call was placed as a video call (`video_call`, from the caller's offer); answering one never turns the callee's camera on. A `media` message only reports the peer's camera state; it never grants media access.
+The phone rings only after a valid `knock`, also one from an account it had no channel with, which becomes a conversation when the phone answers the knock (one past its time by the clock below is answered nothing, and its channel stays hidden unless the call is told as [missed](push-wake.md#missed-calls)) (ADR-0060); the microphone and camera start only after an explicit user action. The engine's view says whether a call was placed as a video call (`video_call`, from the caller's offer); answering one never turns the callee's camera on. A `media` message only reports the peer's camera state; it never grants media access.
 
 ## Call rules
 
@@ -50,8 +50,8 @@ machine without I/O (`crates/engine/src/calls.rs`).
 
 - A phone answers a `knock` with `ready` without ringing. It rings only for
   an `offer` that carries the nonce of that `ready` and arrives within the
-  knock's lifetime. No call is stored (a caller keeps only its last
-  [hint](push-wake.md#call-hints) number per contact): after a restart an old offer cannot ring.
+  knock's lifetime. No call authority is stored (a caller keeps only its last
+  [hint](push-wake.md#call-hints) number per contact, a callee whose app tells of [missed calls](push-wake.md#missed-calls) which call came): after a restart an old offer cannot ring.
 - Every control after `knock` must match the call ID, both nonces and, after
   the offer, the offer digest, and carry a higher `seq` than the last one
   accepted. A control past its `expires_ms`, or sent more than 5 s in the
