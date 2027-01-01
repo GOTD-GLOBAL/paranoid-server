@@ -7,8 +7,9 @@ the keys from the recovery words, a sealed record and what it says. Code:
 `crates/engine/src/archive.rs` (keys and sealing) and
 `crates/core/src/archive_v1.rs` (the contents). Test vectors:
 `archive-records-v1-vectors.json`. Of this the engine uses the keys
-([a phone's archive](archive.md#a-phones-archive)); it writes no record and
-restores nothing yet.
+([a phone's archive](archive.md#a-phones-archive)), and the core makes the
+contents ([what a phone records](archive.md#what-a-phone-records)); the engine
+seals and sends none of them and restores nothing yet.
 
 `LP(...)` is the length-prefixed transcript of [identity](identity.md): each
 field as a big-endian `u32` of its length and its bytes. Numbers are
@@ -104,7 +105,12 @@ a later build adds either.
 | `reactions` | `chat`, `id`, `by`: the message; `reactions`: 1 to 50 of `{by, emoji, seq}`, one for an author, the last of each; `emoji` is one of the [listed](messaging.md#reactions), or empty for one taken back |
 | `pins` | one operation as [pins](pins.md) orders them: `chat`; `by`, who made it; in a 1:1 chat always `order`, its stamp (1 to 2^53), and `account`, the account that sent it, which orders two of one stamp; in a group `order`, its sequence, which only the person's own may be without, and no `account`; `ms`; and `clear: true`, or `pins`: 1 to 20 of `{id, by, album, pinned, place}`, where `place`, 0 to 19 and another for each, is the target's place in the operation and `album`, only in a 1:1 chat, says that `id` names an album |
 | `line` | the line «… pinned a message» of the chat ([pins](pins.md)), which stays when the pin has ended and changes no pin; `pins` alone draws none: `chat`; `by`, who pinned; `target`, `{id, by}` of the message, and `album`, as in `pins`; `ms`; in a group always `seq`, the sequence of the pin, where the line stands, and never in a 1:1 chat; in a 1:1 chat `after`, the `place` of the message shown last when the phone took the pin, after which the line stands, also once that message is deleted (none: before every message) |
+| `ended` | what orders the pin operations of the chat and outlives its pins and its messages ([pins](pins.md)): `chat`; `clock`, only in a 1:1 chat, the greatest stamp the phone saw (1 to 2^53): the person's next one is greater; `floor`, the operation up to which every pin has ended; `dropped`, the one up to which the phone keeps nothing more of an operation unless its message is there; at least one of the three. `floor` and `dropped` are `{order, account, place}` as in `pins`, with `account` always in a 1:1 chat and never in a group. Of all `ended` and `pins` of a chat the greatest of each holds |
 | `marks` | what became of the person's own messages in a 1:1 chat: `chat`; `delivered`, at most 100 IDs, each once; `read`, `{id, place, seq}` of the message up to which the contact read, with `place` or `seq` or both; one of `delivered` and `read` at least, [below](#marks) |
+
+The deletion of all messages of a chat (`kind` 3) ends every pin and line
+recorded before it too, but nothing of what orders them: neither an `ended` nor
+the stamps and floors of `pins`.
 
 `seq` and the `order` of a group are the server's sequence of the message
 that carried the event. A phone knows it for every message, edit and reaction
@@ -146,13 +152,16 @@ told, not each message it changed, so it is one record however many they are.
 An own message is read if any of these holds:
 
 - a `read` names it;
-- it was delivered, and its sequence is not greater than that of any `read`,
-  whichever of the two records stands first: a delivery may be told late;
+- it was delivered, and its sequence is not greater than that of any `read`, or
+  of an own message whose record says `read`, whichever of the two records
+  stands first: a delivery may be told late;
 - it or a `read` has no sequence, its `place` is not greater than that of the
   `read`, and it was delivered by the record of the `read` or an earlier one.
 
 The mark has the place and the sequence itself, since the message it names may
-be deleted; the sequence always, if the phone has one of that message.
+be deleted; the sequence always, if the phone has one of that message. Where a
+message that was read is deleted before a record says how far that was, a
+`read` names it all the same, with the sequence up to which the contact read.
 
 The sequence of an own message is the one in its record or, for a record that
 went with the message, the one the server stores beside it. A phone that keeps
