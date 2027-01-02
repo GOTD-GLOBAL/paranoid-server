@@ -110,7 +110,7 @@ What the marks of a phone with a `message` handle ask for:
   and the phone is owed a message wake for it, with the retries and the
   reminder of a message, but only if its app said `missed_calls: true` with
   its handles: that the app tells of a missed call it reads late
-  ([missed calls](#missed-calls)); no app does yet. While the call rings, a phone without a `call` handle is woken for
+  ([missed calls](#missed-calls)); the iPhone app does, Android does not yet. While the call rings, a phone without a `call` handle is woken for
   it with a message wake, retried as for a message by the process that stored
   the call; after a restart only what follows the ring is sent.
 
@@ -136,8 +136,9 @@ wake is tried again for an hour, until the alert is read or the relay answers
 A 1:1 call the person did not take is told of, however late its `knock` is
 read (ADR-0102
 points 7 to 10), and so is a [group's call](#missed-calls-of-groups). An app that does this says so before it opens its servers
-(`set_missed_calls`). Neither app does yet: until one does, no call is noted
-and no server hears of it.
+(`set_missed_calls`). The iPhone app does
+(iOS client), Android does not yet: in an app
+that does not, no call is noted and no server hears of it.
 
 - The state write that takes a `knock` notes its call in the conversation
   (`noted_calls`): the call ID, when it was made (the knock's `sent_ms`, not
