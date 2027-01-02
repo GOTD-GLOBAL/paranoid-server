@@ -305,14 +305,14 @@ Each conversation keeps this phone's read mark: `through`, the contact's
 newest message read here, `elsewhere`, the server's sequence read up to on
 [other devices](devices.md#receiving), and `at_ms`, the client's clock when it
 was last read. The view gives each dialog `unread`, the number of
-the contact's messages the mark does not cover, and `read_ms`, its time; the apps also count a missed call after `read_ms` as unread. The
+the contact's messages the mark does not cover, and `read_ms`, its time; the apps also count a missed call after `read_ms` as unread (on Android by when the phone learned of it, which may be long after the call, missed calls). The
 apps move the mark with `read_v1 {account, through, now_ms, seen_ms,
 notify}` when the conversation is on the screen with its newest message,
 and when the person marks the chat read in the chat list («Mark as read»,
 which reads what the list shows of it):
 `through` is the contact's newest message (absent when only the time
 moves, for a missed call) and must be one of the contact's messages
-(`unknown_read_target`); `seen_ms` is the time of the newest missed call
+(`unknown_read_target`); `seen_ms` is that same time of the newest missed call
 shown, so the mark's time is never earlier than what was seen, also when
 the phone's clock went back. The time never moves back.
 
