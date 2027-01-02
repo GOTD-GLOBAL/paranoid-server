@@ -3,8 +3,8 @@
 How an app learns that a newer build of it is out, and that it must be updated
 (ADR-0087). The
 release commands write the file (release);
-the engine reads it (`AppUpdates`, `crates/engine/src/app_updates.rs`). Neither app
-opens `AppUpdates` yet, so no phone reads the file.
+the engine reads it (`AppUpdates`, `crates/engine/src/app_updates.rs`). The iPhone app
+opens `AppUpdates` (iOS); the Android app does not yet.
 
 ## The file
 
